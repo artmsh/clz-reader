@@ -1,0 +1,202 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const lexer_mod = @import("lexer.zig");
+const Lexer = lexer_mod.Lexer;
+const TokenTag = lexer_mod.TokenTag;
+const Token = lexer_mod.Token;
+const value_mod = @import("../data/value.zig");
+const CljVal = value_mod.CljVal;
+const PersistentList = value_mod.PersistentList;
+const PersistentVector = value_mod.PersistentVector;
+const PersistentHashMap = value_mod.PersistentHashMap;
+const PersistentHashSet = value_mod.PersistentHashSet;
+
+pub const ParseError = error{
+    UnexpectedToken,
+    UnterminatedCollection,
+    OutOfMemory,
+};
+
+pub const Parser = struct {
+    lexer: Lexer,
+    allocator: Allocator,
+    current: Token,
+
+    pub fn init(allocator: Allocator, source: []const u8) Parser {
+        var lex = Lexer.init(source);
+        const first = lex.next();
+        return .{
+            .lexer = lex,
+            .allocator = allocator,
+            .current = first,
+        };
+    }
+
+    fn bump(self: *Parser) Token {
+        const prev = self.current;
+        self.current = self.lexer.next();
+        return prev;
+    }
+
+    /// Parse all top-level forms until EOF. Returns slice of CljVals.
+    pub fn parseAll(self: *Parser) ParseError![]CljVal {
+        var forms: std.ArrayListUnmanaged(CljVal) = .{};
+        while (self.current.tag != .eof) {
+            const form = try self.parseForm();
+            forms.append(self.allocator, form) catch return error.OutOfMemory;
+        }
+        return forms.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+    }
+
+    /// Parse a single form.
+    pub fn parseForm(self: *Parser) ParseError!CljVal {
+        return switch (self.current.tag) {
+            .integer => self.parseInteger(),
+            .float => self.parseFloat(),
+            .string => self.parseString(),
+            .symbol => self.parseSymbol(),
+            .keyword => self.parseKeyword(),
+            .kw_nil => {
+                _ = self.bump();
+                return .nil;
+            },
+            .kw_true => {
+                _ = self.bump();
+                return CljVal{ .boolean = true };
+            },
+            .kw_false => {
+                _ = self.bump();
+                return CljVal{ .boolean = false };
+            },
+            .lparen => self.parseList(),
+            .lbracket => self.parseVector(),
+            .lbrace => self.parseMap(),
+            .hash_set => self.parseSet(),
+            .quote => self.parseQuote(),
+            .rparen, .rbracket, .rbrace => error.UnexpectedToken,
+            .eof => error.UnexpectedToken,
+            .err => error.UnexpectedToken,
+            .deref, .meta => error.UnexpectedToken,
+        };
+    }
+
+    fn parseInteger(self: *Parser) ParseError!CljVal {
+        const tok = self.bump();
+        const val = std.fmt.parseInt(i64, tok.lexeme, 10) catch return error.UnexpectedToken;
+        return CljVal{ .integer = val };
+    }
+
+    fn parseFloat(self: *Parser) ParseError!CljVal {
+        const tok = self.bump();
+        const val = std.fmt.parseFloat(f64, tok.lexeme) catch return error.UnexpectedToken;
+        return CljVal{ .float = val };
+    }
+
+    fn parseString(self: *Parser) ParseError!CljVal {
+        const tok = self.bump();
+        // Strip quotes and unescape
+        const raw = tok.lexeme[1 .. tok.lexeme.len - 1];
+        const unescaped = unescape(self.allocator, raw) catch return error.OutOfMemory;
+        return CljVal{ .string = unescaped };
+    }
+
+    fn parseSymbol(self: *Parser) ParseError!CljVal {
+        const tok = self.bump();
+        const name = self.allocator.dupe(u8, tok.lexeme) catch return error.OutOfMemory;
+        return CljVal{ .symbol = name };
+    }
+
+    fn parseKeyword(self: *Parser) ParseError!CljVal {
+        const tok = self.bump();
+        const name = self.allocator.dupe(u8, tok.lexeme) catch return error.OutOfMemory;
+        return CljVal{ .keyword = name };
+    }
+
+    fn parseList(self: *Parser) ParseError!CljVal {
+        _ = self.bump(); // consume '('
+        var items: std.ArrayListUnmanaged(CljVal) = .{};
+        while (self.current.tag != .rparen) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const form = try self.parseForm();
+            items.append(self.allocator, form) catch return error.OutOfMemory;
+        }
+        _ = self.bump(); // consume ')'
+        const slice = items.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+        const list = PersistentList.fromSlice(self.allocator, slice) catch return error.OutOfMemory;
+        return CljVal{ .list = list };
+    }
+
+    fn parseVector(self: *Parser) ParseError!CljVal {
+        _ = self.bump(); // consume '['
+        var vec = PersistentVector.empty;
+        while (self.current.tag != .rbracket) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const form = try self.parseForm();
+            vec = vec.conj(self.allocator, form) catch return error.OutOfMemory;
+        }
+        _ = self.bump(); // consume ']'
+        return CljVal{ .vector = vec };
+    }
+
+    fn parseMap(self: *Parser) ParseError!CljVal {
+        _ = self.bump(); // consume '{'
+        var map = PersistentHashMap.empty;
+        while (self.current.tag != .rbrace) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const key = try self.parseForm();
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const val = try self.parseForm();
+            map = map.put(self.allocator, key, val) catch return error.OutOfMemory;
+        }
+        _ = self.bump(); // consume '}'
+        return CljVal{ .map = map };
+    }
+
+    fn parseSet(self: *Parser) ParseError!CljVal {
+        _ = self.bump(); // consume '#{'
+        var set = PersistentHashSet.empty;
+        while (self.current.tag != .rbrace) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const form = try self.parseForm();
+            set = set.conj(self.allocator, form) catch return error.OutOfMemory;
+        }
+        _ = self.bump(); // consume '}'
+        return CljVal{ .set = set };
+    }
+
+    fn parseQuote(self: *Parser) ParseError!CljVal {
+        _ = self.bump(); // consume '\''
+        const form = try self.parseForm();
+        // Build (quote <form>)
+        const quote_sym = CljVal{ .symbol = "quote" };
+        var list = PersistentList.empty;
+        list = list.conj(self.allocator, form) catch return error.OutOfMemory;
+        list = list.conj(self.allocator, quote_sym) catch return error.OutOfMemory;
+        return CljVal{ .list = list };
+    }
+
+    fn unescape(allocator: Allocator, raw: []const u8) ![]const u8 {
+        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var i: usize = 0;
+        while (i < raw.len) {
+            if (raw[i] == '\\' and i + 1 < raw.len) {
+                i += 1;
+                switch (raw[i]) {
+                    'n' => try buf.append(allocator, '\n'),
+                    't' => try buf.append(allocator, '\t'),
+                    'r' => try buf.append(allocator, '\r'),
+                    '\\' => try buf.append(allocator, '\\'),
+                    '"' => try buf.append(allocator, '"'),
+                    else => {
+                        try buf.append(allocator, '\\');
+                        try buf.append(allocator, raw[i]);
+                    },
+                }
+            } else {
+                try buf.append(allocator, raw[i]);
+            }
+            i += 1;
+        }
+        return buf.toOwnedSlice(allocator);
+    }
+};
