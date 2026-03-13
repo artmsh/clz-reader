@@ -53,74 +53,74 @@ pub const Lexer = struct {
         }
 
         const start = self.pos;
+        const start_line = self.line;
         const start_col = self.col;
         const ch = self.advance();
 
         return switch (ch) {
-            '(' => self.makeTokenAt(.lparen, "(", start_col),
-            ')' => self.makeTokenAt(.rparen, ")", start_col),
-            '[' => self.makeTokenAt(.lbracket, "[", start_col),
-            ']' => self.makeTokenAt(.rbracket, "]", start_col),
-            '{' => self.makeTokenAt(.lbrace, "{", start_col),
-            '}' => self.makeTokenAt(.rbrace, "}", start_col),
-            '\'' => self.makeTokenAt(.quote, "'", start_col),
-            '@' => self.makeTokenAt(.deref, "@", start_col),
-            '^' => self.makeTokenAt(.meta, "^", start_col),
+            '(' => self.makeTokenAt(.lparen, "(", start_line, start_col),
+            ')' => self.makeTokenAt(.rparen, ")", start_line, start_col),
+            '[' => self.makeTokenAt(.lbracket, "[", start_line, start_col),
+            ']' => self.makeTokenAt(.rbracket, "]", start_line, start_col),
+            '{' => self.makeTokenAt(.lbrace, "{", start_line, start_col),
+            '}' => self.makeTokenAt(.rbrace, "}", start_line, start_col),
+            '\'' => self.makeTokenAt(.quote, "'", start_line, start_col),
+            '@' => self.makeTokenAt(.deref, "@", start_line, start_col),
+            '^' => self.makeTokenAt(.meta, "^", start_line, start_col),
             '#' => {
                 if (self.pos < self.source.len and self.source[self.pos] == '{') {
                     _ = self.advance();
-                    return self.makeTokenAt(.hash_set, "#{", start_col);
+                    return self.makeTokenAt(.hash_set, "#{", start_line, start_col);
                 }
-                return self.makeTokenAt(.err, "#", start_col);
+                return self.makeTokenAt(.err, "#", start_line, start_col);
             },
-            '"' => self.readString(start, start_col),
-            ':' => self.readKeyword(start_col),
+            '"' => self.readString(start, start_line, start_col),
+            ':' => self.readKeyword(start_line, start_col),
             '-' => {
                 if (self.pos < self.source.len and isDigit(self.source[self.pos])) {
-                    return self.readNumber(start, start_col);
+                    return self.readNumber(start, start_line, start_col);
                 }
-                return self.readSymbol(start, start_col);
+                return self.readSymbol(start, start_line, start_col);
             },
             '+' => {
                 if (self.pos < self.source.len and isDigit(self.source[self.pos])) {
-                    return self.readNumber(start, start_col);
+                    return self.readNumber(start, start_line, start_col);
                 }
-                return self.readSymbol(start, start_col);
+                return self.readSymbol(start, start_line, start_col);
             },
             else => {
                 if (isDigit(ch)) {
-                    return self.readNumber(start, start_col);
+                    return self.readNumber(start, start_line, start_col);
                 }
                 if (isSymbolStart(ch)) {
-                    return self.readSymbol(start, start_col);
+                    return self.readSymbol(start, start_line, start_col);
                 }
-                return self.makeTokenAt(.err, self.source[start..self.pos], start_col);
+                return self.makeTokenAt(.err, self.source[start..self.pos], start_line, start_col);
             },
         };
     }
 
-    fn readString(self: *Lexer, start: u32, start_col: u32) Token {
+    fn readString(self: *Lexer, start: u32, start_line: u32, start_col: u32) Token {
         while (self.pos < self.source.len) {
             const c = self.advance();
             if (c == '\\') {
                 if (self.pos < self.source.len) _ = self.advance(); // skip escaped char
             } else if (c == '"') {
-                return self.makeTokenAt(.string, self.source[start..self.pos], start_col);
+                return self.makeTokenAt(.string, self.source[start..self.pos], start_line, start_col);
             }
         }
-        return self.makeTokenAt(.err, self.source[start..self.pos], start_col);
+        return self.makeTokenAt(.err, self.source[start..self.pos], start_line, start_col);
     }
 
-    fn readKeyword(self: *Lexer, start_col: u32) Token {
+    fn readKeyword(self: *Lexer, start_line: u32, start_col: u32) Token {
         const kw_start = self.pos;
         while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
-            self.pos += 1;
-            self.col += 1;
+            _ = self.advance();
         }
-        return self.makeTokenAt(.keyword, self.source[kw_start..self.pos], start_col);
+        return self.makeTokenAt(.keyword, self.source[kw_start..self.pos], start_line, start_col);
     }
 
-    fn readNumber(self: *Lexer, start: u32, start_col: u32) Token {
+    fn readNumber(self: *Lexer, start: u32, start_line: u32, start_col: u32) Token {
         var is_float = false;
         while (self.pos < self.source.len) {
             const c = self.source[self.pos];
@@ -136,10 +136,10 @@ pub const Lexer = struct {
             }
         }
         const tag: TokenTag = if (is_float) .float else .integer;
-        return self.makeTokenAt(tag, self.source[start..self.pos], start_col);
+        return self.makeTokenAt(tag, self.source[start..self.pos], start_line, start_col);
     }
 
-    fn readSymbol(self: *Lexer, start: u32, start_col: u32) Token {
+    fn readSymbol(self: *Lexer, start: u32, start_line: u32, start_col: u32) Token {
         while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
             self.pos += 1;
             self.col += 1;
@@ -153,7 +153,7 @@ pub const Lexer = struct {
             .kw_false
         else
             .symbol;
-        return self.makeTokenAt(tag, lexeme, start_col);
+        return self.makeTokenAt(tag, lexeme, start_line, start_col);
     }
 
     fn skipWhitespaceAndComments(self: *Lexer) void {
@@ -170,6 +170,7 @@ pub const Lexer = struct {
                 // line comment
                 while (self.pos < self.source.len and self.source[self.pos] != '\n') {
                     self.pos += 1;
+                    self.col += 1;
                 }
             } else {
                 break;
@@ -193,8 +194,8 @@ pub const Lexer = struct {
         return .{ .tag = tag, .lexeme = lexeme, .line = self.line, .col = self.col };
     }
 
-    fn makeTokenAt(_: *Lexer, tag: TokenTag, lexeme: []const u8, col: u32) Token {
-        return .{ .tag = tag, .lexeme = lexeme, .line = 0, .col = col };
+    fn makeTokenAt(_: *Lexer, tag: TokenTag, lexeme: []const u8, line: u32, col: u32) Token {
+        return .{ .tag = tag, .lexeme = lexeme, .line = line, .col = col };
     }
 
     fn isDigit(c: u8) bool {
