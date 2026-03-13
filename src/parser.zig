@@ -8,8 +8,6 @@ const value_mod = @import("../data/value.zig");
 const CljVal = value_mod.CljVal;
 const PersistentList = value_mod.PersistentList;
 const PersistentVector = value_mod.PersistentVector;
-const PersistentHashMap = value_mod.PersistentHashMap;
-const PersistentHashSet = value_mod.PersistentHashSet;
 
 pub const ParseError = error{
     UnexpectedToken,
@@ -140,28 +138,29 @@ pub const Parser = struct {
 
     fn parseMap(self: *Parser) ParseError!CljVal {
         _ = self.bump(); // consume '{'
-        var map = PersistentHashMap.empty;
+        var vec = PersistentVector.empty;
         while (self.current.tag != .rbrace) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
             const key = try self.parseForm();
             if (self.current.tag == .eof) return error.UnterminatedCollection;
             const val = try self.parseForm();
-            map = map.put(self.allocator, key, val) catch return error.OutOfMemory;
+            vec = vec.conj(self.allocator, key) catch return error.OutOfMemory;
+            vec = vec.conj(self.allocator, val) catch return error.OutOfMemory;
         }
         _ = self.bump(); // consume '}'
-        return CljVal{ .map = map };
+        return CljVal{ .map_form = vec };
     }
 
     fn parseSet(self: *Parser) ParseError!CljVal {
         _ = self.bump(); // consume '#{'
-        var set = PersistentHashSet.empty;
+        var vec = PersistentVector.empty;
         while (self.current.tag != .rbrace) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
             const form = try self.parseForm();
-            set = set.conj(self.allocator, form) catch return error.OutOfMemory;
+            vec = vec.conj(self.allocator, form) catch return error.OutOfMemory;
         }
         _ = self.bump(); // consume '}'
-        return CljVal{ .set = set };
+        return CljVal{ .set_form = vec };
     }
 
     fn parseQuote(self: *Parser) ParseError!CljVal {
