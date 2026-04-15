@@ -23,6 +23,9 @@ pub const TokenTag = enum {
     deref, // @
     meta, // ^
     hash_set, // #{
+    backtick, // `
+    unquote, // ~
+    splice_unquote, // ~@
     // special
     eof,
     err,
@@ -65,6 +68,14 @@ pub const Lexer = struct {
             '{' => self.makeTokenAt(.lbrace, "{", start_line, start_col),
             '}' => self.makeTokenAt(.rbrace, "}", start_line, start_col),
             '\'' => self.makeTokenAt(.quote, "'", start_line, start_col),
+            '`' => self.makeTokenAt(.backtick, "`", start_line, start_col),
+            '~' => {
+                if (self.pos < self.source.len and self.source[self.pos] == '@') {
+                    _ = self.advance();
+                    return self.makeTokenAt(.splice_unquote, "~@", start_line, start_col);
+                }
+                return self.makeTokenAt(.unquote, "~", start_line, start_col);
+            },
             '@' => self.makeTokenAt(.deref, "@", start_line, start_col),
             '^' => self.makeTokenAt(.meta, "^", start_line, start_col),
             '#' => {

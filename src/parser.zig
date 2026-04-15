@@ -75,6 +75,7 @@ pub const Parser = struct {
             .eof => error.UnexpectedToken,
             .err => error.UnexpectedToken,
             .deref, .meta => error.UnexpectedToken,
+            .backtick, .unquote, .splice_unquote => error.UnexpectedToken,
         };
     }
 
