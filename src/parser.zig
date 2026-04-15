@@ -71,11 +71,13 @@ pub const Parser = struct {
             .lbrace => self.parseMap(),
             .hash_set => self.parseSet(),
             .quote => self.parseQuote(),
+            .backtick => self.parseWrapped("syntax-quote"),
+            .unquote => self.parseWrapped("unquote"),
+            .splice_unquote => self.parseWrapped("unquote-splicing"),
             .rparen, .rbracket, .rbrace => error.UnexpectedToken,
             .eof => error.UnexpectedToken,
             .err => error.UnexpectedToken,
             .deref, .meta => error.UnexpectedToken,
-            .backtick, .unquote, .splice_unquote => error.UnexpectedToken,
         };
     }
 
@@ -172,6 +174,16 @@ pub const Parser = struct {
         var list = PersistentList.empty;
         list = list.conj(self.allocator, form) catch return error.OutOfMemory;
         list = list.conj(self.allocator, quote_sym) catch return error.OutOfMemory;
+        return CljVal{ .list = list };
+    }
+
+    fn parseWrapped(self: *Parser, head: []const u8) ParseError!CljVal {
+        _ = self.bump(); // consume the reader-macro token
+        const form = try self.parseForm();
+        const head_sym = CljVal{ .symbol = head };
+        var list = PersistentList.empty;
+        list = list.conj(self.allocator, form) catch return error.OutOfMemory;
+        list = list.conj(self.allocator, head_sym) catch return error.OutOfMemory;
         return CljVal{ .list = list };
     }
 
