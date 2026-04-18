@@ -8,6 +8,7 @@ const value_mod = @import("../data/value.zig");
 const CljVal = value_mod.CljVal;
 const PersistentList = value_mod.PersistentList;
 const PersistentVector = value_mod.PersistentVector;
+const PersistentHashMap = value_mod.PersistentHashMap;
 
 pub const ParseError = error{
     UnexpectedToken,
@@ -118,6 +119,16 @@ pub const Parser = struct {
         var items: std.ArrayListUnmanaged(CljVal) = .{};
         while (self.current.tag != .rparen) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
+
+            // After reading the 'def' symbol, handle optional ^:kw meta on the name
+            if (items.items.len == 1 and
+                items.items[0] == .symbol and
+                std.mem.eql(u8, items.items[0].symbol, "def") and
+                self.current.tag == .meta)
+            {
+                return self.finishDefWithMeta();
+            }
+
             const form = try self.parseForm();
             items.append(self.allocator, form) catch return error.OutOfMemory;
         }
@@ -125,6 +136,54 @@ pub const Parser = struct {
         const slice = items.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
         const list = PersistentList.fromSlice(self.allocator, slice) catch return error.OutOfMemory;
         return CljVal{ .list = list };
+    }
+
+    /// Called from parseList when we see (def ^:kw... sym val).
+    /// Consumes the rest of the list and returns (def* sym val {:kw true ...}).
+    /// Precondition: current token is .meta ('^').
+    fn finishDefWithMeta(self: *Parser) ParseError!CljVal {
+        // Collect all stacked ^:keyword annotations
+        var meta_keys: std.ArrayListUnmanaged([]const u8) = .{};
+        while (self.current.tag == .meta) {
+            _ = self.bump(); // consume '^'
+            if (self.current.tag != .keyword) return error.UnexpectedToken;
+            const kw_tok = self.bump(); // keyword lexeme has no leading ':'
+            const kw = self.allocator.dupe(u8, kw_tok.lexeme) catch return error.OutOfMemory;
+            meta_keys.append(self.allocator, kw) catch return error.OutOfMemory;
+        }
+        // Next must be the var name symbol
+        if (self.current.tag != .symbol) return error.UnexpectedToken;
+        const name_tok = self.bump();
+        const name_sym = CljVal{ .symbol = self.allocator.dupe(u8, name_tok.lexeme) catch return error.OutOfMemory };
+
+        // Optional value form
+        const val_form: CljVal = if (self.current.tag != .rparen and self.current.tag != .eof)
+            try self.parseForm()
+        else
+            .nil;
+
+        // Consume any additional forms (extra args; def only takes one value)
+        while (self.current.tag != .rparen) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            _ = try self.parseForm();
+        }
+        _ = self.bump(); // consume ')'
+
+        // Build metadata map { "dynamic" => true, ... }
+        var meta_map = PersistentHashMap.empty;
+        for (meta_keys.items) |kw| {
+            meta_map = meta_map.put(self.allocator, CljVal{ .keyword = kw }, CljVal{ .boolean = true }) catch return error.OutOfMemory;
+        }
+
+        // Build (def* name val meta-map)
+        var new_items: std.ArrayListUnmanaged(CljVal) = .{};
+        new_items.append(self.allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;
+        new_items.append(self.allocator, name_sym) catch return error.OutOfMemory;
+        new_items.append(self.allocator, val_form) catch return error.OutOfMemory;
+        new_items.append(self.allocator, CljVal{ .map = meta_map }) catch return error.OutOfMemory;
+
+        const slice = new_items.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+        return CljVal{ .list = PersistentList.fromSlice(self.allocator, slice) catch return error.OutOfMemory };
     }
 
     fn parseVector(self: *Parser) ParseError!CljVal {
