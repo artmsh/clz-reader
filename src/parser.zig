@@ -180,6 +180,8 @@ pub const Parser = struct {
         new_items.append(self.allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;
         new_items.append(self.allocator, name_sym) catch return error.OutOfMemory;
         new_items.append(self.allocator, val_form) catch return error.OutOfMemory;
+        // Use .map (not .map_form) so the compiler can inspect metadata directly
+        // without running it through the standard map-literal evaluation path.
         new_items.append(self.allocator, CljVal{ .map = meta_map }) catch return error.OutOfMemory;
 
         const slice = new_items.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
