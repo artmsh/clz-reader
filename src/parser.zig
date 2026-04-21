@@ -39,7 +39,7 @@ pub const Parser = struct {
 
     /// Parse all top-level forms until EOF. Returns slice of CljVals.
     pub fn parseAll(self: *Parser) ParseError![]CljVal {
-        var forms: std.ArrayListUnmanaged(CljVal) = .{};
+        var forms: std.ArrayListUnmanaged(CljVal) = .empty;
         while (self.current.tag != .eof) {
             const form = try self.parseForm();
             forms.append(self.allocator, form) catch return error.OutOfMemory;
@@ -116,7 +116,7 @@ pub const Parser = struct {
 
     fn parseList(self: *Parser) ParseError!CljVal {
         _ = self.bump(); // consume '('
-        var items: std.ArrayListUnmanaged(CljVal) = .{};
+        var items: std.ArrayListUnmanaged(CljVal) = .empty;
         while (self.current.tag != .rparen) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
 
@@ -143,7 +143,7 @@ pub const Parser = struct {
     /// Precondition: current token is .meta ('^').
     fn finishDefWithMeta(self: *Parser) ParseError!CljVal {
         // Collect all stacked ^:keyword annotations
-        var meta_keys: std.ArrayListUnmanaged([]const u8) = .{};
+        var meta_keys: std.ArrayListUnmanaged([]const u8) = .empty;
         while (self.current.tag == .meta) {
             _ = self.bump(); // consume '^'
             if (self.current.tag != .keyword) return error.UnexpectedToken;
@@ -176,7 +176,7 @@ pub const Parser = struct {
         }
 
         // Build (def* name val meta-map)
-        var new_items: std.ArrayListUnmanaged(CljVal) = .{};
+        var new_items: std.ArrayListUnmanaged(CljVal) = .empty;
         new_items.append(self.allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;
         new_items.append(self.allocator, name_sym) catch return error.OutOfMemory;
         new_items.append(self.allocator, val_form) catch return error.OutOfMemory;
@@ -249,7 +249,7 @@ pub const Parser = struct {
     }
 
     fn unescape(allocator: Allocator, raw: []const u8) ![]const u8 {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         var i: usize = 0;
         while (i < raw.len) {
             if (raw[i] == '\\' and i + 1 < raw.len) {
