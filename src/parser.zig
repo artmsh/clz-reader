@@ -308,7 +308,11 @@ pub const Parser = struct {
         if (self.tree.node(name_id).tag != .symbol) return error.UnexpectedToken;
 
         const name_sym = CljVal{ .symbol = self.allocator.dupe(u8, self.tree.symbolName(name_id)) catch return error.OutOfMemory };
-        if (children.len > 3) return error.UnexpectedToken;
+        if (children.len > 3) {
+            for (children[3..]) |extra_id| {
+                if (self.tree.node(extra_id).tag == .meta) return error.UnexpectedToken;
+            }
+        }
         const val_form: CljVal = if (children.len >= 3)
             try self.lowerNode(children[2])
         else
