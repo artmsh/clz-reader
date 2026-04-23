@@ -60,10 +60,13 @@ pub const Ast = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Frees side tables for non-arena callers. Parser-owned ASTs are usually
-    /// arena allocated and can also be released by deinitializing the arena.
+    /// Frees AST-owned side tables and scalar payload slices. Parser-created
+    /// string, symbol, and keyword payloads are allocated with this allocator.
     pub fn deinit(self: *Ast) void {
         const allocator = self.allocator;
+        for (self.strings.items) |value| allocator.free(value);
+        for (self.symbols.items) |value| allocator.free(value);
+        for (self.keywords.items) |value| allocator.free(value);
         self.nodes.deinit(allocator);
         self.root_ids.deinit(allocator);
         self.integers.deinit(allocator);
@@ -156,18 +159,24 @@ pub const Ast = struct {
     }
 
     pub fn appendString(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
+        // The AST owns scalar payload slices so deinit can release non-arena
+        // parser allocations deterministically.
         const payload: u32 = @intCast(self.strings.items.len);
         try self.strings.append(self.allocator, value);
         return self.appendNode(.{ .tag = .string, .span = span, .payload = payload });
     }
 
     pub fn appendSymbol(self: *Ast, name: []const u8, span: Span) Allocator.Error!NodeId {
+        // The AST owns scalar payload slices so deinit can release non-arena
+        // parser allocations deterministically.
         const payload: u32 = @intCast(self.symbols.items.len);
         try self.symbols.append(self.allocator, name);
         return self.appendNode(.{ .tag = .symbol, .span = span, .payload = payload });
     }
 
     pub fn appendKeyword(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
+        // The AST owns scalar payload slices so deinit can release non-arena
+        // parser allocations deterministically.
         const payload: u32 = @intCast(self.keywords.items.len);
         try self.keywords.append(self.allocator, value);
         return self.appendNode(.{ .tag = .keyword, .span = span, .payload = payload });

@@ -43,6 +43,15 @@ pub const Parser = struct {
         };
     }
 
+    /// Releases parser-owned AST and scratch storage. Any CljVal slices returned
+    /// by compatibility lowering must not be used after deinit.
+    pub fn deinit(self: *Parser) void {
+        self.tree.deinit();
+        self.child_stack.deinit(self.allocator);
+        self.tree = ast.Ast.init(self.allocator);
+        self.child_stack = .empty;
+    }
+
     fn bump(self: *Parser) SpannedToken {
         const prev = self.current;
         const prev_span = self.current_span;
@@ -57,7 +66,9 @@ pub const Parser = struct {
             const form = try self.parseFormAst();
             self.tree.appendRoot(form) catch return error.OutOfMemory;
         }
-        return self.tree;
+        const result = self.tree;
+        self.tree = ast.Ast.init(self.allocator);
+        return result;
     }
 
     /// Parse a single form into the parser-owned AST.
@@ -89,11 +100,9 @@ pub const Parser = struct {
 
     /// Parse all top-level forms until EOF. Returns slice of CljVals.
     pub fn parseAll(self: *Parser) ParseError![]CljVal {
-        const root_start = self.tree.roots().len;
-        _ = try self.parseAllAst();
         var forms: std.ArrayListUnmanaged(CljVal) = .empty;
-        for (self.tree.roots()[root_start..]) |root| {
-            const form = try self.lowerNode(root);
+        while (self.current.tag != .eof) {
+            const form = try self.parseForm();
             forms.append(self.allocator, form) catch return error.OutOfMemory;
         }
         return forms.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
@@ -122,18 +131,21 @@ pub const Parser = struct {
         // Strip quotes and unescape once into the AST string side table.
         const raw = tok.token.lexeme[1 .. tok.token.lexeme.len - 1];
         const unescaped = unescape(self.allocator, raw) catch return error.OutOfMemory;
+        errdefer self.allocator.free(unescaped);
         return self.tree.appendString(unescaped, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
         const name = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
+        errdefer self.allocator.free(name);
         return self.tree.appendSymbol(name, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseKeywordAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
         const name = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
+        errdefer self.allocator.free(name);
         return self.tree.appendKeyword(name, tok.span) catch return error.OutOfMemory;
     }
 
