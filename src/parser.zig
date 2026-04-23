@@ -10,6 +10,23 @@ const PersistentList = value_mod.PersistentList;
 const PersistentVector = value_mod.PersistentVector;
 const PersistentHashMap = value_mod.PersistentHashMap;
 
+// Grammar (EBNF):
+//
+//   file      = form* EOF
+//   form      = scalar | collection | wrapper | meta-form
+//   scalar    = INTEGER | FLOAT | STRING | SYMBOL | KEYWORD | "nil" | "true" | "false"
+//   collection = list | vector | map | set
+//   list      = "(" form* ")"
+//   vector    = "[" form* "]"
+//   map       = "{" (form form)* "}"
+//   set       = "#{" form* "}"
+//   wrapper   = quote | syntax-quote | unquote | unquote-splicing
+//   quote          = "'" form
+//   syntax-quote   = "`" form
+//   unquote        = "~" form
+//   unquote-splicing = "~@" form
+//   meta-form = "^" form form
+
 const SpannedToken = struct {
     token: Token,
     span: ast.Span,
@@ -99,6 +116,11 @@ pub const Parser = struct {
     }
 
     /// Parse all top-level forms until EOF. Returns slice of CljVals.
+    ///
+    /// AST state accumulates in `self.tree` during this call (string/symbol/keyword
+    /// side-table allocations). The caller must call `parser.deinit()` to release
+    /// those allocations — the tree is NOT reset after lowering. Callers using an
+    /// arena allocator may free the arena instead of calling deinit explicitly.
     pub fn parseAll(self: *Parser) ParseError![]CljVal {
         var forms: std.ArrayListUnmanaged(CljVal) = .empty;
         while (self.current.tag != .eof) {
@@ -244,9 +266,9 @@ pub const Parser = struct {
             .boolean => CljVal{ .boolean = self.tree.booleanValue(id) },
             .integer => CljVal{ .integer = self.tree.integerValue(id) },
             .float => CljVal{ .float = self.tree.floatValue(id) },
-            .string => CljVal{ .string = self.tree.stringValue(id) },
-            .symbol => CljVal{ .symbol = self.tree.symbolName(id) },
-            .keyword => CljVal{ .keyword = self.tree.keywordValue(id) },
+            .string => CljVal{ .string = self.allocator.dupe(u8, self.tree.stringValue(id)) catch return error.OutOfMemory },
+            .symbol => CljVal{ .symbol = self.allocator.dupe(u8, self.tree.symbolName(id)) catch return error.OutOfMemory },
+            .keyword => CljVal{ .keyword = self.allocator.dupe(u8, self.tree.keywordValue(id)) catch return error.OutOfMemory },
             .list => self.lowerList(id),
             .vector => self.lowerVector(id),
             .map => self.lowerMap(id),
@@ -286,13 +308,11 @@ pub const Parser = struct {
         if (self.tree.node(name_id).tag != .symbol) return error.UnexpectedToken;
 
         const name_sym = CljVal{ .symbol = self.allocator.dupe(u8, self.tree.symbolName(name_id)) catch return error.OutOfMemory };
+        if (children.len > 3) return error.UnexpectedToken;
         const val_form: CljVal = if (children.len >= 3)
             try self.lowerNode(children[2])
         else
             .nil;
-        for (children[3..]) |extra_child| {
-            _ = try self.lowerNode(extra_child);
-        }
 
         var new_items: std.ArrayListUnmanaged(CljVal) = .empty;
         new_items.append(self.allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;
@@ -430,3 +450,125 @@ pub const Parser = struct {
         return buf.toOwnedSlice(allocator);
     }
 };
+
+/// Temporary AST-to-CljVal lowering bridge shared by the parser compatibility
+/// API and incremental AST compiler migration.
+pub fn lowerAstNodeCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.NodeId) ParseError!CljVal {
+    const n = tree.node(id);
+    return switch (n.tag) {
+        .nil => .nil,
+        .boolean => CljVal{ .boolean = tree.booleanValue(id) },
+        .integer => CljVal{ .integer = tree.integerValue(id) },
+        .float => CljVal{ .float = tree.floatValue(id) },
+        .string => CljVal{ .string = allocator.dupe(u8, tree.stringValue(id)) catch return error.OutOfMemory },
+        .symbol => CljVal{ .symbol = allocator.dupe(u8, tree.symbolName(id)) catch return error.OutOfMemory },
+        .keyword => CljVal{ .keyword = allocator.dupe(u8, tree.keywordValue(id)) catch return error.OutOfMemory },
+        .list => lowerListCompat(allocator, tree, id),
+        .vector => lowerVectorCompat(allocator, tree, id),
+        .map => lowerMapCompat(allocator, tree, id),
+        .set => lowerSetCompat(allocator, tree, id),
+        .quote => lowerWrappedCompat(allocator, tree, id, "quote"),
+        .syntax_quote => lowerWrappedCompat(allocator, tree, id, "syntax-quote"),
+        .unquote => lowerWrappedCompat(allocator, tree, id, "unquote"),
+        .unquote_splicing => lowerWrappedCompat(allocator, tree, id, "unquote-splicing"),
+        .meta => error.UnexpectedToken,
+    };
+}
+
+fn lowerListCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.NodeId) ParseError!CljVal {
+    const children = tree.children(id);
+    if (try tryLowerDefWithMetaCompat(allocator, tree, children)) |def_form| {
+        return def_form;
+    }
+
+    var items: std.ArrayListUnmanaged(CljVal) = .empty;
+    for (children) |child| {
+        const form = try lowerAstNodeCompat(allocator, tree, child);
+        items.append(allocator, form) catch return error.OutOfMemory;
+    }
+    const slice = items.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    const list = PersistentList.fromSlice(allocator, slice) catch return error.OutOfMemory;
+    return CljVal{ .list = list };
+}
+
+fn tryLowerDefWithMetaCompat(allocator: Allocator, tree: *const ast.Ast, children: []const ast.NodeId) ParseError!?CljVal {
+    if (children.len < 2) return null;
+    if (tree.node(children[0]).tag != .symbol) return null;
+    if (!std.mem.eql(u8, tree.symbolName(children[0]), "def")) return null;
+    if (tree.node(children[1]).tag != .meta) return null;
+
+    var meta_map = PersistentHashMap.empty;
+    const name_id = try collectDefMetaCompat(allocator, tree, children[1], &meta_map);
+    if (tree.node(name_id).tag != .symbol) return error.UnexpectedToken;
+
+    const name_sym = CljVal{ .symbol = allocator.dupe(u8, tree.symbolName(name_id)) catch return error.OutOfMemory };
+    if (children.len > 3) return error.UnexpectedToken;
+    const val_form: CljVal = if (children.len >= 3)
+        try lowerAstNodeCompat(allocator, tree, children[2])
+    else
+        .nil;
+
+    var new_items: std.ArrayListUnmanaged(CljVal) = .empty;
+    new_items.append(allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;
+    new_items.append(allocator, name_sym) catch return error.OutOfMemory;
+    new_items.append(allocator, val_form) catch return error.OutOfMemory;
+    new_items.append(allocator, CljVal{ .map = meta_map }) catch return error.OutOfMemory;
+
+    const slice = new_items.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    return CljVal{ .list = PersistentList.fromSlice(allocator, slice) catch return error.OutOfMemory };
+}
+
+fn collectDefMetaCompat(
+    allocator: Allocator,
+    tree: *const ast.Ast,
+    id: ast.NodeId,
+    meta_map: *PersistentHashMap,
+) ParseError!ast.NodeId {
+    var cur = id;
+    while (tree.node(cur).tag == .meta) {
+        const meta_children = tree.children(cur);
+        if (meta_children.len != 2) return error.UnexpectedToken;
+
+        const key_id = meta_children[0];
+        if (tree.node(key_id).tag != .keyword) return error.UnexpectedToken;
+        const key = allocator.dupe(u8, tree.keywordValue(key_id)) catch return error.OutOfMemory;
+        meta_map.* = meta_map.put(allocator, CljVal{ .keyword = key }, CljVal{ .boolean = true }) catch return error.OutOfMemory;
+
+        cur = meta_children[1];
+    }
+    return cur;
+}
+
+fn lowerVectorCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.NodeId) ParseError!CljVal {
+    var vec = PersistentVector.empty;
+    for (tree.children(id)) |child| {
+        vec = vec.conj(allocator, try lowerAstNodeCompat(allocator, tree, child)) catch return error.OutOfMemory;
+    }
+    return CljVal{ .vector = vec };
+}
+
+fn lowerMapCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.NodeId) ParseError!CljVal {
+    var vec = PersistentVector.empty;
+    for (tree.children(id)) |child| {
+        vec = vec.conj(allocator, try lowerAstNodeCompat(allocator, tree, child)) catch return error.OutOfMemory;
+    }
+    return CljVal{ .map_form = vec };
+}
+
+fn lowerSetCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.NodeId) ParseError!CljVal {
+    var vec = PersistentVector.empty;
+    for (tree.children(id)) |child| {
+        vec = vec.conj(allocator, try lowerAstNodeCompat(allocator, tree, child)) catch return error.OutOfMemory;
+    }
+    return CljVal{ .set_form = vec };
+}
+
+fn lowerWrappedCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.NodeId, head: []const u8) ParseError!CljVal {
+    const children = tree.children(id);
+    if (children.len != 1) return error.UnexpectedToken;
+
+    var list = PersistentList.empty;
+    list = list.conj(allocator, try lowerAstNodeCompat(allocator, tree, children[0])) catch return error.OutOfMemory;
+    list = list.conj(allocator, CljVal{ .symbol = head }) catch return error.OutOfMemory;
+    return CljVal{ .list = list };
+}
