@@ -1,14 +1,19 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const ast = @import("ast.zig");
 const lexer_mod = @import("lexer.zig");
 const Lexer = lexer_mod.Lexer;
-const TokenTag = lexer_mod.TokenTag;
 const Token = lexer_mod.Token;
 const value_mod = @import("../data/value.zig");
 const CljVal = value_mod.CljVal;
 const PersistentList = value_mod.PersistentList;
 const PersistentVector = value_mod.PersistentVector;
 const PersistentHashMap = value_mod.PersistentHashMap;
+
+const SpannedToken = struct {
+    token: Token,
+    span: ast.Span,
+};
 
 pub const ParseError = error{
     UnexpectedToken,
@@ -20,28 +25,72 @@ pub const Parser = struct {
     lexer: Lexer,
     allocator: Allocator,
     current: Token,
+    current_span: ast.Span,
+    tree: ast.Ast,
 
     pub fn init(allocator: Allocator, source: []const u8) Parser {
         var lex = Lexer.init(source);
         const first = lex.next();
+        const first_span = spanFromLexerState(lex.source, lex.pos, first);
         return .{
             .lexer = lex,
             .allocator = allocator,
             .current = first,
+            .current_span = first_span,
+            .tree = ast.Ast.init(allocator),
         };
     }
 
-    fn bump(self: *Parser) Token {
+    fn bump(self: *Parser) SpannedToken {
         const prev = self.current;
+        const prev_span = self.current_span;
         self.current = self.lexer.next();
-        return prev;
+        self.current_span = spanFromLexerState(self.lexer.source, self.lexer.pos, self.current);
+        return .{ .token = prev, .span = prev_span };
+    }
+
+    /// Parse all top-level forms until EOF. Returns a source AST.
+    pub fn parseAllAst(self: *Parser) ParseError!ast.Ast {
+        while (self.current.tag != .eof) {
+            const form = try self.parseFormAst();
+            self.tree.appendRoot(form) catch return error.OutOfMemory;
+        }
+        return self.tree;
+    }
+
+    /// Parse a single form into the parser-owned AST.
+    pub fn parseFormAst(self: *Parser) ParseError!ast.NodeId {
+        return switch (self.current.tag) {
+            .integer => self.parseIntegerAst(),
+            .float => self.parseFloatAst(),
+            .string => self.parseStringAst(),
+            .symbol => self.parseSymbolAst(),
+            .keyword => self.parseKeywordAst(),
+            .kw_nil => self.parseNilAst(),
+            .kw_true => self.parseBooleanAst(true),
+            .kw_false => self.parseBooleanAst(false),
+            .lparen => self.parseListAst(),
+            .lbracket => self.parseVectorAst(),
+            .lbrace => self.parseMapAst(),
+            .hash_set => self.parseSetAst(),
+            .quote => self.parseWrapperAst(.quote),
+            .backtick => self.parseWrapperAst(.syntax_quote),
+            .unquote => self.parseWrapperAst(.unquote),
+            .splice_unquote => self.parseWrapperAst(.unquote_splicing),
+            .meta => self.parseMetaAst(),
+            .rparen, .rbracket, .rbrace => error.UnexpectedToken,
+            .eof => error.UnexpectedToken,
+            .err => error.UnexpectedToken,
+            .deref => error.UnexpectedToken,
+        };
     }
 
     /// Parse all top-level forms until EOF. Returns slice of CljVals.
     pub fn parseAll(self: *Parser) ParseError![]CljVal {
+        _ = try self.parseAllAst();
         var forms: std.ArrayListUnmanaged(CljVal) = .empty;
-        while (self.current.tag != .eof) {
-            const form = try self.parseForm();
+        for (self.tree.roots()) |root| {
+            const form = try self.lowerNode(root);
             forms.append(self.allocator, form) catch return error.OutOfMemory;
         }
         return forms.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
@@ -49,203 +98,281 @@ pub const Parser = struct {
 
     /// Parse a single form.
     pub fn parseForm(self: *Parser) ParseError!CljVal {
-        return switch (self.current.tag) {
-            .integer => self.parseInteger(),
-            .float => self.parseFloat(),
-            .string => self.parseString(),
-            .symbol => self.parseSymbol(),
-            .keyword => self.parseKeyword(),
-            .kw_nil => {
-                _ = self.bump();
-                return .nil;
-            },
-            .kw_true => {
-                _ = self.bump();
-                return CljVal{ .boolean = true };
-            },
-            .kw_false => {
-                _ = self.bump();
-                return CljVal{ .boolean = false };
-            },
-            .lparen => self.parseList(),
-            .lbracket => self.parseVector(),
-            .lbrace => self.parseMap(),
-            .hash_set => self.parseSet(),
-            .quote => self.parseQuote(),
-            .backtick => self.parseWrapped("syntax-quote"),
-            .unquote => self.parseWrapped("unquote"),
-            .splice_unquote => self.parseWrapped("unquote-splicing"),
-            .rparen, .rbracket, .rbrace => error.UnexpectedToken,
-            .eof => error.UnexpectedToken,
-            .err => error.UnexpectedToken,
-            .deref, .meta => error.UnexpectedToken,
+        const id = try self.parseFormAst();
+        return self.lowerNode(id);
+    }
+
+    fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const val = std.fmt.parseInt(i64, tok.token.lexeme, 10) catch return error.UnexpectedToken;
+        return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseFloatAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const val = std.fmt.parseFloat(f64, tok.token.lexeme) catch return error.UnexpectedToken;
+        return self.tree.appendFloat(val, tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseStringAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        // Strip quotes and unescape once into the AST string side table.
+        const raw = tok.token.lexeme[1 .. tok.token.lexeme.len - 1];
+        const unescaped = unescape(self.allocator, raw) catch return error.OutOfMemory;
+        return self.tree.appendString(unescaped, tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const name = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
+        return self.tree.appendSymbol(name, tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseKeywordAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const name = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
+        return self.tree.appendKeyword(name, tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseNilAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        return self.tree.appendNil(tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseBooleanAst(self: *Parser, value: bool) ParseError!ast.NodeId {
+        const tok = self.bump();
+        return self.tree.appendBoolean(value, tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseListAst(self: *Parser) ParseError!ast.NodeId {
+        const open = self.bump(); // consume '('
+        var children: std.ArrayListUnmanaged(ast.NodeId) = .empty;
+        while (self.current.tag != .rparen) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const form = try self.parseFormAst();
+            children.append(self.allocator, form) catch return error.OutOfMemory;
+        }
+        const close = self.bump(); // consume ')'
+        return self.tree.appendChildren(.list, children.items, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+    }
+
+    fn parseVectorAst(self: *Parser) ParseError!ast.NodeId {
+        const open = self.bump(); // consume '['
+        var children: std.ArrayListUnmanaged(ast.NodeId) = .empty;
+        while (self.current.tag != .rbracket) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const form = try self.parseFormAst();
+            children.append(self.allocator, form) catch return error.OutOfMemory;
+        }
+        const close = self.bump(); // consume ']'
+        return self.tree.appendChildren(.vector, children.items, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+    }
+
+    fn parseMapAst(self: *Parser) ParseError!ast.NodeId {
+        const open = self.bump(); // consume '{'
+        var children: std.ArrayListUnmanaged(ast.NodeId) = .empty;
+        while (self.current.tag != .rbrace) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const key = try self.parseFormAst();
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const val = try self.parseFormAst();
+            children.append(self.allocator, key) catch return error.OutOfMemory;
+            children.append(self.allocator, val) catch return error.OutOfMemory;
+        }
+        const close = self.bump(); // consume '}'
+        return self.tree.appendChildren(.map, children.items, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+    }
+
+    fn parseSetAst(self: *Parser) ParseError!ast.NodeId {
+        const open = self.bump(); // consume '#{'
+        var children: std.ArrayListUnmanaged(ast.NodeId) = .empty;
+        while (self.current.tag != .rbrace) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const form = try self.parseFormAst();
+            children.append(self.allocator, form) catch return error.OutOfMemory;
+        }
+        const close = self.bump(); // consume '}'
+        return self.tree.appendChildren(.set, children.items, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+    }
+
+    fn parseWrapperAst(self: *Parser, tag: ast.NodeTag) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const child = try self.parseFormAst();
+        const children = [_]ast.NodeId{child};
+        return self.tree.appendChildren(tag, &children, self.spanFromTokenToNode(tok.span, child)) catch return error.OutOfMemory;
+    }
+
+    fn parseMetaAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const metadata = try self.parseFormAst();
+        const target = try self.parseFormAst();
+        const children = [_]ast.NodeId{ metadata, target };
+        return self.tree.appendChildren(.meta, &children, self.spanFromTokenToNode(tok.span, target)) catch return error.OutOfMemory;
+    }
+
+    fn lowerNode(self: *Parser, id: ast.NodeId) ParseError!CljVal {
+        const n = self.tree.node(id);
+        return switch (n.tag) {
+            .nil => .nil,
+            .boolean => CljVal{ .boolean = self.tree.booleanValue(id) },
+            .integer => CljVal{ .integer = self.tree.integerValue(id) },
+            .float => CljVal{ .float = self.tree.floatValue(id) },
+            .string => CljVal{ .string = self.tree.stringValue(id) },
+            .symbol => CljVal{ .symbol = self.tree.symbolName(id) },
+            .keyword => CljVal{ .keyword = self.tree.keywordValue(id) },
+            .list => self.lowerList(id),
+            .vector => self.lowerVector(id),
+            .map => self.lowerMap(id),
+            .set => self.lowerSet(id),
+            .quote => self.lowerWrapped(id, "quote"),
+            .syntax_quote => self.lowerWrapped(id, "syntax-quote"),
+            .unquote => self.lowerWrapped(id, "unquote"),
+            .unquote_splicing => self.lowerWrapped(id, "unquote-splicing"),
+            .meta => error.UnexpectedToken,
         };
     }
 
-    fn parseInteger(self: *Parser) ParseError!CljVal {
-        const tok = self.bump();
-        const val = std.fmt.parseInt(i64, tok.lexeme, 10) catch return error.UnexpectedToken;
-        return CljVal{ .integer = val };
-    }
+    fn lowerList(self: *Parser, id: ast.NodeId) ParseError!CljVal {
+        const children = self.tree.children(id);
+        if (try self.tryLowerDefWithMeta(children)) |def_form| {
+            return def_form;
+        }
 
-    fn parseFloat(self: *Parser) ParseError!CljVal {
-        const tok = self.bump();
-        const val = std.fmt.parseFloat(f64, tok.lexeme) catch return error.UnexpectedToken;
-        return CljVal{ .float = val };
-    }
-
-    fn parseString(self: *Parser) ParseError!CljVal {
-        const tok = self.bump();
-        // Strip quotes and unescape
-        const raw = tok.lexeme[1 .. tok.lexeme.len - 1];
-        const unescaped = unescape(self.allocator, raw) catch return error.OutOfMemory;
-        return CljVal{ .string = unescaped };
-    }
-
-    fn parseSymbol(self: *Parser) ParseError!CljVal {
-        const tok = self.bump();
-        const name = self.allocator.dupe(u8, tok.lexeme) catch return error.OutOfMemory;
-        return CljVal{ .symbol = name };
-    }
-
-    fn parseKeyword(self: *Parser) ParseError!CljVal {
-        const tok = self.bump();
-        const name = self.allocator.dupe(u8, tok.lexeme) catch return error.OutOfMemory;
-        return CljVal{ .keyword = name };
-    }
-
-    fn parseList(self: *Parser) ParseError!CljVal {
-        _ = self.bump(); // consume '('
         var items: std.ArrayListUnmanaged(CljVal) = .empty;
-        while (self.current.tag != .rparen) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
-
-            // After reading the 'def' symbol, handle optional ^:kw meta on the name
-            if (items.items.len == 1 and
-                items.items[0] == .symbol and
-                std.mem.eql(u8, items.items[0].symbol, "def") and
-                self.current.tag == .meta)
-            {
-                return self.finishDefWithMeta();
-            }
-
-            const form = try self.parseForm();
+        for (children) |child| {
+            const form = try self.lowerNode(child);
             items.append(self.allocator, form) catch return error.OutOfMemory;
         }
-        _ = self.bump(); // consume ')'
         const slice = items.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
         const list = PersistentList.fromSlice(self.allocator, slice) catch return error.OutOfMemory;
         return CljVal{ .list = list };
     }
 
-    /// Called from parseList when we see (def ^:kw... sym val).
-    /// Consumes the rest of the list and returns (def* sym val {:kw true ...}).
-    /// Precondition: current token is .meta ('^').
-    fn finishDefWithMeta(self: *Parser) ParseError!CljVal {
-        // Collect all stacked ^:keyword annotations
-        var meta_keys: std.ArrayListUnmanaged([]const u8) = .empty;
-        while (self.current.tag == .meta) {
-            _ = self.bump(); // consume '^'
-            if (self.current.tag != .keyword) return error.UnexpectedToken;
-            const kw_tok = self.bump(); // keyword lexeme has no leading ':'
-            const kw = self.allocator.dupe(u8, kw_tok.lexeme) catch return error.OutOfMemory;
-            meta_keys.append(self.allocator, kw) catch return error.OutOfMemory;
-        }
-        // Next must be the var name symbol
-        if (self.current.tag != .symbol) return error.UnexpectedToken;
-        const name_tok = self.bump();
-        const name_sym = CljVal{ .symbol = self.allocator.dupe(u8, name_tok.lexeme) catch return error.OutOfMemory };
+    fn tryLowerDefWithMeta(self: *Parser, children: []const ast.NodeId) ParseError!?CljVal {
+        if (children.len < 2) return null;
+        if (self.tree.node(children[0]).tag != .symbol) return null;
+        if (!std.mem.eql(u8, self.tree.symbolName(children[0]), "def")) return null;
+        if (self.tree.node(children[1]).tag != .meta) return null;
 
-        // Optional value form
-        const val_form: CljVal = if (self.current.tag != .rparen and self.current.tag != .eof)
-            try self.parseForm()
+        var meta_map = PersistentHashMap.empty;
+        const name_id = try self.collectDefMeta(children[1], &meta_map);
+        if (self.tree.node(name_id).tag != .symbol) return error.UnexpectedToken;
+
+        const name_sym = CljVal{ .symbol = self.allocator.dupe(u8, self.tree.symbolName(name_id)) catch return error.OutOfMemory };
+        const val_form: CljVal = if (children.len >= 3)
+            try self.lowerNode(children[2])
         else
             .nil;
 
-        // Consume any additional forms (extra args; def only takes one value)
-        while (self.current.tag != .rparen) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
-            _ = try self.parseForm();
-        }
-        _ = self.bump(); // consume ')'
-
-        // Build metadata map { "dynamic" => true, ... }
-        var meta_map = PersistentHashMap.empty;
-        for (meta_keys.items) |kw| {
-            meta_map = meta_map.put(self.allocator, CljVal{ .keyword = kw }, CljVal{ .boolean = true }) catch return error.OutOfMemory;
-        }
-
-        // Build (def* name val meta-map)
         var new_items: std.ArrayListUnmanaged(CljVal) = .empty;
         new_items.append(self.allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;
         new_items.append(self.allocator, name_sym) catch return error.OutOfMemory;
         new_items.append(self.allocator, val_form) catch return error.OutOfMemory;
-        // Use .map (not .map_form) so the compiler can inspect metadata directly
-        // without running it through the standard map-literal evaluation path.
         new_items.append(self.allocator, CljVal{ .map = meta_map }) catch return error.OutOfMemory;
 
         const slice = new_items.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
         return CljVal{ .list = PersistentList.fromSlice(self.allocator, slice) catch return error.OutOfMemory };
     }
 
-    fn parseVector(self: *Parser) ParseError!CljVal {
-        _ = self.bump(); // consume '['
-        var vec = PersistentVector.empty;
-        while (self.current.tag != .rbracket) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const form = try self.parseForm();
-            vec = vec.conj(self.allocator, form) catch return error.OutOfMemory;
+    fn collectDefMeta(self: *Parser, id: ast.NodeId, meta_map: *PersistentHashMap) ParseError!ast.NodeId {
+        var cur = id;
+        while (self.tree.node(cur).tag == .meta) {
+            const meta_children = self.tree.children(cur);
+            if (meta_children.len != 2) return error.UnexpectedToken;
+
+            const key_id = meta_children[0];
+            if (self.tree.node(key_id).tag != .keyword) return error.UnexpectedToken;
+            const key = self.allocator.dupe(u8, self.tree.keywordValue(key_id)) catch return error.OutOfMemory;
+            meta_map.* = meta_map.put(self.allocator, CljVal{ .keyword = key }, CljVal{ .boolean = true }) catch return error.OutOfMemory;
+
+            cur = meta_children[1];
         }
-        _ = self.bump(); // consume ']'
+        return cur;
+    }
+
+    fn lowerVector(self: *Parser, id: ast.NodeId) ParseError!CljVal {
+        var vec = PersistentVector.empty;
+        for (self.tree.children(id)) |child| {
+            vec = vec.conj(self.allocator, try self.lowerNode(child)) catch return error.OutOfMemory;
+        }
         return CljVal{ .vector = vec };
     }
 
-    fn parseMap(self: *Parser) ParseError!CljVal {
-        _ = self.bump(); // consume '{'
+    fn lowerMap(self: *Parser, id: ast.NodeId) ParseError!CljVal {
         var vec = PersistentVector.empty;
-        while (self.current.tag != .rbrace) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const key = try self.parseForm();
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const val = try self.parseForm();
-            vec = vec.conj(self.allocator, key) catch return error.OutOfMemory;
-            vec = vec.conj(self.allocator, val) catch return error.OutOfMemory;
+        for (self.tree.children(id)) |child| {
+            vec = vec.conj(self.allocator, try self.lowerNode(child)) catch return error.OutOfMemory;
         }
-        _ = self.bump(); // consume '}'
         return CljVal{ .map_form = vec };
     }
 
-    fn parseSet(self: *Parser) ParseError!CljVal {
-        _ = self.bump(); // consume '#{'
+    fn lowerSet(self: *Parser, id: ast.NodeId) ParseError!CljVal {
         var vec = PersistentVector.empty;
-        while (self.current.tag != .rbrace) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const form = try self.parseForm();
-            vec = vec.conj(self.allocator, form) catch return error.OutOfMemory;
+        for (self.tree.children(id)) |child| {
+            vec = vec.conj(self.allocator, try self.lowerNode(child)) catch return error.OutOfMemory;
         }
-        _ = self.bump(); // consume '}'
         return CljVal{ .set_form = vec };
     }
 
-    fn parseQuote(self: *Parser) ParseError!CljVal {
-        _ = self.bump(); // consume '\''
-        const form = try self.parseForm();
-        // Build (quote <form>)
-        const quote_sym = CljVal{ .symbol = "quote" };
+    fn lowerWrapped(self: *Parser, id: ast.NodeId, head: []const u8) ParseError!CljVal {
+        const children = self.tree.children(id);
+        if (children.len != 1) return error.UnexpectedToken;
+
         var list = PersistentList.empty;
-        list = list.conj(self.allocator, form) catch return error.OutOfMemory;
-        list = list.conj(self.allocator, quote_sym) catch return error.OutOfMemory;
+        list = list.conj(self.allocator, try self.lowerNode(children[0])) catch return error.OutOfMemory;
+        list = list.conj(self.allocator, CljVal{ .symbol = head }) catch return error.OutOfMemory;
         return CljVal{ .list = list };
     }
 
-    fn parseWrapped(self: *Parser, head: []const u8) ParseError!CljVal {
-        _ = self.bump(); // consume the reader-macro token
-        const form = try self.parseForm();
-        const head_sym = CljVal{ .symbol = head };
-        var list = PersistentList.empty;
-        list = list.conj(self.allocator, form) catch return error.OutOfMemory;
-        list = list.conj(self.allocator, head_sym) catch return error.OutOfMemory;
-        return CljVal{ .list = list };
+    fn spanBetween(start: ast.Span, end: ast.Span) ast.Span {
+        return .{
+            .start = start.start,
+            .end = end.end,
+            .start_line = start.start_line,
+            .start_col = start.start_col,
+            .end_line = end.end_line,
+            .end_col = end.end_col,
+        };
+    }
+
+    fn spanFromTokenToNode(self: *const Parser, start: ast.Span, end_node: ast.NodeId) ast.Span {
+        const end = self.tree.node(end_node).span;
+        return .{
+            .start = start.start,
+            .end = end.end,
+            .start_line = start.start_line,
+            .start_col = start.start_col,
+            .end_line = end.end_line,
+            .end_col = end.end_col,
+        };
+    }
+
+    fn spanFromLexerState(source: []const u8, end_pos: u32, tok: Token) ast.Span {
+        const len: u32 = @intCast(tok.lexeme.len + @intFromBool(tok.tag == .keyword));
+        const start = end_pos - len;
+        const end_position = computeEndPosition(source[start..end_pos], tok.line, tok.col);
+        return .{
+            .start = start,
+            .end = end_pos,
+            .start_line = tok.line,
+            .start_col = tok.col,
+            .end_line = end_position.line,
+            .end_col = end_position.col,
+        };
+    }
+
+    fn computeEndPosition(bytes: []const u8, line: u32, col: u32) struct { line: u32, col: u32 } {
+        var end_line = line;
+        var end_col = col;
+        for (bytes) |byte| {
+            if (byte == '\n') {
+                end_line += 1;
+                end_col = 1;
+            } else {
+                end_col += 1;
+            }
+        }
+        return .{ .line = end_line, .col = end_col };
     }
 
     fn unescape(allocator: Allocator, raw: []const u8) ![]const u8 {

@@ -1,0 +1,178 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const NodeId = u32;
+pub const no_payload: u32 = std.math.maxInt(u32);
+
+pub const Span = struct {
+    start: u32,
+    end: u32,
+    start_line: u32,
+    start_col: u32,
+    end_line: u32,
+    end_col: u32,
+};
+
+pub const NodeTag = enum {
+    nil,
+    boolean,
+    integer,
+    float,
+    string,
+    symbol,
+    keyword,
+    list,
+    vector,
+    map,
+    set,
+    quote,
+    syntax_quote,
+    unquote,
+    unquote_splicing,
+    meta,
+};
+
+pub const Node = struct {
+    tag: NodeTag,
+    span: Span,
+    payload: u32 = no_payload,
+};
+
+const ChildRange = struct {
+    start: u32,
+    len: u32,
+};
+
+pub const Ast = struct {
+    allocator: Allocator,
+    nodes: std.ArrayListUnmanaged(Node) = .empty,
+    root_ids: std.ArrayListUnmanaged(NodeId) = .empty,
+    integers: std.ArrayListUnmanaged(i64) = .empty,
+    floats: std.ArrayListUnmanaged(f64) = .empty,
+    booleans: std.ArrayListUnmanaged(bool) = .empty,
+    strings: std.ArrayListUnmanaged([]const u8) = .empty,
+    symbols: std.ArrayListUnmanaged([]const u8) = .empty,
+    keywords: std.ArrayListUnmanaged([]const u8) = .empty,
+    ranges: std.ArrayListUnmanaged(ChildRange) = .empty,
+    child_ids: std.ArrayListUnmanaged(NodeId) = .empty,
+
+    pub fn init(allocator: Allocator) Ast {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn roots(self: *const Ast) []const NodeId {
+        return self.root_ids.items;
+    }
+
+    pub fn appendRoot(self: *Ast, id: NodeId) Allocator.Error!void {
+        try self.root_ids.append(self.allocator, id);
+    }
+
+    pub fn node(self: *const Ast, id: NodeId) Node {
+        return self.nodes.items[@intCast(id)];
+    }
+
+    pub fn integerValue(self: *const Ast, id: NodeId) i64 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .integer);
+        return self.integers.items[n.payload];
+    }
+
+    pub fn floatValue(self: *const Ast, id: NodeId) f64 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .float);
+        return self.floats.items[n.payload];
+    }
+
+    pub fn booleanValue(self: *const Ast, id: NodeId) bool {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .boolean);
+        return self.booleans.items[n.payload];
+    }
+
+    pub fn stringValue(self: *const Ast, id: NodeId) []const u8 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .string);
+        return self.strings.items[n.payload];
+    }
+
+    pub fn symbolName(self: *const Ast, id: NodeId) []const u8 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .symbol);
+        return self.symbols.items[n.payload];
+    }
+
+    pub fn keywordValue(self: *const Ast, id: NodeId) []const u8 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .keyword);
+        return self.keywords.items[n.payload];
+    }
+
+    pub fn children(self: *const Ast, id: NodeId) []const NodeId {
+        const n = self.node(id);
+        const range = self.ranges.items[n.payload];
+        const start: usize = @intCast(range.start);
+        const end = start + @as(usize, @intCast(range.len));
+        return self.child_ids.items[start..end];
+    }
+
+    pub fn appendNil(self: *Ast, span: Span) Allocator.Error!NodeId {
+        return self.appendNode(.{ .tag = .nil, .span = span });
+    }
+
+    pub fn appendBoolean(self: *Ast, value: bool, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.booleans.items.len);
+        try self.booleans.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .boolean, .span = span, .payload = payload });
+    }
+
+    pub fn appendInteger(self: *Ast, value: i64, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.integers.items.len);
+        try self.integers.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .integer, .span = span, .payload = payload });
+    }
+
+    pub fn appendFloat(self: *Ast, value: f64, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.floats.items.len);
+        try self.floats.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .float, .span = span, .payload = payload });
+    }
+
+    pub fn appendString(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.strings.items.len);
+        try self.strings.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .string, .span = span, .payload = payload });
+    }
+
+    pub fn appendSymbol(self: *Ast, name: []const u8, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.symbols.items.len);
+        try self.symbols.append(self.allocator, name);
+        return self.appendNode(.{ .tag = .symbol, .span = span, .payload = payload });
+    }
+
+    pub fn appendKeyword(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.keywords.items.len);
+        try self.keywords.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .keyword, .span = span, .payload = payload });
+    }
+
+    pub fn appendChildren(self: *Ast, tag: NodeTag, child_ids_slice: []const NodeId, span: Span) Allocator.Error!NodeId {
+        const child_start: u32 = @intCast(self.child_ids.items.len);
+        try self.child_ids.appendSlice(self.allocator, child_ids_slice);
+
+        const payload: u32 = @intCast(self.ranges.items.len);
+        try self.ranges.append(self.allocator, .{
+            .start = child_start,
+            .len = @intCast(child_ids_slice.len),
+        });
+        return self.appendNode(.{ .tag = tag, .span = span, .payload = payload });
+    }
+
+    fn appendNode(self: *Ast, n: Node) Allocator.Error!NodeId {
+        const id: NodeId = @intCast(self.nodes.items.len);
+        try self.nodes.append(self.allocator, n);
+        return id;
+    }
+};
+
+pub const NodePool = Ast;
