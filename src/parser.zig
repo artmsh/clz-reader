@@ -27,6 +27,7 @@ pub const Parser = struct {
     current: Token,
     current_span: ast.Span,
     tree: ast.Ast,
+    child_stack: std.ArrayListUnmanaged(ast.NodeId),
 
     pub fn init(allocator: Allocator, source: []const u8) Parser {
         var lex = Lexer.init(source);
@@ -38,6 +39,7 @@ pub const Parser = struct {
             .current = first,
             .current_span = first_span,
             .tree = ast.Ast.init(allocator),
+            .child_stack = .empty,
         };
     }
 
@@ -87,9 +89,10 @@ pub const Parser = struct {
 
     /// Parse all top-level forms until EOF. Returns slice of CljVals.
     pub fn parseAll(self: *Parser) ParseError![]CljVal {
+        const root_start = self.tree.roots().len;
         _ = try self.parseAllAst();
         var forms: std.ArrayListUnmanaged(CljVal) = .empty;
-        for (self.tree.roots()) |root| {
+        for (self.tree.roots()[root_start..]) |root| {
             const form = try self.lowerNode(root);
             forms.append(self.allocator, form) catch return error.OutOfMemory;
         }
@@ -146,53 +149,65 @@ pub const Parser = struct {
 
     fn parseListAst(self: *Parser) ParseError!ast.NodeId {
         const open = self.bump(); // consume '('
-        var children: std.ArrayListUnmanaged(ast.NodeId) = .empty;
+        const child_start = self.child_stack.items.len;
+        errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rparen) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
             const form = try self.parseFormAst();
-            children.append(self.allocator, form) catch return error.OutOfMemory;
+            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
         }
         const close = self.bump(); // consume ')'
-        return self.tree.appendChildren(.list, children.items, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        const id = self.tree.appendChildren(.list, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        self.child_stack.shrinkRetainingCapacity(child_start);
+        return id;
     }
 
     fn parseVectorAst(self: *Parser) ParseError!ast.NodeId {
         const open = self.bump(); // consume '['
-        var children: std.ArrayListUnmanaged(ast.NodeId) = .empty;
+        const child_start = self.child_stack.items.len;
+        errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbracket) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
             const form = try self.parseFormAst();
-            children.append(self.allocator, form) catch return error.OutOfMemory;
+            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
         }
         const close = self.bump(); // consume ']'
-        return self.tree.appendChildren(.vector, children.items, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        const id = self.tree.appendChildren(.vector, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        self.child_stack.shrinkRetainingCapacity(child_start);
+        return id;
     }
 
     fn parseMapAst(self: *Parser) ParseError!ast.NodeId {
         const open = self.bump(); // consume '{'
-        var children: std.ArrayListUnmanaged(ast.NodeId) = .empty;
+        const child_start = self.child_stack.items.len;
+        errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbrace) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
             const key = try self.parseFormAst();
             if (self.current.tag == .eof) return error.UnterminatedCollection;
             const val = try self.parseFormAst();
-            children.append(self.allocator, key) catch return error.OutOfMemory;
-            children.append(self.allocator, val) catch return error.OutOfMemory;
+            self.child_stack.append(self.allocator, key) catch return error.OutOfMemory;
+            self.child_stack.append(self.allocator, val) catch return error.OutOfMemory;
         }
         const close = self.bump(); // consume '}'
-        return self.tree.appendChildren(.map, children.items, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        const id = self.tree.appendChildren(.map, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        self.child_stack.shrinkRetainingCapacity(child_start);
+        return id;
     }
 
     fn parseSetAst(self: *Parser) ParseError!ast.NodeId {
         const open = self.bump(); // consume '#{'
-        var children: std.ArrayListUnmanaged(ast.NodeId) = .empty;
+        const child_start = self.child_stack.items.len;
+        errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbrace) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
             const form = try self.parseFormAst();
-            children.append(self.allocator, form) catch return error.OutOfMemory;
+            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
         }
         const close = self.bump(); // consume '}'
-        return self.tree.appendChildren(.set, children.items, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        const id = self.tree.appendChildren(.set, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        self.child_stack.shrinkRetainingCapacity(child_start);
+        return id;
     }
 
     fn parseWrapperAst(self: *Parser, tag: ast.NodeTag) ParseError!ast.NodeId {
@@ -263,6 +278,9 @@ pub const Parser = struct {
             try self.lowerNode(children[2])
         else
             .nil;
+        for (children[3..]) |extra_child| {
+            _ = try self.lowerNode(extra_child);
+        }
 
         var new_items: std.ArrayListUnmanaged(CljVal) = .empty;
         new_items.append(self.allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;

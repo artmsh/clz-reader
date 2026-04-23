@@ -60,6 +60,23 @@ pub const Ast = struct {
         return .{ .allocator = allocator };
     }
 
+    /// Frees side tables for non-arena callers. Parser-owned ASTs are usually
+    /// arena allocated and can also be released by deinitializing the arena.
+    pub fn deinit(self: *Ast) void {
+        const allocator = self.allocator;
+        self.nodes.deinit(allocator);
+        self.root_ids.deinit(allocator);
+        self.integers.deinit(allocator);
+        self.floats.deinit(allocator);
+        self.booleans.deinit(allocator);
+        self.strings.deinit(allocator);
+        self.symbols.deinit(allocator);
+        self.keywords.deinit(allocator);
+        self.ranges.deinit(allocator);
+        self.child_ids.deinit(allocator);
+        self.* = init(allocator);
+    }
+
     pub fn roots(self: *const Ast) []const NodeId {
         return self.root_ids.items;
     }
@@ -157,20 +174,29 @@ pub const Ast = struct {
     }
 
     pub fn appendChildren(self: *Ast, tag: NodeTag, child_ids_slice: []const NodeId, span: Span) Allocator.Error!NodeId {
-        const child_start: u32 = @intCast(self.child_ids.items.len);
-        try self.child_ids.appendSlice(self.allocator, child_ids_slice);
+        try self.child_ids.ensureUnusedCapacity(self.allocator, child_ids_slice.len);
+        try self.ranges.ensureUnusedCapacity(self.allocator, 1);
+        try self.nodes.ensureUnusedCapacity(self.allocator, 1);
 
+        const child_start: u32 = @intCast(self.child_ids.items.len);
+        self.child_ids.appendSliceAssumeCapacity(child_ids_slice);
         const payload: u32 = @intCast(self.ranges.items.len);
-        try self.ranges.append(self.allocator, .{
+        self.ranges.appendAssumeCapacity(.{
             .start = child_start,
-            .len = @intCast(child_ids_slice.len),
+            .len = @intCast(self.child_ids.items.len - @as(usize, @intCast(child_start))),
         });
-        return self.appendNode(.{ .tag = tag, .span = span, .payload = payload });
+        return self.appendNodeAssumeCapacity(.{ .tag = tag, .span = span, .payload = payload });
     }
 
     fn appendNode(self: *Ast, n: Node) Allocator.Error!NodeId {
         const id: NodeId = @intCast(self.nodes.items.len);
         try self.nodes.append(self.allocator, n);
+        return id;
+    }
+
+    fn appendNodeAssumeCapacity(self: *Ast, n: Node) NodeId {
+        const id: NodeId = @intCast(self.nodes.items.len);
+        self.nodes.appendAssumeCapacity(n);
         return id;
     }
 };
