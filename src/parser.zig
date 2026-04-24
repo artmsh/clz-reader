@@ -295,18 +295,8 @@ pub const Parser = struct {
             // Use `%` for position 1 if that's what the body uses, otherwise `%1`.
             const pname: []const u8 = if (pi == 1 and has_percent)
                 self.allocator.dupe(u8, "%") catch return error.OutOfMemory
-            else switch (pi) {
-                1 => self.allocator.dupe(u8, "%1") catch return error.OutOfMemory,
-                2 => self.allocator.dupe(u8, "%2") catch return error.OutOfMemory,
-                3 => self.allocator.dupe(u8, "%3") catch return error.OutOfMemory,
-                4 => self.allocator.dupe(u8, "%4") catch return error.OutOfMemory,
-                5 => self.allocator.dupe(u8, "%5") catch return error.OutOfMemory,
-                6 => self.allocator.dupe(u8, "%6") catch return error.OutOfMemory,
-                7 => self.allocator.dupe(u8, "%7") catch return error.OutOfMemory,
-                8 => self.allocator.dupe(u8, "%8") catch return error.OutOfMemory,
-                9 => self.allocator.dupe(u8, "%9") catch return error.OutOfMemory,
-                else => std.fmt.allocPrint(self.allocator, "%{d}", .{pi}) catch return error.OutOfMemory,
-            };
+            else
+                std.fmt.allocPrint(self.allocator, "%{d}", .{pi}) catch return error.OutOfMemory;
             const sym = self.tree.appendSymbol(pname, span) catch return error.OutOfMemory;
             self.child_stack.append(self.allocator, sym) catch return error.OutOfMemory;
         }
