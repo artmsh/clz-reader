@@ -245,8 +245,9 @@ pub const Parser = struct {
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rparen) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const form = try self.parseFormAst();
-            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+            if (try self.parseFormAstOpt()) |form| {
+                self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+            }
         }
         const close = self.bump(); // consume ')'
         const id = self.tree.appendChildren(.list, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
@@ -260,8 +261,9 @@ pub const Parser = struct {
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbracket) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const form = try self.parseFormAst();
-            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+            if (try self.parseFormAstOpt()) |form| {
+                self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+            }
         }
         const close = self.bump(); // consume ']'
         const id = self.tree.appendChildren(.vector, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
@@ -275,11 +277,15 @@ pub const Parser = struct {
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbrace) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const key = try self.parseFormAst();
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const val = try self.parseFormAst();
-            self.child_stack.append(self.allocator, key) catch return error.OutOfMemory;
-            self.child_stack.append(self.allocator, val) catch return error.OutOfMemory;
+            const key_opt = try self.parseFormAstOpt();
+            if (key_opt) |key| {
+                if (self.current.tag == .eof) return error.UnterminatedCollection;
+                if (self.current.tag == .rbrace) return error.UnexpectedToken; // key without value
+                const val = try self.parseFormAst(); // value slot is required
+                self.child_stack.append(self.allocator, key) catch return error.OutOfMemory;
+                self.child_stack.append(self.allocator, val) catch return error.OutOfMemory;
+            }
+            // key skipped → entire pair skipped; no value consumed
         }
         const close = self.bump(); // consume '}'
         const id = self.tree.appendChildren(.map, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
@@ -293,8 +299,9 @@ pub const Parser = struct {
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbrace) {
             if (self.current.tag == .eof) return error.UnterminatedCollection;
-            const form = try self.parseFormAst();
-            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+            if (try self.parseFormAstOpt()) |form| {
+                self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+            }
         }
         const close = self.bump(); // consume '}'
         const id = self.tree.appendChildren(.set, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
