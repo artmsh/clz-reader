@@ -23,6 +23,7 @@ pub const TokenTag = enum {
     deref, // @
     meta, // ^
     hash_set, // #{
+    hash_fn, // #(
     backtick, // `
     unquote, // ~
     splice_unquote, // ~@
@@ -79,6 +80,10 @@ pub const Lexer = struct {
             '@' => self.makeTokenAt(.deref, "@", start_line, start_col),
             '^' => self.makeTokenAt(.meta, "^", start_line, start_col),
             '#' => {
+                if (self.pos < self.source.len and self.source[self.pos] == '(') {
+                    _ = self.advance();
+                    return self.makeTokenAt(.hash_fn, "#(", start_line, start_col);
+                }
                 if (self.pos < self.source.len and self.source[self.pos] == '{') {
                     _ = self.advance();
                     return self.makeTokenAt(.hash_set, "#{", start_line, start_col);
@@ -218,7 +223,8 @@ pub const Lexer = struct {
             (c >= 'A' and c <= 'Z') or
             c == '_' or c == '-' or c == '+' or c == '*' or
             c == '/' or c == '!' or c == '?' or c == '.' or
-            c == '=' or c == '<' or c == '>' or c == '&';
+            c == '=' or c == '<' or c == '>' or c == '&' or
+            c == '%';
     }
 
     fn isSymbolChar(c: u8) bool {

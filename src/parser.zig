@@ -103,6 +103,7 @@ pub const Parser = struct {
             .lbracket => self.parseVectorAst(),
             .lbrace => self.parseMapAst(),
             .hash_set => self.parseSetAst(),
+            .hash_fn => try self.parseFnLiteralAst(),
             .quote => self.parseWrapperAst(.quote),
             .backtick => self.parseWrapperAst(.syntax_quote),
             .unquote => self.parseWrapperAst(.unquote),
@@ -257,6 +258,100 @@ pub const Parser = struct {
         const target = try self.parseFormAst();
         const children = [_]ast.NodeId{ metadata, target };
         return self.tree.appendChildren(.meta, &children, self.spanFromTokenToNode(tok.span, target)) catch return error.OutOfMemory;
+    }
+
+    fn parseFnLiteralAst(self: *Parser) ParseError!ast.NodeId {
+        const open = self.bump(); // consume '#('
+        // '#(' already consumed the opening paren. Parse all forms until ')' and
+        // wrap them into a single list node: #(f x y) → body list = (f x y).
+        const scratch_start = self.child_stack.items.len;
+        errdefer self.child_stack.shrinkRetainingCapacity(scratch_start);
+
+        while (self.current.tag != .rparen) {
+            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            const form = try self.parseFormAst();
+            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+        }
+        const close = self.bump(); // consume ')'
+        const span = spanBetween(open.span, close.span);
+
+        // Wrap all body forms into a single list node, then pop them from the scratch stack.
+        const body_list = self.tree.appendChildren(.list, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
+        self.child_stack.shrinkRetainingCapacity(scratch_start);
+
+        // Walk the body list to collect param info.
+        var max_n: u32 = 0;
+        var has_percent: bool = false; // bare `%`
+        var has_rest: bool = false;
+        self.collectFnLiteralArgs(body_list, &max_n, &has_percent, &has_rest);
+
+        // If bare `%` was seen, it counts as position 1.
+        if (has_percent and max_n < 1) max_n = 1;
+
+        // Build param symbols and the params vector [%1 %2 ... %N] (or [% ...]).
+        // scratch_start == self.child_stack.items.len here since we just shrunk.
+        var pi: u32 = 1;
+        while (pi <= max_n) : (pi += 1) {
+            // Use `%` for position 1 if that's what the body uses, otherwise `%1`.
+            const pname: []const u8 = if (pi == 1 and has_percent)
+                self.allocator.dupe(u8, "%") catch return error.OutOfMemory
+            else switch (pi) {
+                1 => self.allocator.dupe(u8, "%1") catch return error.OutOfMemory,
+                2 => self.allocator.dupe(u8, "%2") catch return error.OutOfMemory,
+                3 => self.allocator.dupe(u8, "%3") catch return error.OutOfMemory,
+                4 => self.allocator.dupe(u8, "%4") catch return error.OutOfMemory,
+                5 => self.allocator.dupe(u8, "%5") catch return error.OutOfMemory,
+                6 => self.allocator.dupe(u8, "%6") catch return error.OutOfMemory,
+                7 => self.allocator.dupe(u8, "%7") catch return error.OutOfMemory,
+                8 => self.allocator.dupe(u8, "%8") catch return error.OutOfMemory,
+                9 => self.allocator.dupe(u8, "%9") catch return error.OutOfMemory,
+                else => std.fmt.allocPrint(self.allocator, "%{d}", .{pi}) catch return error.OutOfMemory,
+            };
+            const sym = self.tree.appendSymbol(pname, span) catch return error.OutOfMemory;
+            self.child_stack.append(self.allocator, sym) catch return error.OutOfMemory;
+        }
+        if (has_rest) {
+            const amp = self.tree.appendSymbol(self.allocator.dupe(u8, "&") catch return error.OutOfMemory, span) catch return error.OutOfMemory;
+            self.child_stack.append(self.allocator, amp) catch return error.OutOfMemory;
+            const rest_sym = self.tree.appendSymbol(self.allocator.dupe(u8, "%&") catch return error.OutOfMemory, span) catch return error.OutOfMemory;
+            self.child_stack.append(self.allocator, rest_sym) catch return error.OutOfMemory;
+        }
+        const params_vec = self.tree.appendChildren(.vector, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
+        self.child_stack.shrinkRetainingCapacity(scratch_start);
+
+        // Build (fn params body) list using the scratch area.
+        const fn_sym = self.tree.appendSymbol(self.allocator.dupe(u8, "fn") catch return error.OutOfMemory, span) catch return error.OutOfMemory;
+        self.child_stack.append(self.allocator, fn_sym) catch return error.OutOfMemory;
+        self.child_stack.append(self.allocator, params_vec) catch return error.OutOfMemory;
+        self.child_stack.append(self.allocator, body_list) catch return error.OutOfMemory;
+        const fn_list = self.tree.appendChildren(.list, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
+        self.child_stack.shrinkRetainingCapacity(scratch_start);
+
+        return fn_list;
+    }
+
+    fn collectFnLiteralArgs(self: *const Parser, node_id: ast.NodeId, max_n: *u32, has_percent: *bool, has_rest: *bool) void {
+        const n = self.tree.node(node_id);
+        switch (n.tag) {
+            .symbol => {
+                const name = self.tree.symbolName(node_id);
+                if (std.mem.eql(u8, name, "%")) {
+                    has_percent.* = true;
+                } else if (std.mem.eql(u8, name, "%&")) {
+                    has_rest.* = true;
+                } else if (name.len > 1 and name[0] == '%') {
+                    if (std.fmt.parseInt(u32, name[1..], 10)) |n_val| {
+                        if (n_val > max_n.*) max_n.* = n_val;
+                    } else |_| {}
+                }
+            },
+            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .meta => {
+                for (self.tree.children(node_id)) |child_id| {
+                    self.collectFnLiteralArgs(child_id, max_n, has_percent, has_rest);
+                }
+            },
+            else => {},
+        }
     }
 
     fn lowerNode(self: *Parser, id: ast.NodeId) ParseError!CljVal {
