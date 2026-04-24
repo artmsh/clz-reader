@@ -10,6 +10,17 @@ const PersistentList = value_mod.PersistentList;
 const PersistentVector = value_mod.PersistentVector;
 const PersistentHashMap = value_mod.PersistentHashMap;
 
+/// Reader conditional features recognized at read time, in first-match precedence order.
+/// See docs/superpowers/specs/2026-04-24-reader-conditionals-design.md
+const ACTIVE_FEATURES = [_][]const u8{ "clz", "clj", "default" };
+
+fn isActiveFeature(keyword_name: []const u8) bool {
+    for (ACTIVE_FEATURES) |f| {
+        if (std.mem.eql(u8, f, keyword_name)) return true;
+    }
+    return false;
+}
+
 // Grammar (EBNF):
 //
 //   file      = form* EOF
@@ -80,8 +91,9 @@ pub const Parser = struct {
     /// Parse all top-level forms until EOF. Returns a source AST.
     pub fn parseAllAst(self: *Parser) ParseError!ast.Ast {
         while (self.current.tag != .eof) {
-            const form = try self.parseFormAst();
-            self.tree.appendRoot(form) catch return error.OutOfMemory;
+            if (try self.parseFormAstOpt()) |form| {
+                self.tree.appendRoot(form) catch return error.OutOfMemory;
+            }
         }
         const result = self.tree;
         self.tree = ast.Ast.init(self.allocator);
@@ -128,10 +140,35 @@ pub const Parser = struct {
         return (try self.parseFormAstOpt()) orelse error.UnexpectedToken;
     }
 
-    /// Stub: real implementation lands in Task 3.
+    /// Read `#?(:kw form :kw form ...)`. Returns the winning form's NodeId,
+    /// or null if no branch matched. Losing branches are still parsed (to
+    /// advance the token stream); their NodeIds are discarded — arena-owned
+    /// orphans that the parser's allocator reclaims on deinit.
     fn parseReaderCond(self: *Parser) ParseError!?ast.NodeId {
-        _ = self;
-        return error.UnexpectedToken;
+        _ = self.bump(); // consume .hash_cond
+        if (self.current.tag != .lparen) return error.UnexpectedToken;
+        _ = self.bump(); // consume '('
+
+        var picked: bool = false;
+        var winner: ?ast.NodeId = null;
+        while (self.current.tag != .rparen) {
+            if (self.current.tag == .eof) return error.UnexpectedToken;
+            if (self.current.tag != .keyword) return error.UnexpectedToken;
+            const key_tok = self.bump();
+            // Keyword lexeme does NOT include the leading ':' (lexer sets kw_start after consuming ':').
+            const key_name = key_tok.token.lexeme;
+            const is_match = !picked and isActiveFeature(key_name);
+
+            // value is required (odd-form check).
+            if (self.current.tag == .rparen or self.current.tag == .eof) return error.UnexpectedToken;
+            const form_opt = try self.parseFormAstOpt();
+            if (is_match) {
+                picked = true; // first-match latch — later matching keys are ignored.
+                winner = form_opt; // may be null if winning branch was itself a skipping #?.
+            }
+        }
+        _ = self.bump(); // consume ')'
+        return winner;
     }
 
     /// Parse all top-level forms until EOF. Returns slice of CljVals.
@@ -143,8 +180,10 @@ pub const Parser = struct {
     pub fn parseAll(self: *Parser) ParseError![]CljVal {
         var forms: std.ArrayListUnmanaged(CljVal) = .empty;
         while (self.current.tag != .eof) {
-            const form = try self.parseForm();
-            forms.append(self.allocator, form) catch return error.OutOfMemory;
+            if (try self.parseFormAstOpt()) |id| {
+                const form = try self.lowerNode(id);
+                forms.append(self.allocator, form) catch return error.OutOfMemory;
+            }
         }
         return forms.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
     }
