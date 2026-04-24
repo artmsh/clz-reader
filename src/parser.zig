@@ -88,33 +88,50 @@ pub const Parser = struct {
         return result;
     }
 
-    /// Parse a single form into the parser-owned AST.
-    pub fn parseFormAst(self: *Parser) ParseError!ast.NodeId {
+    /// Parse a single form. Returns null iff the input was a reader-conditional
+    /// form (`#?(...)`) whose branches did not match any active feature —
+    /// meaning the form is read, but contributes nothing to the stream.
+    ///
+    /// Callers that require a concrete form (wrapper reads after ' ~ ~@ ^,
+    /// map values, etc.) should call `parseFormAst` instead.
+    pub fn parseFormAstOpt(self: *Parser) ParseError!?ast.NodeId {
         return switch (self.current.tag) {
-            .integer => self.parseIntegerAst(),
-            .float => self.parseFloatAst(),
-            .string => self.parseStringAst(),
-            .symbol => self.parseSymbolAst(),
-            .keyword => self.parseKeywordAst(),
-            .kw_nil => self.parseNilAst(),
-            .kw_true => self.parseBooleanAst(true),
-            .kw_false => self.parseBooleanAst(false),
-            .lparen => self.parseListAst(),
-            .lbracket => self.parseVectorAst(),
-            .lbrace => self.parseMapAst(),
-            .hash_set => self.parseSetAst(),
-            .hash_fn => try self.parseFnLiteralAst(),
-            .quote => self.parseWrapperAst(.quote),
-            .backtick => self.parseWrapperAst(.syntax_quote),
-            .unquote => self.parseWrapperAst(.unquote),
-            .splice_unquote => self.parseWrapperAst(.unquote_splicing),
-            .meta => self.parseMetaAst(),
-            .hash_cond, .hash_cond_splice => error.UnexpectedToken,
+            .integer => @as(?ast.NodeId, try self.parseIntegerAst()),
+            .float => @as(?ast.NodeId, try self.parseFloatAst()),
+            .string => @as(?ast.NodeId, try self.parseStringAst()),
+            .symbol => @as(?ast.NodeId, try self.parseSymbolAst()),
+            .keyword => @as(?ast.NodeId, try self.parseKeywordAst()),
+            .kw_nil => @as(?ast.NodeId, try self.parseNilAst()),
+            .kw_true => @as(?ast.NodeId, try self.parseBooleanAst(true)),
+            .kw_false => @as(?ast.NodeId, try self.parseBooleanAst(false)),
+            .lparen => @as(?ast.NodeId, try self.parseListAst()),
+            .lbracket => @as(?ast.NodeId, try self.parseVectorAst()),
+            .lbrace => @as(?ast.NodeId, try self.parseMapAst()),
+            .hash_set => @as(?ast.NodeId, try self.parseSetAst()),
+            .hash_fn => @as(?ast.NodeId, try self.parseFnLiteralAst()),
+            .quote => @as(?ast.NodeId, try self.parseWrapperAst(.quote)),
+            .backtick => @as(?ast.NodeId, try self.parseWrapperAst(.syntax_quote)),
+            .unquote => @as(?ast.NodeId, try self.parseWrapperAst(.unquote)),
+            .splice_unquote => @as(?ast.NodeId, try self.parseWrapperAst(.unquote_splicing)),
+            .meta => @as(?ast.NodeId, try self.parseMetaAst()),
+            .hash_cond => self.parseReaderCond(),
+            .hash_cond_splice => error.UnexpectedToken,
             .rparen, .rbracket, .rbrace => error.UnexpectedToken,
             .eof => error.UnexpectedToken,
             .err => error.UnexpectedToken,
             .deref => error.UnexpectedToken,
         };
+    }
+
+    /// Parse a single form, requiring one (no skip). Thin wrapper over `parseFormAstOpt`.
+    pub fn parseFormAst(self: *Parser) ParseError!ast.NodeId {
+        return (try self.parseFormAstOpt()) orelse error.UnexpectedToken;
+    }
+
+    /// Stub: real implementation lands in Task 3.
+    fn parseReaderCond(self: *Parser) ParseError!?ast.NodeId {
+        _ = self;
+        return error.UnexpectedToken;
     }
 
     /// Parse all top-level forms until EOF. Returns slice of CljVals.
