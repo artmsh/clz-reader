@@ -37,6 +37,8 @@ fn isActiveFeature(keyword_name: []const u8) bool {
 //   unquote        = "~" form
 //   unquote-splicing = "~@" form
 //   meta-form = "^" form form
+//   reader-cond        = "#?"  "(" (KEYWORD form)* ")"     ; first-match feature selection
+//   reader-cond-splice = "#?@" "(" (KEYWORD form)* ")"     ; winning branch (list|vector) is spliced into parent
 
 const SpannedToken = struct {
     token: Token,
@@ -159,7 +161,7 @@ pub const Parser = struct {
         var picked: bool = false;
         var winner: ?ast.NodeId = null;
         while (self.current.tag != .rparen) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            if (self.current.tag == .eof) return error.UnexpectedToken;
             if (self.current.tag != .keyword) return error.UnexpectedToken;
             const kw_tok = self.bump(); // lexeme has no ':' prefix
             const is_match = !picked and isActiveFeature(kw_tok.token.lexeme);
