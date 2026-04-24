@@ -109,6 +109,7 @@ pub const Parser = struct {
             .unquote => self.parseWrapperAst(.unquote),
             .splice_unquote => self.parseWrapperAst(.unquote_splicing),
             .meta => self.parseMetaAst(),
+            .hash_cond, .hash_cond_splice => error.UnexpectedToken,
             .rparen, .rbracket, .rbrace => error.UnexpectedToken,
             .eof => error.UnexpectedToken,
             .err => error.UnexpectedToken,
