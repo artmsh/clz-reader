@@ -98,6 +98,12 @@ pub const Lexer = struct {
                     }
                     return self.makeTokenAt(.hash_cond, "#?", start_line, start_col);
                 }
+                // No regex engine: #"pat" parses as the string "pat" — see clz-regex-literal-shim memory.
+                if (self.pos < self.source.len and self.source[self.pos] == '"') {
+                    const str_start = self.pos;
+                    _ = self.advance();
+                    return self.readString(str_start, start_line, start_col);
+                }
                 return self.makeTokenAt(.err, "#", start_line, start_col);
             },
             '"' => self.readString(start, start_line, start_col),
