@@ -298,7 +298,22 @@ pub const Parser = struct {
             try self.appendFormOrSpliceToStack();
         }
         const close = self.bump(); // consume ')'
-        const id = self.tree.appendChildren(.list, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
+        const kids = self.child_stack.items[child_start..];
+        // Java-interop shim: (Object.) → (clz/sentinel). clz has no Java interop;
+        // this lets our port of clojure.core.server/repl-read use the canonical
+        // (Object.) form verbatim. Revisit when interop lands.
+        if (kids.len >= 1) {
+            const head = kids[0];
+            if (self.tree.node(head).tag == .symbol and
+                std.mem.eql(u8, self.tree.symbolName(head), "Object."))
+            {
+                const new_name = self.allocator.dupe(u8, "clz/sentinel") catch return error.OutOfMemory;
+                errdefer self.allocator.free(new_name);
+                const new_head = self.tree.appendSymbol(new_name, self.tree.node(head).span) catch return error.OutOfMemory;
+                kids[0] = new_head;
+            }
+        }
+        const id = self.tree.appendChildren(.list, kids, spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;
     }
