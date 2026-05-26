@@ -4,7 +4,9 @@ pub const TokenTag = enum {
     // literals
     integer,
     float,
+    character,
     string,
+    regex,
     symbol,
     keyword,
     // constants
@@ -26,6 +28,7 @@ pub const TokenTag = enum {
     hash_fn, // #(
     hash_cond, // #?
     hash_cond_splice, // #?@
+    hash_discard, // #_
     backtick, // `
     unquote, // ~
     splice_unquote, // ~@
@@ -82,6 +85,13 @@ pub const Lexer = struct {
             '@' => self.makeTokenAt(.deref, "@", start_line, start_col),
             '^' => self.makeTokenAt(.meta, "^", start_line, start_col),
             '#' => {
+                if (self.pos < self.source.len and self.source[self.pos] == '#') {
+                    _ = self.advance();
+                    while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
+                        _ = self.advance();
+                    }
+                    return self.makeTokenAt(.float, self.source[start..self.pos], start_line, start_col);
+                }
                 if (self.pos < self.source.len and self.source[self.pos] == '(') {
                     _ = self.advance();
                     return self.makeTokenAt(.hash_fn, "#(", start_line, start_col);
@@ -98,15 +108,19 @@ pub const Lexer = struct {
                     }
                     return self.makeTokenAt(.hash_cond, "#?", start_line, start_col);
                 }
-                // No regex engine: #"pat" parses as the string "pat" — see clz-regex-literal-shim memory.
                 if (self.pos < self.source.len and self.source[self.pos] == '"') {
                     const str_start = self.pos;
                     _ = self.advance();
-                    return self.readString(str_start, start_line, start_col);
+                    return self.readStringAs(.regex, str_start, start_line, start_col);
+                }
+                if (self.pos < self.source.len and self.source[self.pos] == '_') {
+                    _ = self.advance();
+                    return self.makeTokenAt(.hash_discard, "#_", start_line, start_col);
                 }
                 return self.makeTokenAt(.err, "#", start_line, start_col);
             },
-            '"' => self.readString(start, start_line, start_col),
+            '"' => self.readStringAs(.string, start, start_line, start_col),
+            '\\' => self.readCharacter(start, start_line, start_col),
             ':' => self.readKeyword(start_line, start_col),
             '-' => {
                 if (self.pos < self.source.len and isDigit(self.source[self.pos])) {
@@ -132,16 +146,23 @@ pub const Lexer = struct {
         };
     }
 
-    fn readString(self: *Lexer, start: u32, start_line: u32, start_col: u32) Token {
+    fn readStringAs(self: *Lexer, tag: TokenTag, start: u32, start_line: u32, start_col: u32) Token {
         while (self.pos < self.source.len) {
             const c = self.advance();
             if (c == '\\') {
                 if (self.pos < self.source.len) _ = self.advance(); // skip escaped char
             } else if (c == '"') {
-                return self.makeTokenAt(.string, self.source[start..self.pos], start_line, start_col);
+                return self.makeTokenAt(tag, self.source[start..self.pos], start_line, start_col);
             }
         }
         return self.makeTokenAt(.err, self.source[start..self.pos], start_line, start_col);
+    }
+
+    fn readCharacter(self: *Lexer, start: u32, start_line: u32, start_col: u32) Token {
+        while (self.pos < self.source.len and !isDelimiter(self.source[self.pos])) {
+            _ = self.advance();
+        }
+        return self.makeTokenAt(.character, self.source[start..self.pos], start_line, start_col);
     }
 
     fn readKeyword(self: *Lexer, start_line: u32, start_col: u32) Token {
@@ -163,6 +184,28 @@ pub const Lexer = struct {
                 is_float = true;
                 self.pos += 1;
                 self.col += 1;
+            } else if (c == '/') {
+                self.pos += 1;
+                self.col += 1;
+                while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                is_float = false;
+                break;
+            } else if (c == 'r' or c == 'R') {
+                self.pos += 1;
+                self.col += 1;
+                while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                break;
+            } else if (c == 'N' or c == 'M') {
+                self.pos += 1;
+                self.col += 1;
+                if (c == 'M') is_float = true;
+                break;
             } else {
                 break;
             }
@@ -240,10 +283,15 @@ pub const Lexer = struct {
             c == '_' or c == '-' or c == '+' or c == '*' or
             c == '/' or c == '!' or c == '?' or c == '.' or
             c == '=' or c == '<' or c == '>' or c == '&' or
-            c == '%';
+            c == '%' or c == '$';
     }
 
     fn isSymbolChar(c: u8) bool {
         return isSymbolStart(c) or isDigit(c) or c == '#' or c == '\'';
+    }
+
+    fn isDelimiter(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ',' or
+            c == '(' or c == ')' or c == '[' or c == ']' or c == '{' or c == '}';
     }
 };

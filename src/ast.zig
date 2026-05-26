@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const value_mod = @import("../data/value.zig");
 
 pub const NodeId = u32;
 pub const no_payload: u32 = std.math.maxInt(u32);
@@ -18,7 +19,12 @@ pub const NodeTag = enum {
     boolean,
     integer,
     float,
+    character,
     string,
+    regex,
+    ratio,
+    big_int,
+    big_decimal,
     symbol,
     keyword,
     list,
@@ -29,6 +35,7 @@ pub const NodeTag = enum {
     syntax_quote,
     unquote,
     unquote_splicing,
+    deref,
     meta,
 };
 
@@ -49,8 +56,13 @@ pub const Ast = struct {
     root_ids: std.ArrayListUnmanaged(NodeId) = .empty,
     integers: std.ArrayListUnmanaged(i64) = .empty,
     floats: std.ArrayListUnmanaged(f64) = .empty,
+    characters: std.ArrayListUnmanaged(u21) = .empty,
     booleans: std.ArrayListUnmanaged(bool) = .empty,
     strings: std.ArrayListUnmanaged([]const u8) = .empty,
+    regexes: std.ArrayListUnmanaged([]const u8) = .empty,
+    ratios: std.ArrayListUnmanaged(value_mod.Ratio) = .empty,
+    big_ints: std.ArrayListUnmanaged([]const u8) = .empty,
+    big_decimals: std.ArrayListUnmanaged([]const u8) = .empty,
     symbols: std.ArrayListUnmanaged([]const u8) = .empty,
     keywords: std.ArrayListUnmanaged([]const u8) = .empty,
     ranges: std.ArrayListUnmanaged(ChildRange) = .empty,
@@ -65,14 +77,22 @@ pub const Ast = struct {
     pub fn deinit(self: *Ast) void {
         const allocator = self.allocator;
         for (self.strings.items) |value| allocator.free(value);
+        for (self.regexes.items) |value| allocator.free(value);
+        for (self.big_ints.items) |value| allocator.free(value);
+        for (self.big_decimals.items) |value| allocator.free(value);
         for (self.symbols.items) |value| allocator.free(value);
         for (self.keywords.items) |value| allocator.free(value);
         self.nodes.deinit(allocator);
         self.root_ids.deinit(allocator);
         self.integers.deinit(allocator);
         self.floats.deinit(allocator);
+        self.characters.deinit(allocator);
         self.booleans.deinit(allocator);
         self.strings.deinit(allocator);
+        self.regexes.deinit(allocator);
+        self.ratios.deinit(allocator);
+        self.big_ints.deinit(allocator);
+        self.big_decimals.deinit(allocator);
         self.symbols.deinit(allocator);
         self.keywords.deinit(allocator);
         self.ranges.deinit(allocator);
@@ -104,6 +124,12 @@ pub const Ast = struct {
         return self.floats.items[n.payload];
     }
 
+    pub fn characterValue(self: *const Ast, id: NodeId) u21 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .character);
+        return self.characters.items[n.payload];
+    }
+
     pub fn booleanValue(self: *const Ast, id: NodeId) bool {
         const n = self.node(id);
         std.debug.assert(n.tag == .boolean);
@@ -114,6 +140,30 @@ pub const Ast = struct {
         const n = self.node(id);
         std.debug.assert(n.tag == .string);
         return self.strings.items[n.payload];
+    }
+
+    pub fn regexValue(self: *const Ast, id: NodeId) []const u8 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .regex);
+        return self.regexes.items[n.payload];
+    }
+
+    pub fn ratioValue(self: *const Ast, id: NodeId) value_mod.Ratio {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .ratio);
+        return self.ratios.items[n.payload];
+    }
+
+    pub fn bigIntValue(self: *const Ast, id: NodeId) []const u8 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .big_int);
+        return self.big_ints.items[n.payload];
+    }
+
+    pub fn bigDecimalValue(self: *const Ast, id: NodeId) []const u8 {
+        const n = self.node(id);
+        std.debug.assert(n.tag == .big_decimal);
+        return self.big_decimals.items[n.payload];
     }
 
     pub fn symbolName(self: *const Ast, id: NodeId) []const u8 {
@@ -158,12 +208,42 @@ pub const Ast = struct {
         return self.appendNode(.{ .tag = .float, .span = span, .payload = payload });
     }
 
+    pub fn appendCharacter(self: *Ast, value: u21, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.characters.items.len);
+        try self.characters.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .character, .span = span, .payload = payload });
+    }
+
     pub fn appendString(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
         // The AST owns scalar payload slices so deinit can release non-arena
         // parser allocations deterministically.
         const payload: u32 = @intCast(self.strings.items.len);
         try self.strings.append(self.allocator, value);
         return self.appendNode(.{ .tag = .string, .span = span, .payload = payload });
+    }
+
+    pub fn appendRegex(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.regexes.items.len);
+        try self.regexes.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .regex, .span = span, .payload = payload });
+    }
+
+    pub fn appendRatio(self: *Ast, value: value_mod.Ratio, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.ratios.items.len);
+        try self.ratios.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .ratio, .span = span, .payload = payload });
+    }
+
+    pub fn appendBigInt(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.big_ints.items.len);
+        try self.big_ints.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .big_int, .span = span, .payload = payload });
+    }
+
+    pub fn appendBigDecimal(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.big_decimals.items.len);
+        try self.big_decimals.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .big_decimal, .span = span, .payload = payload });
     }
 
     pub fn appendSymbol(self: *Ast, name: []const u8, span: Span) Allocator.Error!NodeId {

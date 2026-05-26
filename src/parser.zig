@@ -27,18 +27,20 @@ fn isActiveFeature(keyword_name: []const u8) bool {
 //
 //   file      = form* EOF
 //   form      = scalar | collection | wrapper | meta-form
-//   scalar    = INTEGER | FLOAT | STRING | SYMBOL | KEYWORD | "nil" | "true" | "false"
+//   scalar    = INTEGER | FLOAT | CHAR | STRING | REGEX | SYMBOL | KEYWORD | "nil" | "true" | "false"
 //   collection = list | vector | map | set
 //   list      = "(" form* ")"
 //   vector    = "[" form* "]"
 //   map       = "{" (form form)* "}"
 //   set       = "#{" form* "}"
-//   wrapper   = quote | syntax-quote | unquote | unquote-splicing
+//   wrapper   = quote | syntax-quote | unquote | unquote-splicing | deref
 //   quote          = "'" form
 //   syntax-quote   = "`" form
 //   unquote        = "~" form
 //   unquote-splicing = "~@" form
+//   deref          = "@" form
 //   meta-form = "^" form form
+//   discard   = "#_" form                                  ; read and throw away the next form
 //   reader-cond        = "#?"  "(" (KEYWORD form)* ")"     ; first-match feature selection
 //   reader-cond-splice = "#?@" "(" (KEYWORD form)* ")"     ; winning branch (list|vector) is spliced into parent
 
@@ -162,7 +164,9 @@ pub const Parser = struct {
         return switch (self.current.tag) {
             .integer => @as(?ast.NodeId, try self.parseIntegerAst()),
             .float => @as(?ast.NodeId, try self.parseFloatAst()),
+            .character => @as(?ast.NodeId, try self.parseCharacterAst()),
             .string => @as(?ast.NodeId, try self.parseStringAst()),
+            .regex => @as(?ast.NodeId, try self.parseRegexAst()),
             .symbol => @as(?ast.NodeId, try self.parseSymbolAst()),
             .keyword => @as(?ast.NodeId, try self.parseKeywordAst()),
             .kw_nil => @as(?ast.NodeId, try self.parseNilAst()),
@@ -177,19 +181,34 @@ pub const Parser = struct {
             .backtick => @as(?ast.NodeId, try self.parseWrapperAst(.syntax_quote)),
             .unquote => @as(?ast.NodeId, try self.parseWrapperAst(.unquote)),
             .splice_unquote => @as(?ast.NodeId, try self.parseWrapperAst(.unquote_splicing)),
+            .deref => @as(?ast.NodeId, try self.parseWrapperAst(.deref)),
             .meta => @as(?ast.NodeId, try self.parseMetaAst()),
             .hash_cond => self.parseReaderCond(),
             .hash_cond_splice => self.fail(error.UnexpectedToken),
+            .hash_discard => blk: {
+                _ = self.bump(); // consume #_
+                // Discard exactly one real datum. Loop past nested #_ and
+                // non-matching #?, both of which return null. parseFormAstOpt
+                // fails on eof/terminator, so a dangling #_ surfaces a clean
+                // UnexpectedToken via `try`.
+                while ((try self.parseFormAstOpt()) == null) {}
+                break :blk @as(?ast.NodeId, null);
+            },
             .rparen, .rbracket, .rbrace => self.fail(error.UnexpectedToken),
             .eof => self.fail(error.UnexpectedToken),
             .err => self.fail(error.UnexpectedToken),
-            .deref => self.fail(error.UnexpectedToken),
         };
     }
 
-    /// Parse a single form, requiring one (no skip). Thin wrapper over `parseFormAstOpt`.
+    /// Parse a single form, requiring one. Skips leading discards / non-matching
+    /// `#?` forms (each returns null) until a concrete form is read.
     pub fn parseFormAst(self: *Parser) ParseError!ast.NodeId {
-        return (try self.parseFormAstOpt()) orelse self.fail(error.UnexpectedToken);
+        while (true) {
+            if (try self.parseFormAstOpt()) |id| return id;
+            // null = #_ discard or non-matching #?; a required form keeps reading.
+            // parseFormAstOpt already failed (via try) on eof/terminator, so this
+            // loop cannot spin: every null-returning arm bumps >=1 token first.
+        }
     }
 
     /// Shared pair-reading loop for #?(...) and #?@(...).
@@ -287,14 +306,71 @@ pub const Parser = struct {
 
     fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
+        if (std.mem.indexOfAny(u8, tok.token.lexeme, "rR")) |radix_marker| {
+            const radix = std.fmt.parseInt(u8, tok.token.lexeme[0..radix_marker], 10) catch return self.failSpanned(error.UnexpectedToken, tok);
+            if (radix < 2 or radix > 36) return self.failSpanned(error.UnexpectedToken, tok);
+            const digits = tok.token.lexeme[radix_marker + 1 ..];
+            if (digits.len == 0) return self.failSpanned(error.UnexpectedToken, tok);
+            const val = std.fmt.parseInt(i64, digits, radix) catch return self.failSpanned(error.UnexpectedToken, tok);
+            return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
+        }
+        if (std.mem.indexOfScalar(u8, tok.token.lexeme, '/')) |slash| {
+            const lhs = tok.token.lexeme[0..slash];
+            const rhs = tok.token.lexeme[slash + 1 ..];
+            if (lhs.len == 0 or rhs.len == 0) return self.failSpanned(error.UnexpectedToken, tok);
+            const n = std.fmt.parseInt(i128, lhs, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
+            const d = std.fmt.parseInt(u128, rhs, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
+            if (d == 0) return self.failSpanned(error.UnexpectedToken, tok);
+            return self.tree.appendRatio(.{ .numerator = n, .denominator = d }, tok.span) catch return error.OutOfMemory;
+        }
+        if (std.mem.endsWith(u8, tok.token.lexeme, "N")) {
+            const raw = tok.token.lexeme[0 .. tok.token.lexeme.len - 1];
+            const val = self.allocator.dupe(u8, raw) catch return error.OutOfMemory;
+            errdefer self.allocator.free(val);
+            return self.tree.appendBigInt(val, tok.span) catch return error.OutOfMemory;
+        }
         const val = std.fmt.parseInt(i64, tok.token.lexeme, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
         return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseFloatAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
+        if (std.mem.eql(u8, tok.token.lexeme, "##NaN")) return self.tree.appendFloat(std.math.nan(f64), tok.span) catch return error.OutOfMemory;
+        if (std.mem.eql(u8, tok.token.lexeme, "##Inf")) return self.tree.appendFloat(std.math.inf(f64), tok.span) catch return error.OutOfMemory;
+        if (std.mem.eql(u8, tok.token.lexeme, "##-Inf")) return self.tree.appendFloat(-std.math.inf(f64), tok.span) catch return error.OutOfMemory;
+        if (std.mem.endsWith(u8, tok.token.lexeme, "M")) {
+            const raw = tok.token.lexeme[0 .. tok.token.lexeme.len - 1];
+            const val = self.allocator.dupe(u8, raw) catch return error.OutOfMemory;
+            errdefer self.allocator.free(val);
+            return self.tree.appendBigDecimal(val, tok.span) catch return error.OutOfMemory;
+        }
         const val = std.fmt.parseFloat(f64, tok.token.lexeme) catch return self.failSpanned(error.UnexpectedToken, tok);
         return self.tree.appendFloat(val, tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseCharacterAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const name = tok.token.lexeme[1..];
+        if (name.len == 0) return self.failSpanned(error.UnexpectedToken, tok);
+        const ch: u21 = if (std.mem.eql(u8, name, "newline"))
+            '\n'
+        else if (std.mem.eql(u8, name, "space"))
+            ' '
+        else if (std.mem.eql(u8, name, "tab"))
+            '\t'
+        else if (std.mem.eql(u8, name, "return"))
+            '\r'
+        else if (std.mem.eql(u8, name, "backspace"))
+            0x08
+        else if (std.mem.eql(u8, name, "formfeed"))
+            0x0c
+        else if (name.len == 5 and name[0] == 'u')
+            std.fmt.parseInt(u21, name[1..], 16) catch return self.failSpanned(error.UnexpectedToken, tok)
+        else if (name.len == 1)
+            name[0]
+        else
+            return self.failSpanned(error.UnexpectedToken, tok);
+        return self.tree.appendCharacter(ch, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseStringAst(self: *Parser) ParseError!ast.NodeId {
@@ -304,6 +380,14 @@ pub const Parser = struct {
         const unescaped = unescape(self.allocator, raw) catch return error.OutOfMemory;
         errdefer self.allocator.free(unescaped);
         return self.tree.appendString(unescaped, tok.span) catch return error.OutOfMemory;
+    }
+
+    fn parseRegexAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const raw = tok.token.lexeme[1 .. tok.token.lexeme.len - 1];
+        const unescaped = unescape(self.allocator, raw) catch return error.OutOfMemory;
+        errdefer self.allocator.free(unescaped);
+        return self.tree.appendRegex(unescaped, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
@@ -512,7 +596,7 @@ pub const Parser = struct {
                     } else |_| {}
                 }
             },
-            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .meta => {
+            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .meta => {
                 for (self.tree.children(node_id)) |child_id| {
                     self.collectFnLiteralArgs(child_id, max_n, has_percent, has_rest);
                 }
@@ -528,7 +612,12 @@ pub const Parser = struct {
             .boolean => CljVal{ .boolean = self.tree.booleanValue(id) },
             .integer => CljVal{ .integer = self.tree.integerValue(id) },
             .float => CljVal{ .float = self.tree.floatValue(id) },
+            .character => CljVal{ .character = self.tree.characterValue(id) },
             .string => CljVal{ .string = self.allocator.dupe(u8, self.tree.stringValue(id)) catch return error.OutOfMemory },
+            .regex => CljVal{ .regex = .{ .pattern = self.allocator.dupe(u8, self.tree.regexValue(id)) catch return error.OutOfMemory } },
+            .ratio => CljVal{ .ratio = self.tree.ratioValue(id) },
+            .big_int => CljVal{ .big_int = self.allocator.dupe(u8, self.tree.bigIntValue(id)) catch return error.OutOfMemory },
+            .big_decimal => CljVal{ .big_decimal = self.allocator.dupe(u8, self.tree.bigDecimalValue(id)) catch return error.OutOfMemory },
             .symbol => CljVal{ .symbol = self.allocator.dupe(u8, self.tree.symbolName(id)) catch return error.OutOfMemory },
             .keyword => CljVal{ .keyword = self.allocator.dupe(u8, self.tree.keywordValue(id)) catch return error.OutOfMemory },
             .list => self.lowerList(id),
@@ -539,6 +628,7 @@ pub const Parser = struct {
             .syntax_quote => self.lowerWrapped(id, "syntax-quote"),
             .unquote => self.lowerWrapped(id, "unquote"),
             .unquote_splicing => self.lowerWrapped(id, "unquote-splicing"),
+            .deref => self.lowerWrapped(id, "deref"),
             .meta => error.UnexpectedToken,
         };
     }
@@ -726,7 +816,12 @@ pub fn lowerAstNodeCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.No
         .boolean => CljVal{ .boolean = tree.booleanValue(id) },
         .integer => CljVal{ .integer = tree.integerValue(id) },
         .float => CljVal{ .float = tree.floatValue(id) },
+        .character => CljVal{ .character = tree.characterValue(id) },
         .string => CljVal{ .string = allocator.dupe(u8, tree.stringValue(id)) catch return error.OutOfMemory },
+        .regex => CljVal{ .regex = .{ .pattern = allocator.dupe(u8, tree.regexValue(id)) catch return error.OutOfMemory } },
+        .ratio => CljVal{ .ratio = tree.ratioValue(id) },
+        .big_int => CljVal{ .big_int = allocator.dupe(u8, tree.bigIntValue(id)) catch return error.OutOfMemory },
+        .big_decimal => CljVal{ .big_decimal = allocator.dupe(u8, tree.bigDecimalValue(id)) catch return error.OutOfMemory },
         .symbol => CljVal{ .symbol = allocator.dupe(u8, tree.symbolName(id)) catch return error.OutOfMemory },
         .keyword => CljVal{ .keyword = allocator.dupe(u8, tree.keywordValue(id)) catch return error.OutOfMemory },
         .list => lowerListCompat(allocator, tree, id),
@@ -737,6 +832,7 @@ pub fn lowerAstNodeCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.No
         .syntax_quote => lowerWrappedCompat(allocator, tree, id, "syntax-quote"),
         .unquote => lowerWrappedCompat(allocator, tree, id, "unquote"),
         .unquote_splicing => lowerWrappedCompat(allocator, tree, id, "unquote-splicing"),
+        .deref => lowerWrappedCompat(allocator, tree, id, "deref"),
         .meta => error.UnexpectedToken,
     };
 }
