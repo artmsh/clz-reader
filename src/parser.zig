@@ -53,6 +53,16 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
+/// First parse error encountered, with the offending token's lexeme and 1-based
+/// source location. `lexeme` aliases the source buffer, so it is only valid while
+/// the source outlives the Parser (true on every synchronous compile path).
+pub const Diagnostic = struct {
+    err: ParseError,
+    lexeme: []const u8,
+    line: u32,
+    col: u32,
+};
+
 pub const Parser = struct {
     lexer: Lexer,
     allocator: Allocator,
@@ -60,6 +70,9 @@ pub const Parser = struct {
     current_span: ast.Span,
     tree: ast.Ast,
     child_stack: std.ArrayListUnmanaged(ast.NodeId),
+    /// Set by the first `fail()` call. Deepest failing frame wins because outer
+    /// frames only propagate via `try`; they never call `fail()` themselves.
+    diag: ?Diagnostic = null,
 
     pub fn init(allocator: Allocator, source: []const u8) Parser {
         var lex = Lexer.init(source);
@@ -73,6 +86,34 @@ pub const Parser = struct {
             .tree = ast.Ast.init(allocator),
             .child_stack = .empty,
         };
+    }
+
+    /// Record a parse diagnostic for the current token and return the error.
+    /// First call wins, so the innermost failing frame is reported.
+    fn fail(self: *Parser, err: ParseError) ParseError {
+        if (self.diag == null) {
+            self.diag = .{
+                .err = err,
+                .lexeme = self.current.lexeme,
+                .line = self.current_span.start_line,
+                .col = self.current_span.start_col,
+            };
+        }
+        return err;
+    }
+
+    /// Like `fail`, but for an already-consumed token whose span is held in `tok`
+    /// (current/current_span have moved past it).
+    fn failSpanned(self: *Parser, err: ParseError, tok: SpannedToken) ParseError {
+        if (self.diag == null) {
+            self.diag = .{
+                .err = err,
+                .lexeme = tok.token.lexeme,
+                .line = tok.span.start_line,
+                .col = tok.span.start_col,
+            };
+        }
+        return err;
     }
 
     /// Releases parser-owned AST and scratch storage. Any CljVal slices returned
@@ -138,17 +179,17 @@ pub const Parser = struct {
             .splice_unquote => @as(?ast.NodeId, try self.parseWrapperAst(.unquote_splicing)),
             .meta => @as(?ast.NodeId, try self.parseMetaAst()),
             .hash_cond => self.parseReaderCond(),
-            .hash_cond_splice => error.UnexpectedToken,
-            .rparen, .rbracket, .rbrace => error.UnexpectedToken,
-            .eof => error.UnexpectedToken,
-            .err => error.UnexpectedToken,
-            .deref => error.UnexpectedToken,
+            .hash_cond_splice => self.fail(error.UnexpectedToken),
+            .rparen, .rbracket, .rbrace => self.fail(error.UnexpectedToken),
+            .eof => self.fail(error.UnexpectedToken),
+            .err => self.fail(error.UnexpectedToken),
+            .deref => self.fail(error.UnexpectedToken),
         };
     }
 
     /// Parse a single form, requiring one (no skip). Thin wrapper over `parseFormAstOpt`.
     pub fn parseFormAst(self: *Parser) ParseError!ast.NodeId {
-        return (try self.parseFormAstOpt()) orelse error.UnexpectedToken;
+        return (try self.parseFormAstOpt()) orelse self.fail(error.UnexpectedToken);
     }
 
     /// Shared pair-reading loop for #?(...) and #?@(...).
@@ -161,11 +202,11 @@ pub const Parser = struct {
         var picked = false;
         var winner: ?ast.NodeId = null;
         while (self.current.tag != .rparen) {
-            if (self.current.tag == .eof) return error.UnexpectedToken;
-            if (self.current.tag != .keyword) return error.UnexpectedToken;
+            if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
+            if (self.current.tag != .keyword) return self.fail(error.UnexpectedToken);
             const kw = self.bump();
             const is_match = !picked and isActiveFeature(kw.token.lexeme);
-            if (self.current.tag == .rparen or self.current.tag == .eof) return error.UnexpectedToken;
+            if (self.current.tag == .rparen or self.current.tag == .eof) return self.fail(error.UnexpectedToken);
             const form_opt = try self.parseFormAstOpt();
             if (is_match) {
                 picked = true; // first-match latch — later matching keys are ignored
@@ -182,13 +223,13 @@ pub const Parser = struct {
     /// matched. Winning branch MUST be a list or vector.
     fn parseReaderCondSplice(self: *Parser) ParseError![]const ast.NodeId {
         _ = self.bump(); // consume .hash_cond_splice
-        if (self.current.tag != .lparen) return error.UnexpectedToken;
+        if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
         _ = self.bump(); // consume '('
         const winner = try self.parseReaderCondPairs();
         if (winner) |id| {
             switch (self.tree.node(id).tag) {
                 .list, .vector => return self.tree.children(id),
-                else => return error.UnexpectedToken,
+                else => return self.fail(error.UnexpectedToken),
             }
         }
         return &[_]ast.NodeId{};
@@ -197,7 +238,7 @@ pub const Parser = struct {
     /// Read `#?(:kw form ...)`. Returns the winning form's NodeId or null.
     fn parseReaderCond(self: *Parser) ParseError!?ast.NodeId {
         _ = self.bump(); // consume .hash_cond
-        if (self.current.tag != .lparen) return error.UnexpectedToken;
+        if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
         _ = self.bump(); // consume '('
         return self.parseReaderCondPairs();
     }
@@ -246,13 +287,13 @@ pub const Parser = struct {
 
     fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        const val = std.fmt.parseInt(i64, tok.token.lexeme, 10) catch return error.UnexpectedToken;
+        const val = std.fmt.parseInt(i64, tok.token.lexeme, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
         return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseFloatAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        const val = std.fmt.parseFloat(f64, tok.token.lexeme) catch return error.UnexpectedToken;
+        const val = std.fmt.parseFloat(f64, tok.token.lexeme) catch return self.failSpanned(error.UnexpectedToken, tok);
         return self.tree.appendFloat(val, tok.span) catch return error.OutOfMemory;
     }
 
@@ -294,7 +335,7 @@ pub const Parser = struct {
         const child_start = self.child_stack.items.len;
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rparen) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
             try self.appendFormOrSpliceToStack();
         }
         const close = self.bump(); // consume ')'
@@ -323,7 +364,7 @@ pub const Parser = struct {
         const child_start = self.child_stack.items.len;
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbracket) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
             try self.appendFormOrSpliceToStack();
         }
         const close = self.bump(); // consume ']'
@@ -337,7 +378,7 @@ pub const Parser = struct {
         const child_start = self.child_stack.items.len;
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbrace) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
             if (self.current.tag == .hash_cond_splice) {
                 const spliced = try self.parseReaderCondSplice();
                 for (spliced) |c| {
@@ -347,21 +388,21 @@ pub const Parser = struct {
             }
             const key_opt = try self.parseFormAstOpt();
             if (key_opt) |key| {
-                if (self.current.tag == .eof) return error.UnterminatedCollection;
-                if (self.current.tag == .rbrace) return error.UnexpectedToken; // key without value
+                if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
+                if (self.current.tag == .rbrace) return self.fail(error.UnexpectedToken); // key without value
                 const val = try self.parseFormAst();
                 self.child_stack.append(self.allocator, key) catch return error.OutOfMemory;
                 self.child_stack.append(self.allocator, val) catch return error.OutOfMemory;
             } else {
                 // Key was a non-matching #?; consume and discard the paired value too.
-                if (self.current.tag == .eof) return error.UnterminatedCollection;
-                if (self.current.tag == .rbrace) return error.UnexpectedToken;
+                if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
+                if (self.current.tag == .rbrace) return self.fail(error.UnexpectedToken);
                 _ = try self.parseFormAstOpt();
             }
         }
         const close = self.bump(); // consume '}'
         const count = self.child_stack.items.len - child_start;
-        if (count % 2 != 0) return error.UnexpectedToken; // splice broke parity
+        if (count % 2 != 0) return self.fail(error.UnexpectedToken); // splice broke parity
         const id = self.tree.appendChildren(.map, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;
@@ -372,7 +413,7 @@ pub const Parser = struct {
         const child_start = self.child_stack.items.len;
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
         while (self.current.tag != .rbrace) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
             try self.appendFormOrSpliceToStack();
         }
         const close = self.bump(); // consume '}'
@@ -404,7 +445,7 @@ pub const Parser = struct {
         errdefer self.child_stack.shrinkRetainingCapacity(scratch_start);
 
         while (self.current.tag != .rparen) {
-            if (self.current.tag == .eof) return error.UnterminatedCollection;
+            if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
             const form = try self.parseFormAst();
             self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
         }
