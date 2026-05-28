@@ -38,6 +38,9 @@ pub const NodeTag = enum {
     deref,
     var_quote,
     meta,
+    // Tagged literal `#<tag> <form>`: two children [tag_symbol, value] via
+    // appendChildren (reuses the symbols side-table; no new payload table).
+    tagged_literal,
 };
 
 pub const Node = struct {

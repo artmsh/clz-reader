@@ -30,6 +30,7 @@ pub const TokenTag = enum {
     hash_cond_splice, // #?@
     hash_discard, // #_
     var_quote, // #'
+    tagged_literal, // #<tag> (e.g. #inst, #uuid, #some.ns.Record) — lexeme includes leading '#'
     backtick, // `
     unquote, // ~
     splice_unquote, // ~@
@@ -121,6 +122,17 @@ pub const Lexer = struct {
                 if (self.pos < self.source.len and self.source[self.pos] == '\'') {
                     _ = self.advance();
                     return self.makeTokenAt(.var_quote, "#'", start_line, start_col);
+                }
+                // Generic tagged literal `#<tag>` (e.g. #inst, #uuid,
+                // #some.ns.Record). Must be the LAST '#'-branch so the explicit
+                // macros above (#{ #( #? #?@ #" #_ #' ##) win. `:` is not a
+                // symbol-start, so `#:` falls through to .err (namespaced maps
+                // are out of scope). Lexeme includes the leading '#'.
+                if (self.pos < self.source.len and isSymbolStart(self.source[self.pos])) {
+                    while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
+                        _ = self.advance();
+                    }
+                    return self.makeTokenAt(.tagged_literal, self.source[start..self.pos], start_line, start_col);
                 }
                 return self.makeTokenAt(.err, "#", start_line, start_col);
             },

@@ -183,6 +183,7 @@ pub const Parser = struct {
             .splice_unquote => @as(?ast.NodeId, try self.parseWrapperAst(.unquote_splicing)),
             .deref => @as(?ast.NodeId, try self.parseWrapperAst(.deref)),
             .var_quote => @as(?ast.NodeId, try self.parseWrapperAst(.var_quote)),
+            .tagged_literal => @as(?ast.NodeId, try self.parseTaggedLiteralAst()),
             .meta => @as(?ast.NodeId, try self.parseMetaAst()),
             .hash_cond => self.parseReaderCond(),
             .hash_cond_splice => self.fail(error.UnexpectedToken),
@@ -525,6 +526,18 @@ pub const Parser = struct {
         return self.tree.appendChildren(tag, &children, self.spanFromTokenToNode(tok.span, child)) catch return error.OutOfMemory;
     }
 
+    fn parseTaggedLiteralAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump(); // consume `#<tag>` (lexeme includes leading '#')
+        const tag_name = tok.token.lexeme[1..]; // strip '#'
+        const tag_dup = self.allocator.dupe(u8, tag_name) catch return error.OutOfMemory;
+        const tag_node = self.tree.appendSymbol(tag_dup, tok.span) catch return error.OutOfMemory;
+        // Require a following form; a dangling `#foo` at EOF/terminator fails
+        // cleanly via parseFormAst.
+        const value = try self.parseFormAst();
+        const children = [_]ast.NodeId{ tag_node, value };
+        return self.tree.appendChildren(.tagged_literal, &children, self.spanFromTokenToNode(tok.span, value)) catch return error.OutOfMemory;
+    }
+
     fn parseMetaAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
         const metadata = try self.parseFormAst();
@@ -642,8 +655,24 @@ pub const Parser = struct {
             .unquote_splicing => self.lowerWrapped(id, "unquote-splicing"),
             .deref => self.lowerWrapped(id, "deref"),
             .var_quote => self.lowerWrapped(id, "var"),
+            .tagged_literal => self.lowerTaggedLiteral(id),
             .meta => error.UnexpectedToken,
         };
+    }
+
+    /// Resolve a known tagged literal (#inst/#uuid/#local-date) to its constant
+    /// CljVal for the read-string / datum path. Unknown tags and invalid known
+    /// literals surface UnexpectedToken (records are out of scope here; the
+    /// compile path emits a precise diagnostic for `-e`/source loads).
+    fn lowerTaggedLiteral(self: *Parser, id: ast.NodeId) ParseError!CljVal {
+        const children = self.tree.children(id);
+        if (children.len != 2) return error.UnexpectedToken;
+        const tag = self.tree.symbolName(children[0]);
+        const value_node = children[1];
+        if (self.tree.node(value_node).tag != .string) return self.fail(error.UnexpectedToken);
+        const value_str = self.tree.stringValue(value_node);
+        if (value_mod.tagToCljVal(tag, value_str)) |v| return v;
+        return self.fail(error.UnexpectedToken);
     }
 
     fn lowerList(self: *Parser, id: ast.NodeId) ParseError!CljVal {
@@ -847,8 +876,19 @@ pub fn lowerAstNodeCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.No
         .unquote_splicing => lowerWrappedCompat(allocator, tree, id, "unquote-splicing"),
         .deref => lowerWrappedCompat(allocator, tree, id, "deref"),
         .var_quote => lowerWrappedCompat(allocator, tree, id, "var"),
+        .tagged_literal => lowerTaggedLiteralCompat(tree, id),
         .meta => error.UnexpectedToken,
     };
+}
+
+fn lowerTaggedLiteralCompat(tree: *const ast.Ast, id: ast.NodeId) ParseError!CljVal {
+    const children = tree.children(id);
+    if (children.len != 2) return error.UnexpectedToken;
+    const tag = tree.symbolName(children[0]);
+    const value_node = children[1];
+    if (tree.node(value_node).tag != .string) return error.UnexpectedToken;
+    const value_str = tree.stringValue(value_node);
+    return value_mod.tagToCljVal(tag, value_str) orelse error.UnexpectedToken;
 }
 
 fn lowerListCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.NodeId) ParseError!CljVal {
