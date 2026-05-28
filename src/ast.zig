@@ -36,6 +36,7 @@ pub const NodeTag = enum {
     unquote,
     unquote_splicing,
     deref,
+    var_quote,
     meta,
 };
 

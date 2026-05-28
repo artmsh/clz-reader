@@ -182,6 +182,7 @@ pub const Parser = struct {
             .unquote => @as(?ast.NodeId, try self.parseWrapperAst(.unquote)),
             .splice_unquote => @as(?ast.NodeId, try self.parseWrapperAst(.unquote_splicing)),
             .deref => @as(?ast.NodeId, try self.parseWrapperAst(.deref)),
+            .var_quote => @as(?ast.NodeId, try self.parseWrapperAst(.var_quote)),
             .meta => @as(?ast.NodeId, try self.parseMetaAst()),
             .hash_cond => self.parseReaderCond(),
             .hash_cond_splice => self.fail(error.UnexpectedToken),
@@ -307,11 +308,14 @@ pub const Parser = struct {
     fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
         if (std.mem.indexOfAny(u8, tok.token.lexeme, "rR")) |radix_marker| {
-            const radix = std.fmt.parseInt(u8, tok.token.lexeme[0..radix_marker], 10) catch return self.failSpanned(error.UnexpectedToken, tok);
+            const negate = tok.token.lexeme.len > 0 and tok.token.lexeme[0] == '-';
+            const sign_off: usize = if (negate or (tok.token.lexeme.len > 0 and tok.token.lexeme[0] == '+')) 1 else 0;
+            const radix = std.fmt.parseInt(u8, tok.token.lexeme[sign_off..radix_marker], 10) catch return self.failSpanned(error.UnexpectedToken, tok);
             if (radix < 2 or radix > 36) return self.failSpanned(error.UnexpectedToken, tok);
             const digits = tok.token.lexeme[radix_marker + 1 ..];
             if (digits.len == 0) return self.failSpanned(error.UnexpectedToken, tok);
-            const val = std.fmt.parseInt(i64, digits, radix) catch return self.failSpanned(error.UnexpectedToken, tok);
+            const mag = std.fmt.parseInt(i64, digits, radix) catch return self.failSpanned(error.UnexpectedToken, tok);
+            const val = if (negate) -mag else mag;
             return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
         }
         if (std.mem.indexOfScalar(u8, tok.token.lexeme, '/')) |slash| {
@@ -329,8 +333,16 @@ pub const Parser = struct {
             errdefer self.allocator.free(val);
             return self.tree.appendBigInt(val, tok.span) catch return error.OutOfMemory;
         }
-        const val = std.fmt.parseInt(i64, tok.token.lexeme, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
-        return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
+        if (std.fmt.parseInt(i64, tok.token.lexeme, 10)) |val| {
+            return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
+        } else |err| switch (err) {
+            error.Overflow => {
+                const raw = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
+                errdefer self.allocator.free(raw);
+                return self.tree.appendBigInt(raw, tok.span) catch return error.OutOfMemory;
+            },
+            else => return self.failSpanned(error.UnexpectedToken, tok),
+        }
     }
 
     fn parseFloatAst(self: *Parser) ParseError!ast.NodeId {
@@ -596,7 +608,7 @@ pub const Parser = struct {
                     } else |_| {}
                 }
             },
-            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .meta => {
+            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta => {
                 for (self.tree.children(node_id)) |child_id| {
                     self.collectFnLiteralArgs(child_id, max_n, has_percent, has_rest);
                 }
@@ -629,6 +641,7 @@ pub const Parser = struct {
             .unquote => self.lowerWrapped(id, "unquote"),
             .unquote_splicing => self.lowerWrapped(id, "unquote-splicing"),
             .deref => self.lowerWrapped(id, "deref"),
+            .var_quote => self.lowerWrapped(id, "var"),
             .meta => error.UnexpectedToken,
         };
     }
@@ -833,6 +846,7 @@ pub fn lowerAstNodeCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.No
         .unquote => lowerWrappedCompat(allocator, tree, id, "unquote"),
         .unquote_splicing => lowerWrappedCompat(allocator, tree, id, "unquote-splicing"),
         .deref => lowerWrappedCompat(allocator, tree, id, "deref"),
+        .var_quote => lowerWrappedCompat(allocator, tree, id, "var"),
         .meta => error.UnexpectedToken,
     };
 }

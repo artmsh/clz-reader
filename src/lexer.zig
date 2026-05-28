@@ -29,6 +29,7 @@ pub const TokenTag = enum {
     hash_cond, // #?
     hash_cond_splice, // #?@
     hash_discard, // #_
+    var_quote, // #'
     backtick, // `
     unquote, // ~
     splice_unquote, // ~@
@@ -116,6 +117,10 @@ pub const Lexer = struct {
                 if (self.pos < self.source.len and self.source[self.pos] == '_') {
                     _ = self.advance();
                     return self.makeTokenAt(.hash_discard, "#_", start_line, start_col);
+                }
+                if (self.pos < self.source.len and self.source[self.pos] == '\'') {
+                    _ = self.advance();
+                    return self.makeTokenAt(.var_quote, "#'", start_line, start_col);
                 }
                 return self.makeTokenAt(.err, "#", start_line, start_col);
             },
