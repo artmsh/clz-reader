@@ -184,6 +184,7 @@ pub const Parser = struct {
             .deref => @as(?ast.NodeId, try self.parseWrapperAst(.deref)),
             .var_quote => @as(?ast.NodeId, try self.parseWrapperAst(.var_quote)),
             .tagged_literal => @as(?ast.NodeId, try self.parseTaggedLiteralAst()),
+            .namespaced_map => @as(?ast.NodeId, try self.parseNamespacedMapAst()),
             .meta => @as(?ast.NodeId, try self.parseMetaAst()),
             .hash_cond => self.parseReaderCond(),
             .hash_cond_splice => self.fail(error.UnexpectedToken),
@@ -538,6 +539,19 @@ pub const Parser = struct {
         return self.tree.appendChildren(.tagged_literal, &children, self.spanFromTokenToNode(tok.span, value)) catch return error.OutOfMemory;
     }
 
+    fn parseNamespacedMapAst(self: *Parser) ParseError!ast.NodeId {
+        const tok = self.bump(); // consume `#:...` (lexeme includes leading '#')
+        const spec = tok.token.lexeme[1..]; // strip '#'; keeps leading ':' (":ns" / "::" / "::alias")
+        const spec_dup = self.allocator.dupe(u8, spec) catch return error.OutOfMemory;
+        const spec_node = self.tree.appendSymbol(spec_dup, tok.span) catch return error.OutOfMemory;
+        // A map literal must follow. Namespace resolution + key qualification
+        // happen in the compiler, which holds the *ns*/alias context.
+        if (self.current.tag != .lbrace) return self.fail(error.UnexpectedToken);
+        const map_node = try self.parseMapAst();
+        const children = [_]ast.NodeId{ spec_node, map_node };
+        return self.tree.appendChildren(.namespaced_map, &children, self.spanFromTokenToNode(tok.span, map_node)) catch return error.OutOfMemory;
+    }
+
     fn parseMetaAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
         const metadata = try self.parseFormAst();
@@ -656,6 +670,9 @@ pub const Parser = struct {
             .deref => self.lowerWrapped(id, "deref"),
             .var_quote => self.lowerWrapped(id, "var"),
             .tagged_literal => self.lowerTaggedLiteral(id),
+            // Namespaced maps need *ns*/alias context the reader lacks; they are
+            // resolved by the compiler. This datum path (read-string/quote) can't.
+            .namespaced_map => error.UnexpectedToken,
             .meta => error.UnexpectedToken,
         };
     }
@@ -877,6 +894,7 @@ pub fn lowerAstNodeCompat(allocator: Allocator, tree: *const ast.Ast, id: ast.No
         .deref => lowerWrappedCompat(allocator, tree, id, "deref"),
         .var_quote => lowerWrappedCompat(allocator, tree, id, "var"),
         .tagged_literal => lowerTaggedLiteralCompat(tree, id),
+        .namespaced_map => error.UnexpectedToken, // resolved by the compiler (needs *ns*/alias context)
         .meta => error.UnexpectedToken,
     };
 }

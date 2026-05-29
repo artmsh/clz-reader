@@ -41,6 +41,11 @@ pub const NodeTag = enum {
     // Tagged literal `#<tag> <form>`: two children [tag_symbol, value] via
     // appendChildren (reuses the symbols side-table; no new payload table).
     tagged_literal,
+    // Namespaced map `#:ns{...}`/`#::{...}`/`#::alias{...}`: two children
+    // [spec_symbol, map] where spec_symbol holds the lexeme minus '#' (":ns",
+    // "::", "::alias") and map is a normal .map node. Keys are qualified by the
+    // compiler, which has the namespace/alias context the reader lacks.
+    namespaced_map,
 };
 
 pub const Node = struct {

@@ -31,6 +31,7 @@ pub const TokenTag = enum {
     hash_discard, // #_
     var_quote, // #'
     tagged_literal, // #<tag> (e.g. #inst, #uuid, #some.ns.Record) — lexeme includes leading '#'
+    namespaced_map, // #:ns / #:: / #::alias — lexeme is `#:`+spec; the map `{...}` is a separate token
     backtick, // `
     unquote, // ~
     splice_unquote, // ~@
@@ -123,11 +124,24 @@ pub const Lexer = struct {
                     _ = self.advance();
                     return self.makeTokenAt(.var_quote, "#'", start_line, start_col);
                 }
+                if (self.pos < self.source.len and self.source[self.pos] == ':') {
+                    // Namespaced map literal: `#:ns{...}`, `#::{...}` (auto-resolve to
+                    // current ns), `#::alias{...}`. Lexeme carries `#:` plus the spec;
+                    // the parser/compiler resolve the namespace. Stops at `{`/whitespace
+                    // — the map itself is a separate token.
+                    _ = self.advance(); // first ':'
+                    if (self.pos < self.source.len and self.source[self.pos] == ':') {
+                        _ = self.advance(); // second ':' → auto-resolve / alias form
+                    }
+                    while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
+                        _ = self.advance();
+                    }
+                    return self.makeTokenAt(.namespaced_map, self.source[start..self.pos], start_line, start_col);
+                }
                 // Generic tagged literal `#<tag>` (e.g. #inst, #uuid,
                 // #some.ns.Record). Must be the LAST '#'-branch so the explicit
-                // macros above (#{ #( #? #?@ #" #_ #' ##) win. `:` is not a
-                // symbol-start, so `#:` falls through to .err (namespaced maps
-                // are out of scope). Lexeme includes the leading '#'.
+                // macros above (#{ #( #? #?@ #" #_ #' ## #:) win. Lexeme includes
+                // the leading '#'.
                 if (self.pos < self.source.len and isSymbolStart(self.source[self.pos])) {
                     while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
                         _ = self.advance();
