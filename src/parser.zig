@@ -398,10 +398,12 @@ pub const Parser = struct {
 
     fn parseRegexAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
+        // Regex literal content is RAW: backslashes (\d, \(, \r?\n) are part of the
+        // pattern, not string escapes. Keep the source verbatim — no unescape.
         const raw = tok.token.lexeme[1 .. tok.token.lexeme.len - 1];
-        const unescaped = unescape(self.allocator, raw) catch return error.OutOfMemory;
-        errdefer self.allocator.free(unescaped);
-        return self.tree.appendRegex(unescaped, tok.span) catch return error.OutOfMemory;
+        const pattern = self.allocator.dupe(u8, raw) catch return error.OutOfMemory;
+        errdefer self.allocator.free(pattern);
+        return self.tree.appendRegex(pattern, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
