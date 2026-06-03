@@ -190,6 +190,10 @@ pub const Lexer = struct {
     }
 
     fn readCharacter(self: *Lexer, start: u32, start_line: u32, start_col: u32) Token {
+        if (self.pos >= self.source.len) {
+            return self.makeTokenAt(.err, self.source[start..self.pos], start_line, start_col);
+        }
+        _ = self.advance(); // always consume the first codepoint (handles delimiter chars like \( \) etc.)
         while (self.pos < self.source.len and !isDelimiter(self.source[self.pos])) {
             _ = self.advance();
         }
