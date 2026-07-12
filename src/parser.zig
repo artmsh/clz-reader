@@ -309,6 +309,17 @@ pub const Parser = struct {
 
     fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
+        hex: {
+            // 0x10 / -0xFF (the lexer only emits an x marker after a signed zero)
+            const lex = tok.token.lexeme;
+            const negate = lex.len > 0 and lex[0] == '-';
+            const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
+            if (lex.len < sign_off + 3 or lex[sign_off] != '0') break :hex;
+            if (lex[sign_off + 1] != 'x' and lex[sign_off + 1] != 'X') break :hex;
+            const mag = std.fmt.parseInt(i64, lex[sign_off + 2 ..], 16) catch return self.failSpanned(error.UnexpectedToken, tok);
+            const val = if (negate) -mag else mag;
+            return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
+        }
         if (std.mem.indexOfAny(u8, tok.token.lexeme, "rR")) |radix_marker| {
             const negate = tok.token.lexeme.len > 0 and tok.token.lexeme[0] == '-';
             const sign_off: usize = if (negate or (tok.token.lexeme.len > 0 and tok.token.lexeme[0] == '+')) 1 else 0;
