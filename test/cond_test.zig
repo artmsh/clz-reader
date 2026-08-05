@@ -154,11 +154,24 @@ test "reader-cond: non-winning branch with complex form is fully parsed" {
     try testing.expectEqual(@as(i64, 42), p.tree.integerValue(id.?));
 }
 
-test "reader-cond: map key skip also skips value" {
-    // {#?(:cljs :a) 1 :b 2} → {:b 2}
+test "reader-cond error: non-matching map key leaves value unpaired" {
+    // {#?(:cljs :a) 1 :b 2} — non-matching #? at key position contributes zero
+    // forms (like #_), so the flat form list is [1 :b 2] — odd, a real parity
+    // error. Conditionally dropping a whole key+value pair requires #?@
+    // splicing (see "reader-cond splice: map parity preserved"), not a bare
+    // #? or #_ at the key position — those only ever remove their own slot.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var p = Parser.init(arena.allocator(), "{#?(:cljs :a) 1 :b 2}");
+    defer p.deinit();
+    try testing.expectError(error.UnexpectedToken, p.parseFormAst());
+}
+
+test "map: chained #_#_ discards a whole key+value pair" {
+    // {#_#_:a 1 :b 2} → {:b 2} — the idiom clj-kondo's config.clj relies on.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = Parser.init(arena.allocator(), "{#_#_:a 1 :b 2}");
     defer p.deinit();
     const id = try p.parseFormAst();
     const children = p.tree.children(id);

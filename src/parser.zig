@@ -477,32 +477,19 @@ pub const Parser = struct {
         const open = self.bump(); // consume '{'
         const child_start = self.child_stack.items.len;
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
+        // Collect a flat form list, same as parseSetAst: appendFormOrSpliceToStack
+        // pushes zero items for a #_ discard or non-matching #? (whether the
+        // discard is a single form or a chained #_#_ that itself swallows two
+        // forms), and zero-or-more items for a #?@ splice. Reading key/value as
+        // two separate calls here previously mis-paired chained #_#_ discards,
+        // which clj-kondo's config.clj uses to drop a whole key+value pair.
         while (self.current.tag != .rbrace) {
             if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
-            if (self.current.tag == .hash_cond_splice) {
-                const spliced = try self.parseReaderCondSplice();
-                for (spliced) |c| {
-                    self.child_stack.append(self.allocator, c) catch return error.OutOfMemory;
-                }
-                continue;
-            }
-            const key_opt = try self.parseFormAstOpt();
-            if (key_opt) |key| {
-                if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
-                if (self.current.tag == .rbrace) return self.fail(error.UnexpectedToken); // key without value
-                const val = try self.parseFormAst();
-                self.child_stack.append(self.allocator, key) catch return error.OutOfMemory;
-                self.child_stack.append(self.allocator, val) catch return error.OutOfMemory;
-            } else {
-                // Key was a non-matching #?; consume and discard the paired value too.
-                if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
-                if (self.current.tag == .rbrace) return self.fail(error.UnexpectedToken);
-                _ = try self.parseFormAstOpt();
-            }
+            try self.appendFormOrSpliceToStack();
         }
         const close = self.bump(); // consume '}'
         const count = self.child_stack.items.len - child_start;
-        if (count % 2 != 0) return self.fail(error.UnexpectedToken); // splice broke parity
+        if (count % 2 != 0) return self.fail(error.UnexpectedToken); // odd number of forms
         const id = self.tree.appendChildren(.map, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;

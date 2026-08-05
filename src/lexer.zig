@@ -201,6 +201,13 @@ pub const Lexer = struct {
     }
 
     fn readKeyword(self: *Lexer, start_line: u32, start_col: u32) Token {
+        // `::name` is the auto-resolved-keyword shorthand. clz has no reader-level
+        // ns resolution, so the leading colons are consumed and the keyword is
+        // read as its bare name — without this the second ':' terminates the
+        // token and `::name` silently lexes as two separate tokens.
+        if (self.pos < self.source.len and self.source[self.pos] == ':') {
+            _ = self.advance();
+        }
         const kw_start = self.pos;
         while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
             _ = self.advance();
