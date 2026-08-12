@@ -243,6 +243,31 @@ pub const Lexer = struct {
                     self.col += 1;
                 }
                 break;
+            } else if ((c == 'x' or c == 'X') and !is_float and isZeroPrefix(self.source[start..self.pos])) {
+                // hex literal: 0x10 / -0xFF
+                self.pos += 1;
+                self.col += 1;
+                while (self.pos < self.source.len and std.ascii.isHex(self.source[self.pos])) {
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                break;
+            } else if (c == 'e' or c == 'E') {
+                // exponent: 1e5 / 1.5e-3; only if followed by digits (else "1e" lexes as 1 + symbol e)
+                var look = self.pos + 1;
+                if (look < self.source.len and (self.source[look] == '+' or self.source[look] == '-')) look += 1;
+                if (look < self.source.len and isDigit(self.source[look])) {
+                    is_float = true;
+                    while (self.pos < look) {
+                        self.pos += 1;
+                        self.col += 1;
+                    }
+                    while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
+                        self.pos += 1;
+                        self.col += 1;
+                    }
+                }
+                break;
             } else if (c == 'N' or c == 'M') {
                 self.pos += 1;
                 self.col += 1;
@@ -317,6 +342,13 @@ pub const Lexer = struct {
 
     fn isDigit(c: u8) bool {
         return c >= '0' and c <= '9';
+    }
+
+    /// Number lexeme consumed so far is exactly a (possibly signed) zero —
+    /// the only place a hex `x` marker is valid.
+    fn isZeroPrefix(lexeme: []const u8) bool {
+        return std.mem.eql(u8, lexeme, "0") or
+            std.mem.eql(u8, lexeme, "-0") or std.mem.eql(u8, lexeme, "+0");
     }
 
     fn isSymbolStart(c: u8) bool {
