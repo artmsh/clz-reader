@@ -79,7 +79,7 @@ pub const Parser = struct {
     pub fn init(allocator: Allocator, source: []const u8) Parser {
         var lex = Lexer.init(source);
         const first = lex.next();
-        const first_span = spanFromLexerState(lex.source, lex.pos, first);
+        const first_span = spanFromLexerState(lex.pos, lex.line, lex.col, first);
         return .{
             .lexer = lex,
             .allocator = allocator,
@@ -131,7 +131,7 @@ pub const Parser = struct {
         const prev = self.current;
         const prev_span = self.current_span;
         self.current = self.lexer.next();
-        self.current_span = spanFromLexerState(self.lexer.source, self.lexer.pos, self.current);
+        self.current_span = spanFromLexerState(self.lexer.pos, self.lexer.line, self.lexer.col, self.current);
         return .{ .token = prev, .span = prev_span };
     }
 
@@ -812,32 +812,24 @@ pub const Parser = struct {
         };
     }
 
-    fn spanFromLexerState(source: []const u8, end_pos: u32, tok: Token) ast.Span {
+    /// Builds the span for `tok`, given the lexer's position/line/col *right
+    /// after* `tok` was lexed (i.e. captured immediately following the
+    /// `lexer.next()` call that produced `tok`). The lexer already tracks
+    /// line/col incrementally byte-by-byte in `advance()` (and the inlined
+    /// equivalent in number/symbol/keyword scanning), so `end_line`/`end_col`
+    /// here are exactly the token's end position — no need to re-derive them
+    /// by rescanning the token's source bytes.
+    fn spanFromLexerState(end_pos: u32, end_line: u32, end_col: u32, tok: Token) ast.Span {
         const len: u32 = @intCast(tok.lexeme.len + @intFromBool(tok.tag == .keyword));
         const start = end_pos - len;
-        const end_position = computeEndPosition(source[start..end_pos], tok.line, tok.col);
         return .{
             .start = start,
             .end = end_pos,
             .start_line = tok.line,
             .start_col = tok.col,
-            .end_line = end_position.line,
-            .end_col = end_position.col,
+            .end_line = end_line,
+            .end_col = end_col,
         };
-    }
-
-    fn computeEndPosition(bytes: []const u8, line: u32, col: u32) struct { line: u32, col: u32 } {
-        var end_line = line;
-        var end_col = col;
-        for (bytes) |byte| {
-            if (byte == '\n') {
-                end_line += 1;
-                end_col = 1;
-            } else {
-                end_col += 1;
-            }
-        }
-        return .{ .line = end_line, .col = end_col };
     }
 
     fn unescape(allocator: Allocator, raw: []const u8) ![]const u8 {
