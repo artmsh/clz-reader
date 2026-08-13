@@ -729,10 +729,12 @@ pub const Parser = struct {
                 if (self.tree.node(extra_id).tag == .meta) return error.UnexpectedToken;
             }
         }
-        const val_form: CljVal = if (children.len >= 3)
-            try self.lowerNode(children[2])
+        const first_value_id = if (children.len >= 3) children[2] else null;
+        const value_id = if (first_value_id) |id|
+            if (self.tree.node(id).tag == .string and children.len >= 4) children[3] else id
         else
-            .nil;
+            null;
+        const val_form: CljVal = if (value_id) |id| try self.lowerNode(id) else .nil;
 
         var new_items: std.ArrayListUnmanaged(CljVal) = .empty;
         new_items.append(self.allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;
