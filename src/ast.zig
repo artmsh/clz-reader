@@ -27,6 +27,7 @@ pub const NodeTag = enum {
     big_decimal,
     symbol,
     keyword,
+    auto_keyword,
     list,
     vector,
     map,
@@ -183,7 +184,7 @@ pub const Ast = struct {
 
     pub fn keywordValue(self: *const Ast, id: NodeId) []const u8 {
         const n = self.node(id);
-        std.debug.assert(n.tag == .keyword);
+        std.debug.assert(n.tag == .keyword or n.tag == .auto_keyword);
         return self.keywords.items[n.payload];
     }
 
@@ -269,6 +270,12 @@ pub const Ast = struct {
         const payload: u32 = @intCast(self.keywords.items.len);
         try self.keywords.append(self.allocator, value);
         return self.appendNode(.{ .tag = .keyword, .span = span, .payload = payload });
+    }
+
+    pub fn appendAutoKeyword(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
+        const payload: u32 = @intCast(self.keywords.items.len);
+        try self.keywords.append(self.allocator, value);
+        return self.appendNode(.{ .tag = .auto_keyword, .span = span, .payload = payload });
     }
 
     pub fn appendChildren(self: *Ast, tag: NodeTag, child_ids_slice: []const NodeId, span: Span) Allocator.Error!NodeId {

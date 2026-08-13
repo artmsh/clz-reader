@@ -9,6 +9,7 @@ pub const TokenTag = enum {
     regex,
     symbol,
     keyword,
+    auto_keyword,
     // constants
     kw_nil,
     kw_true,
@@ -201,18 +202,16 @@ pub const Lexer = struct {
     }
 
     fn readKeyword(self: *Lexer, start_line: u32, start_col: u32) Token {
-        // `::name` is the auto-resolved-keyword shorthand. clz has no reader-level
-        // ns resolution, so the leading colons are consumed and the keyword is
-        // read as its bare name — without this the second ':' terminates the
-        // token and `::name` silently lexes as two separate tokens.
+        var tag: TokenTag = .keyword;
         if (self.pos < self.source.len and self.source[self.pos] == ':') {
             _ = self.advance();
+            tag = .auto_keyword;
         }
         const kw_start = self.pos;
         while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
             _ = self.advance();
         }
-        return self.makeTokenAt(.keyword, self.source[kw_start..self.pos], start_line, start_col);
+        return self.makeTokenAt(tag, self.source[kw_start..self.pos], start_line, start_col);
     }
 
     fn readNumber(self: *Lexer, start: u32, start_line: u32, start_col: u32) Token {

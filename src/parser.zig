@@ -169,6 +169,7 @@ pub const Parser = struct {
             .regex => @as(?ast.NodeId, try self.parseRegexAst()),
             .symbol => @as(?ast.NodeId, try self.parseSymbolAst()),
             .keyword => @as(?ast.NodeId, try self.parseKeywordAst()),
+            .auto_keyword => @as(?ast.NodeId, try self.parseKeywordAst()),
             .kw_nil => @as(?ast.NodeId, try self.parseNilAst()),
             .kw_true => @as(?ast.NodeId, try self.parseBooleanAst(true)),
             .kw_false => @as(?ast.NodeId, try self.parseBooleanAst(false)),
@@ -428,7 +429,11 @@ pub const Parser = struct {
         const tok = self.bump();
         const name = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
         errdefer self.allocator.free(name);
-        return self.tree.appendKeyword(name, tok.span) catch return error.OutOfMemory;
+        return switch (tok.token.tag) {
+            .keyword => self.tree.appendKeyword(name, tok.span),
+            .auto_keyword => self.tree.appendAutoKeyword(name, tok.span),
+            else => unreachable,
+        } catch return error.OutOfMemory;
     }
 
     fn parseNilAst(self: *Parser) ParseError!ast.NodeId {
@@ -658,7 +663,7 @@ pub const Parser = struct {
             .big_int => CljVal{ .big_int = self.allocator.dupe(u8, self.tree.bigIntValue(id)) catch return error.OutOfMemory },
             .big_decimal => CljVal{ .big_decimal = self.allocator.dupe(u8, self.tree.bigDecimalValue(id)) catch return error.OutOfMemory },
             .symbol => CljVal{ .symbol = self.allocator.dupe(u8, self.tree.symbolName(id)) catch return error.OutOfMemory },
-            .keyword => CljVal{ .keyword = self.allocator.dupe(u8, self.tree.keywordValue(id)) catch return error.OutOfMemory },
+            .keyword, .auto_keyword => CljVal{ .keyword = self.allocator.dupe(u8, self.tree.keywordValue(id)) catch return error.OutOfMemory },
             .list => self.lowerList(id),
             .vector => self.lowerVector(id),
             .map => self.lowerMap(id),
@@ -820,7 +825,12 @@ pub const Parser = struct {
     /// here are exactly the token's end position — no need to re-derive them
     /// by rescanning the token's source bytes.
     fn spanFromLexerState(end_pos: u32, end_line: u32, end_col: u32, tok: Token) ast.Span {
-        const len: u32 = @intCast(tok.lexeme.len + @intFromBool(tok.tag == .keyword));
+        const prefix_len: u32 = switch (tok.tag) {
+            .keyword => 1,
+            .auto_keyword => 2,
+            else => 0,
+        };
+        const len: u32 = @intCast(tok.lexeme.len + prefix_len);
         const start = end_pos - len;
         return .{
             .start = start,
