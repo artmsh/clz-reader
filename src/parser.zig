@@ -658,7 +658,10 @@ pub const Parser = struct {
             .float => CljVal{ .float = self.tree.floatValue(id) },
             .character => CljVal{ .character = self.tree.characterValue(id) },
             .string => CljVal{ .string = self.allocator.dupe(u8, self.tree.stringValue(id)) catch return error.OutOfMemory },
-            .regex => CljVal{ .regex = .{ .pattern = self.allocator.dupe(u8, self.tree.regexValue(id)) catch return error.OutOfMemory } },
+            .regex => blk: {
+                const pat = self.allocator.dupe(u8, self.tree.regexValue(id)) catch return error.OutOfMemory;
+                break :blk CljVal{ .regex = value_mod.Regex.init(self.allocator, pat) catch return error.OutOfMemory };
+            },
             .ratio => CljVal{ .ratio = self.tree.ratioValue(id) },
             .big_int => CljVal{ .big_int = self.allocator.dupe(u8, self.tree.bigIntValue(id)) catch return error.OutOfMemory },
             .big_decimal => CljVal{ .big_decimal = self.allocator.dupe(u8, self.tree.bigDecimalValue(id)) catch return error.OutOfMemory },
