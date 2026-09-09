@@ -12,7 +12,7 @@ const PersistentHashMap = value_mod.PersistentHashMap;
 
 /// Reader conditional features recognized at read time. Source order within a
 /// `#?` form determines first-match precedence; this set just tells us which
-/// keywords are "active". See docs/archive/specs/2026-04-24-reader-conditionals-design.md
+/// keywords are "active". Design (removed in clz#284): git show 38d6080:docs/archive/specs/2026-04-24-reader-conditionals-design.md
 const ACTIVE_FEATURES = std.StaticStringMap(void).initComptime(.{
     .{ "clz", {} },
     .{ "clj", {} },
