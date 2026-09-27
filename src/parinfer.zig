@@ -1,4 +1,4 @@
-// src/reader/parinfer.zig
+// src/zig/reader/parinfer.zig
 const std = @import("std");
 const bracket_check = @import("bracket_check.zig");
 const ScanState = bracket_check.ScanState;
