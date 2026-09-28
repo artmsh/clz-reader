@@ -1,0 +1,215 @@
+//! Token tape — stage 1 of the reader (clz#456 part 2). Struct-of-arrays, one
+//! entry per token in source order, terminated by exactly one `.eof`. Stage 2
+//! (`parser.zig`) reads only the tape and never the lexer. Line/col are not
+//! stored: they are derived from byte offsets via `newlines` (spec §2). Part 2
+//! already uses SIMD within `build` for newline scanning (see `scanNewlines`);
+//! part 4 replaces `build` with SIMD *tokenization* (batching `Lexer.next()`
+//! itself), and part 5 adds a bracket-pair table — neither touches stage 2.
+//! Immutable after `build`; owns its arrays, freed by `deinit`.
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const lexer_mod = @import("lexer.zig");
+const ast = @import("ast.zig");
+
+pub const TokenTag = lexer_mod.TokenTag;
+pub const BuildError = error{ OutOfMemory, SourceTooLarge };
+
+/// Bytes of a token's span that precede its lexeme: `:` of a keyword, `::` of
+/// an auto-keyword, `#` of a regex. Every lexeme ends at its span end.
+/// Does NOT cover `.err`: an `.err` token's prefix depends on how the token
+/// was reached (e.g. an unterminated `#"...` regex), not just its tag — see
+/// `lexemePrefixLen`, the only place lexeme starts are derived from spans.
+fn prefixLen(tag: TokenTag) u32 {
+    return switch (tag) {
+        .keyword => 1,
+        .auto_keyword => 2,
+        .regex => 1,
+        else => 0,
+    };
+}
+
+/// The single source of truth for where a token's lexeme starts within its
+/// span `source[start..end]`. For every tag but `.err` this is `prefixLen`.
+/// An `.err` token has no tag-only rule: an unterminated regex (`#"...`)
+/// starts its span at the `#` (spec T1: tape stores the lexer's true token
+/// start) but the lexeme itself is the `"...` that follows, exactly like a
+/// terminated `.regex` token — so it gets the same 1-byte `#` prefix, but
+/// only when that `#` is actually there and the token is more than the bare
+/// `#` (a lone unmatched `#` is its own 1-byte `.err` with no prefix).
+pub fn lexemePrefixLen(tag: TokenTag, source: []const u8, start: u32, end: u32) u32 {
+    if (tag == .err) {
+        return if (end - start > 1 and source[start] == '#') 1 else 0;
+    }
+    return prefixLen(tag);
+}
+
+pub const LineCol = struct { line: u32, col: u32 };
+
+/// Forward cursor over `newlines`. Offsets must be queried in non-decreasing
+/// order (tokens are; spec T2), making a whole parse O(tokens + lines). The
+/// common query (no newline crossed since the last one) is one compare.
+pub const LineCursor = struct {
+    /// Newlines at offsets < the last query.
+    k: u32 = 0,
+    /// `newlines[k-1]`, or maxInt when k == 0, so `col = x -% base` either way.
+    base: u32 = std.math.maxInt(u32),
+    /// Lower bound on `newlines[k]` (maxInt past the last newline); 0 until the
+    /// first seek. A query `x` needs a seek only when `next < x`.
+    next: u32 = 0,
+    /// Last query, for the ordering check in safe builds only.
+    last: u32 = 0,
+
+    pub inline fn lineCol(self: *LineCursor, newlines: []const u32, x: u32) LineCol {
+        if (std.debug.runtime_safety) {
+            std.debug.assert(x >= self.last);
+            self.last = x;
+        }
+        if (self.next < x) self.seek(newlines, x);
+        return .{ .line = self.k + 1, .col = x -% self.base };
+    }
+
+    fn seek(self: *LineCursor, newlines: []const u32, x: u32) void {
+        @branchHint(.unlikely);
+        while (self.k < newlines.len and newlines[self.k] < x) {
+            self.base = newlines[self.k];
+            self.k += 1;
+        }
+        self.next = if (self.k < newlines.len) newlines[self.k] else std.math.maxInt(u32);
+    }
+};
+
+pub const Tape = struct {
+    tags: []const TokenTag,
+    starts: []const u32,
+    ends: []const u32,
+    newlines: []const u32,
+    source: []const u8,
+
+    /// O(n) time; O(tokens + lines) space.
+    pub fn build(allocator: Allocator, source: []const u8) BuildError!Tape {
+        // `>=`, not `>`: token count is at most `source.len + 1` (one token
+        // per byte, plus the trailing `.eof`), and that sum must itself fit
+        // in a u32 (see `Tape.len`). `source.len == maxInt(u32)` would push
+        // the count to `maxInt(u32) + 1`, overflowing — so it's rejected too.
+        if (source.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
+        var toks: TokenBuf = try .init(allocator, source.len / 4 + 1);
+        errdefer toks.deinit(allocator);
+
+        var lx = lexer_mod.Lexer.init(source);
+        while (true) {
+            const tok = lx.next();
+            if (toks.len == toks.tags.len) try toks.grow(allocator);
+            toks.tags[toks.len] = tok.tag;
+            toks.starts[toks.len] = lx.tok_start;
+            toks.ends[toks.len] = lx.pos;
+            toks.len += 1;
+            if (tok.tag == .eof) break;
+        }
+
+        const newlines = try scanNewlines(allocator, source);
+        errdefer allocator.free(newlines);
+
+        return toks.finish(allocator, newlines, source);
+    }
+
+    pub fn deinit(self: *Tape, allocator: Allocator) void {
+        allocator.free(self.tags);
+        allocator.free(self.starts);
+        allocator.free(self.ends);
+        allocator.free(self.newlines);
+        self.* = undefined;
+    }
+
+    /// `tags.len` (token count) is always `<= maxInt(u32)`: `build`'s
+    /// `SourceTooLarge` guard caps `source.len` so that `len(source) + 1`
+    /// (the worst case, one token per byte plus the trailing `.eof`) fits.
+    pub fn len(self: Tape) u32 {
+        return @intCast(self.tags.len);
+    }
+
+    pub fn lexeme(self: Tape, i: u32) []const u8 {
+        const start = self.starts[i];
+        const end = self.ends[i];
+        return self.source[start + lexemePrefixLen(self.tags[i], self.source, start, end) .. end];
+    }
+
+    /// Full AST span of token `i`. Calls must be in non-decreasing `i` order
+    /// per cursor (see `LineCursor`).
+    pub fn span(self: Tape, i: u32, cur: *LineCursor) ast.Span {
+        const s = cur.lineCol(self.newlines, self.starts[i]);
+        const e = cur.lineCol(self.newlines, self.ends[i]);
+        return .{ .start = self.starts[i], .end = self.ends[i], .start_line = s.line, .start_col = s.col, .end_line = e.line, .end_col = e.col };
+    }
+};
+
+/// Offsets of every '\n' in `source`, ascending. 64 bytes per step: one
+/// vector compare yields a bitmask whose set bits are the newlines.
+/// O(n) time; O(lines) space.
+fn scanNewlines(allocator: Allocator, source: []const u8) Allocator.Error![]u32 {
+    comptime if (builtin.cpu.arch.endian() != .little) {
+        @compileError("scanNewlines: @bitCast(@Vector(N,bool)) assumes lane 0 = LSB (little-endian)");
+    };
+    const BLOCK = 64;
+    var out: std.ArrayListUnmanaged(u32) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, source.len / 32 + BLOCK);
+    var base: usize = 0;
+    while (base + BLOCK <= source.len) : (base += BLOCK) {
+        const block: @Vector(BLOCK, u8) = source[base..][0..BLOCK].*;
+        // lane 0 = LSB (little-endian; asserted above), so bit i == byte i.
+        var mask: u64 = @bitCast(block == @as(@Vector(BLOCK, u8), @splat('\n')));
+        if (mask == 0) continue;
+        try out.ensureUnusedCapacity(allocator, BLOCK);
+        while (mask != 0) : (mask &= mask - 1) {
+            out.appendAssumeCapacity(@intCast(base + @ctz(mask)));
+        }
+    }
+    try out.ensureUnusedCapacity(allocator, BLOCK);
+    for (source[base..], base..) |c, i| {
+        if (c == '\n') out.appendAssumeCapacity(@intCast(i));
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Stage-1 token columns written by index: one capacity check per token.
+/// Arrays grow in lockstep; `finish` shrinks them to `len` (an in-place remap
+/// on an arena) and hands ownership to the `Tape`.
+const TokenBuf = struct {
+    tags: []TokenTag,
+    starts: []u32,
+    ends: []u32,
+    len: usize = 0,
+
+    fn init(allocator: Allocator, cap: usize) Allocator.Error!TokenBuf {
+        const tags = try allocator.alloc(TokenTag, cap);
+        errdefer allocator.free(tags);
+        const starts = try allocator.alloc(u32, cap);
+        errdefer allocator.free(starts);
+        const ends = try allocator.alloc(u32, cap);
+        return .{ .tags = tags, .starts = starts, .ends = ends };
+    }
+
+    fn deinit(self: *TokenBuf, allocator: Allocator) void {
+        allocator.free(self.tags);
+        allocator.free(self.starts);
+        allocator.free(self.ends);
+    }
+
+    fn grow(self: *TokenBuf, allocator: Allocator) Allocator.Error!void {
+        const cap = self.tags.len * 2;
+        self.tags = try allocator.realloc(self.tags, cap);
+        self.starts = try allocator.realloc(self.starts, cap);
+        self.ends = try allocator.realloc(self.ends, cap);
+    }
+
+    /// Shrinks to `len` and moves ownership into the `Tape`. On error the
+    /// buffer stays valid for `deinit`.
+    fn finish(self: *TokenBuf, allocator: Allocator, newlines: []const u32, source: []const u8) Allocator.Error!Tape {
+        const n = self.len;
+        self.tags = try allocator.realloc(self.tags, n);
+        self.starts = try allocator.realloc(self.starts, n);
+        self.ends = try allocator.realloc(self.ends, n);
+        return .{ .tags = self.tags, .starts = self.starts, .ends = self.ends, .newlines = newlines, .source = source };
+    }
+};

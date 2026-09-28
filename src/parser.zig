@@ -2,8 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const lexer_mod = @import("lexer.zig");
-const Lexer = lexer_mod.Lexer;
 const Token = lexer_mod.Token;
+const tape_mod = @import("tape.zig");
 const value_mod = @import("../data/value.zig");
 const CljVal = value_mod.CljVal;
 const PersistentList = value_mod.PersistentList;
@@ -51,46 +51,72 @@ pub const Diagnostic = struct {
 };
 
 pub const Parser = struct {
-    lexer: Lexer,
+    /// Stage-1 product. Owned iff `owns_tape`; see `init` / `initFromTape`.
+    tape: tape_mod.Tape,
+    owns_tape: bool,
+    /// Tape index of `current`.
+    pos: u32,
+    /// Advanced only by `bump`, which consumes tokens in tape order.
+    line_cursor: tape_mod.LineCursor,
     allocator: Allocator,
-    current: Token,
-    current_span: ast.Span,
+    /// Tag of the token at `pos`. Its lexeme and span are materialized only
+    /// when `bump` consumes it (or `fail` reports it).
+    current: struct { tag: lexer_mod.TokenTag },
     tree: ast.Ast,
     child_stack: std.ArrayListUnmanaged(ast.NodeId),
     /// Set by the first `fail()` call. Deepest failing frame wins because outer
     /// frames only propagate via `try`; they never call `fail()` themselves.
     diag: ?Diagnostic = null,
 
-    pub fn init(allocator: Allocator, source: []const u8) Parser {
-        var lex = Lexer.init(source);
-        const first = lex.next();
-        const first_span = spanFromLexerState(lex.pos, lex.line, lex.col, first);
-        return .{
-            .lexer = lex,
+    /// Build the token tape (stage 1) in `allocator` and position on its first
+    /// token. The parser owns the tape; `deinit` frees it.
+    pub fn init(allocator: Allocator, source: []const u8) tape_mod.BuildError!Parser {
+        var p = initFromTape(allocator, try tape_mod.Tape.build(allocator, source));
+        p.owns_tape = true;
+        return p;
+    }
+
+    /// Parse over a caller-built tape (the stage boundary). Borrows `t`: the
+    /// caller keeps it alive for the parser's lifetime and frees it.
+    pub fn initFromTape(allocator: Allocator, t: tape_mod.Tape) Parser {
+        var p: Parser = .{
+            .tape = t,
+            .owns_tape = false,
+            .pos = 0,
+            .line_cursor = .{},
             .allocator = allocator,
-            .current = first,
-            .current_span = first_span,
+            .current = undefined,
             .tree = ast.Ast.init(allocator),
             .child_stack = .empty,
         };
+        p.load();
+        return p;
+    }
+
+    fn load(self: *Parser) void {
+        self.current = .{ .tag = self.tape.tags[self.pos] };
     }
 
     /// Record a parse diagnostic for the current token and return the error.
     /// First call wins, so the innermost failing frame is reported.
     fn fail(self: *Parser, err: ParseError) ParseError {
         if (self.diag == null) {
+            // A copy: `pos` is at or past every offset the cursor has seen,
+            // and `bump` must still find the real cursor where it left it.
+            var cur = self.line_cursor;
+            const at = cur.lineCol(self.tape.newlines, self.tape.starts[self.pos]);
             self.diag = .{
                 .err = err,
-                .lexeme = self.current.lexeme,
-                .line = self.current_span.start_line,
-                .col = self.current_span.start_col,
+                .lexeme = self.tape.lexeme(self.pos),
+                .line = at.line,
+                .col = at.col,
             };
         }
         return err;
     }
 
     /// Like `fail`, but for an already-consumed token whose span is held in `tok`
-    /// (current/current_span have moved past it).
+    /// (`current` has moved past it).
     fn failSpanned(self: *Parser, err: ParseError, tok: SpannedToken) ParseError {
         if (self.diag == null) {
             self.diag = .{
@@ -104,20 +130,28 @@ pub const Parser = struct {
     }
 
     /// Releases parser-owned AST and scratch storage. Any CljVal slices returned
-    /// by compatibility lowering must not be used after deinit.
+    /// by compatibility lowering must not be used after deinit. The parser must
+    /// not parse after `deinit`.
     pub fn deinit(self: *Parser) void {
+        if (self.owns_tape) {
+            self.tape.deinit(self.allocator);
+            self.owns_tape = false;
+        }
         self.tree.deinit();
         self.child_stack.deinit(self.allocator);
         self.tree = ast.Ast.init(self.allocator);
         self.child_stack = .empty;
     }
 
-    fn bump(self: *Parser) SpannedToken {
-        const prev = self.current;
-        const prev_span = self.current_span;
-        self.current = self.lexer.next();
-        self.current_span = spanFromLexerState(self.lexer.pos, self.lexer.line, self.lexer.col, self.current);
-        return .{ .token = prev, .span = prev_span };
+    inline fn bump(self: *Parser) SpannedToken {
+        const i = self.pos;
+        // The tape ends in exactly one `.eof`; stay on it, as the lexer did.
+        if (self.current.tag != .eof) self.pos += 1;
+        self.load();
+        return .{
+            .token = .{ .tag = self.tape.tags[i], .lexeme = self.tape.lexeme(i) },
+            .span = self.tape.span(i, &self.line_cursor),
+        };
     }
 
     /// Parse all top-level forms until EOF. Returns a source AST.
@@ -804,32 +838,6 @@ pub const Parser = struct {
             .start_col = start.start_col,
             .end_line = end.end_line,
             .end_col = end.end_col,
-        };
-    }
-
-    /// Builds the span for `tok`, given the lexer's position/line/col *right
-    /// after* `tok` was lexed (i.e. captured immediately following the
-    /// `lexer.next()` call that produced `tok`). The lexer already tracks
-    /// line/col incrementally byte-by-byte in `advance()` (and the inlined
-    /// equivalent in number/symbol/keyword scanning), so `end_line`/`end_col`
-    /// here are exactly the token's end position — no need to re-derive them
-    /// by rescanning the token's source bytes.
-    fn spanFromLexerState(end_pos: u32, end_line: u32, end_col: u32, tok: Token) ast.Span {
-        const prefix_len: u32 = switch (tok.tag) {
-            .keyword => 1,
-            .auto_keyword => 2,
-            .regex => 1, // lexeme is the quoted body; '#' precedes it
-            else => 0,
-        };
-        const len: u32 = @intCast(tok.lexeme.len + prefix_len);
-        const start = end_pos - len;
-        return .{
-            .start = start,
-            .end = end_pos,
-            .start_line = tok.line,
-            .start_col = tok.col,
-            .end_line = end_line,
-            .end_col = end_col,
         };
     }
 
