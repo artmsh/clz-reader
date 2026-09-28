@@ -19,30 +19,15 @@ const ACTIVE_FEATURES = std.StaticStringMap(void).initComptime(.{
     .{ "default", {} },
 });
 
-fn isActiveFeature(keyword_name: []const u8) bool {
+pub fn isActiveFeature(keyword_name: []const u8) bool {
     return ACTIVE_FEATURES.has(keyword_name);
 }
 
-// Grammar (EBNF):
-//
-//   file      = form* EOF
-//   form      = scalar | collection | wrapper | meta-form
-//   scalar    = INTEGER | FLOAT | CHAR | STRING | REGEX | SYMBOL | KEYWORD | "nil" | "true" | "false"
-//   collection = list | vector | map | set
-//   list      = "(" form* ")"
-//   vector    = "[" form* "]"
-//   map       = "{" (form form)* "}"
-//   set       = "#{" form* "}"
-//   wrapper   = quote | syntax-quote | unquote | unquote-splicing | deref
-//   quote          = "'" form
-//   syntax-quote   = "`" form
-//   unquote        = "~" form
-//   unquote-splicing = "~@" form
-//   deref          = "@" form
-//   meta-form = "^" form form
-//   discard   = "#_" form                                  ; read and throw away the next form
-//   reader-cond        = "#?"  "(" (KEYWORD form)* ")"     ; first-match feature selection
-//   reader-cond-splice = "#?@" "(" (KEYWORD form)* ")"     ; winning branch (list|vector) is spliced into parent
+// Grammar: src/zig/reader/grammar.edn is the grammar of record (executable EDN,
+// scannerless CFG). test/reader_grammar_oracle_test.zig checks this parser
+// against it on the corpus and fixtures (clz#456). Read-time rewrites done here
+// and not expressible in the grammar: #_ discard, #?/#?@ feature selection,
+// #(...) → (fn [%...] (...)), map/#? pairing checks.
 
 const SpannedToken = struct {
     token: Token,
@@ -833,6 +818,7 @@ pub const Parser = struct {
         const prefix_len: u32 = switch (tok.tag) {
             .keyword => 1,
             .auto_keyword => 2,
+            .regex => 1, // lexeme is the quoted body; '#' precedes it
             else => 0,
         };
         const len: u32 = @intCast(tok.lexeme.len + prefix_len);

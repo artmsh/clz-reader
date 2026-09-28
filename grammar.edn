@@ -1,0 +1,153 @@
+;; clz reader grammar of record (clz#456).
+;;
+;; Scannerless context-free grammar over Unicode codepoints, in the
+;; clz/earley-compile spec shape. test/reader_grammar_oracle_test.zig runs it
+;; through the Earley engine (src/zig/reader/earley.zig) and checks it against
+;; the hand reader (lexer.zig + parser.zig) on every corpus file and fixture.
+;;
+;; Projection: a rule whose name minus a "/t" or "/c" suffix is an ast.NodeTag
+;; becomes an oracle node; tag_symbol and ns_map_spec project to `symbol`;
+;; discard, reader_cond, reader_cond_splice and fn_literal are projected under
+;; their own names and normalized by the oracle. All other rules are transparent.
+;;
+;; Repetition is LEFT-recursive ([[] [:xs :x]]): Earley is linear on left
+;; recursion, quadratic on right recursion.
+;;
+;; Separation. A "/t" (tail) form ends in a symbol-ish char and must be
+;; followed by a separator (whitespace, comma, comment), an opening delimiter,
+;; a closer, or end of input. "/c" (closed) forms may be followed by anything.
+;; This is STRICTER than the maximal-munch lexer, which reads `a"s"` as two
+;; forms; such inputs are pinned in test/fixtures/reader/divergent/.
+;;
+;; Not encoded (checked by the hand parser after reading, pinned in
+;; test/fixtures/reader/semantic/): map and #? pairing, radix 2..36, numeric
+;; overflow of hex/ratio parts, #?@ winner must be a list or vector.
+{:start :file
+ :rules
+ {;; ---- file and form sequences ----
+  :file [[:seq] [:seq/o :comment-eof] [:seq/t :comment-eof]]
+  :seq [[:seq/o] [:seq/t]]
+  ;; seq/o: may be followed directly by any item. seq/t: ends in a tail item.
+  :seq/o [[]
+          [:seq/o :sep] [:seq/t :sep]
+          [:seq/o :form/d] [:seq/t :form/d]
+          [:seq/o :form/c]
+          [:seq/o :discard/c]]
+  :seq/t [[:seq/o :form/t] [:seq/o :discard/t]]
+
+  ;; ---- gap between a prefix and its form: separators and discards ----
+  :gap/o [[] [:gap+/o]]
+  :gap+/o [[:gap/o :sep] [:gap/t :sep] [:gap/o :discard/c]]
+  :gap/t [[:gap/o :discard/t]]
+  :seps [[] [:seps :sep]]
+
+  ;; ---- what follows a prefix; /t or /c is the tail class of the result ----
+  :after/t [[:gap/o :form/t]]
+  :after/c [[:gap/o :form/c] [:gap/o :form/d] [:gap/t :form/d]]
+  ;; after "~": a deref needs a gap first, else "~@" is unquote-splicing
+  :after-nd/t [[:form-nd/t] [:gap+/o :form/t]]
+  :after-nd/c [[:form-nd/c] [:form/d] [:gap+/o :form/c] [:gap+/o :form/d] [:gap/t :form/d]]
+  ;; after a tail prefix (#tag, ^:kw): a separator or an opening delimiter first
+  :after-t/t [[:sep :gap/o :form/t]]
+  :after-t/c [[:form/d] [:sep :gap/o :form/c] [:sep :gap/o :form/d] [:sep :gap/t :form/d]]
+
+  ;; ---- form classes ----
+  :form/d [[:list] [:vector] [:map]]
+  :form/c [[:form-nd/c] [:deref/c]]
+  :form/t [[:form-nd/t] [:deref/t]]
+  :form-nd/c [[:string] [:regex] [:set] [:fn_literal] [:reader_cond] [:reader_cond_splice]
+              [:namespaced_map] [:quote/c] [:syntax_quote/c] [:unquote/c]
+              [:unquote_splicing/c] [:var_quote/c] [:meta/c] [:tagged_literal/c]]
+  :form-nd/t [[:symbol] [:keyword] [:auto_keyword] [:number] [:character]
+              [:quote/t] [:syntax_quote/t] [:unquote/t] [:unquote_splicing/t]
+              [:var_quote/t] [:meta/t] [:tagged_literal/t]]
+
+  ;; ---- collections ----
+  :list [["(" :seq ")"]]
+  :vector [["[" :seq "]"]]
+  :map [["{" :seq "}"]]
+  :set [["#{" :seq "}"]]
+  :fn_literal [["#(" :seq ")"]]
+  :reader_cond [["#?" :seps "(" :seq ")"]]
+  :reader_cond_splice [["#?@" :seps "(" :seq ")"]]
+  :namespaced_map [[:ns_map_spec :seps :map]]
+  :ns_map_spec [["#:" :sym-chars] ["#::" :sym-chars]]
+
+  ;; ---- prefix forms ----
+  :discard/t [["#_" :after/t]]
+  :discard/c [["#_" :after/c]]
+  :quote/t [["'" :after/t]]
+  :quote/c [["'" :after/c]]
+  :syntax_quote/t [["`" :after/t]]
+  :syntax_quote/c [["`" :after/c]]
+  :unquote/t [["~" :after-nd/t]]
+  :unquote/c [["~" :after-nd/c]]
+  :unquote_splicing/t [["~@" :after/t]]
+  :unquote_splicing/c [["~@" :after/c]]
+  :deref/t [["@" :after/t]]
+  :deref/c [["@" :after/c]]
+  :var_quote/t [["#'" :after/t]]
+  :var_quote/c [["#'" :after/c]]
+  :tagged_literal/t [[:tag_symbol :after-t/t]]
+  :tagged_literal/c [[:tag_symbol :after-t/c]]
+  :tag_symbol [["#" :tag-start :sym-chars]]
+  ;; ^meta target: the head's tail class decides how the target may follow
+  :meta-head/c [["^" :after/c]]
+  :meta-head/t [["^" :after/t]]
+  :meta/t [[:meta-head/c :after/t] [:meta-head/t :after-t/t]]
+  :meta/c [[:meta-head/c :after/c] [:meta-head/t :after-t/c]]
+
+  ;; ---- symbols and keywords (ASCII, as lexer.zig isSymbolStart/isSymbolChar) ----
+  ;; nil/true/false are symbols here; the oracle projects them by lexeme.
+  :symbol [[:sym-start-ns :sym-chars] [:sign] [:sign :sym-nd :sym-chars]]
+  :keyword [[":" :sym-char :sym-chars]]
+  :auto_keyword [["::" :sym-char :sym-chars]]
+  :sym-chars [[] [:sym-chars :sym-char]]
+  :sym-char [[:sym-start] [:digit] [[:in "#'"]]]
+  :sym-nd [[:sym-start] [[:in "#'"]]]
+  :sym-start [[:sym-start-ns] [:sign]]
+  :sym-start-ns [[[:range \a \z]] [[:range \A \Z]] [[:in "_*/!?.=<>&%$"]]]
+  :tag-start [[[:range \a \z]] [[:range \A \Z]] [[:in "*/!.=<>&%$"]] [:sign]]
+  :sign [["+"] ["-"]]
+
+  ;; ---- numbers (as lexer.zig readNumber + parser.zig parse{Integer,Float}Ast) ----
+  :number [[:integer] [:float] [:ratio] [:big_int] [:big_decimal]]
+  :integer [[:sign? :digits]
+            [:sign? "0" :x :hex+]
+            [:sign? :digits :r :sym-char :sym-chars]]
+  :big_int [[:sign? :digits "N"]]
+  :ratio [[:sign? :digits "/" :digits]]
+  :float [[:sign? :digits "." :digits*]
+          [:sign? :digits "." :digits* :exp]
+          [:sign? :digits :exp]
+          ["##Inf"] ["##-Inf"] ["##NaN"]]
+  :big_decimal [[:sign? :digits "M"] [:sign? :digits "." :digits* "M"]]
+  :exp [[:e :sign? :digits]]
+  :sign? [[] [:sign]]
+  :digits [[:digit] [:digits :digit]]
+  :digits* [[] [:digits]]
+  :digit [[[:range \0 \9]]]
+  :hex+ [[:hex] [:hex+ :hex]]
+  :hex [[:digit] [[:range \a \f]] [[:range \A \F]]]
+  :e [["e"] ["E"]]
+  :x [["x"] ["X"]]
+  :r [["r"] ["R"]]
+
+  ;; ---- characters (parser.zig parseCharacterAst) ----
+  :character [["\\" :char-name]]
+  :char-name [[[:range 0 127]]
+              ["newline"] ["space"] ["tab"] ["return"] ["backspace"] ["formfeed"]
+              ["u" :hex :hex :hex :hex]]
+
+  ;; ---- strings and regexes (lexer.zig readStringAs) ----
+  :string [["\"" :str-body "\""]]
+  :regex [["#\"" :str-body "\""]]
+  :str-body [[] [:str-body [:not-in "\"\\"]] [:str-body "\\" :any]]
+  :any [[[:range 0 0x10FFFF]]]
+
+  ;; ---- separators ----
+  :sep [[:ws-char] [:comment]]
+  :ws-char [[\space] [\tab] [\return] [\newline] [\,]]
+  :comment [[";" :comment-body \newline]]
+  :comment-eof [[";" :comment-body]]
+  :comment-body [[] [:comment-body [:not-in "\n"]]]}}
