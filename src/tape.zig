@@ -70,6 +70,21 @@ pub const LineCursor = struct {
         return .{ .line = self.k + 1, .col = x -% self.base };
     }
 
+    /// A cursor as if every offset < `x` had already been queried. O(log lines).
+    pub fn at(newlines: []const u32, x: u32) LineCursor {
+        const k: u32 = @intCast(std.sort.lowerBound(u32, newlines, x, orderU32));
+        return .{
+            .k = k,
+            .base = if (k > 0) newlines[k - 1] else std.math.maxInt(u32),
+            .next = if (k < newlines.len) newlines[k] else std.math.maxInt(u32),
+            .last = x,
+        };
+    }
+
+    fn orderU32(a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
+    }
+
     fn seek(self: *LineCursor, newlines: []const u32, x: u32) void {
         @branchHint(.unlikely);
         while (self.k < newlines.len and newlines[self.k] < x) {

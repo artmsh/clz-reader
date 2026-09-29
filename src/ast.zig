@@ -49,6 +49,52 @@ pub const NodeTag = enum {
     namespaced_map,
 };
 
+/// Which side table a node's `payload` indexes into (`none`: no payload).
+pub const PayloadTable = enum(u8) {
+    integers,
+    floats,
+    characters,
+    booleans,
+    strings,
+    regexes,
+    ratios,
+    big_ints,
+    big_decimals,
+    symbols,
+    keywords,
+    ranges,
+    none,
+};
+
+const payload_table_lut: [std.enums.values(NodeTag).len]PayloadTable = blk: {
+    var lut: [std.enums.values(NodeTag).len]PayloadTable = undefined;
+    for (std.enums.values(NodeTag)) |tag| {
+        // No `else`: a new NodeTag must fail to compile until classified.
+        lut[@intFromEnum(tag)] = switch (tag) {
+            .nil => .none,
+            .boolean => .booleans,
+            .integer => .integers,
+            .float => .floats,
+            .character => .characters,
+            .string => .strings,
+            .regex => .regexes,
+            .ratio => .ratios,
+            .big_int => .big_ints,
+            .big_decimal => .big_decimals,
+            .symbol => .symbols,
+            .keyword, .auto_keyword => .keywords,
+            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta, .tagged_literal, .namespaced_map => .ranges,
+        };
+    }
+    break :blk lut;
+};
+
+/// The payload table a node of `tag` indexes with its `payload` field
+/// (`.none` for tags without one). O(1) comptime lookup.
+pub fn payloadTable(tag: NodeTag) PayloadTable {
+    return payload_table_lut[@intFromEnum(tag)];
+}
+
 pub const Node = struct {
     tag: NodeTag,
     span: Span,

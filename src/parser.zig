@@ -68,9 +68,12 @@ pub const Diagnostic = struct {
     lexeme: []const u8,
     line: u32,
     col: u32,
-    /// Static or parser-allocator-owned message (valid until the parser's
-    /// `deinit`); set by `failMsg` (dialect/read-cond violations) and
-    /// `failMsgAt` (lowering failures: duplicate key, bad metadata, tags).
+    /// Set by `failMsg` (dialect/read-cond violations) and `failMsgAt`
+    /// (lowering failures: duplicate key, bad metadata, tags). Contract: any
+    /// message reachable from `parseAllAst` is static (it outlives the parser —
+    /// `par_parse` copies the diagnostic out of a parser it then deinits).
+    /// Only `failMsgAt`, used by datum lowering, may pass a parser-allocator-
+    /// owned message (valid until the parser's `deinit`).
     msg: ?[]const u8 = null,
     /// Tape index of the failing token.
     pos: u32 = 0,
@@ -122,11 +125,71 @@ pub const Parser = struct {
             .opts = opts,
         };
         errdefer p.deinit();
-        try p.tree.nodes.ensureTotalCapacity(allocator, t.len());
-        try p.tree.child_ids.ensureTotalCapacity(allocator, t.len());
-        try p.child_stack.ensureTotalCapacity(allocator, t.len());
+        try p.tree.nodes.ensureTotalCapacityPrecise(allocator, t.len());
+        try p.tree.child_ids.ensureTotalCapacityPrecise(allocator, t.len());
+        try p.child_stack.ensureTotalCapacityPrecise(allocator, t.len());
         p.load();
         return p;
+    }
+
+    /// A parser positioned at tape index `lo` with its line cursor seeded
+    /// there, reserving exactly `cap` nodes / child ids / stack slots. Pair
+    /// with `parseRangeAst(hi)`.
+    pub fn initRange(allocator: Allocator, t: tape_mod.Tape, opts: Options, lo: u32, cap: u32) Allocator.Error!Parser {
+        var p: Parser = .{
+            .tape = t,
+            .owns_tape = false,
+            .pos = lo,
+            .line_cursor = tape_mod.LineCursor.at(t.newlines, t.starts[lo]),
+            .allocator = allocator,
+            .current = undefined,
+            .tree = ast.Ast.init(allocator),
+            .child_stack = .empty,
+            .opts = opts,
+        };
+        errdefer p.deinit();
+        try p.tree.nodes.ensureTotalCapacityPrecise(allocator, cap);
+        try p.tree.child_ids.ensureTotalCapacityPrecise(allocator, cap);
+        try p.child_stack.ensureTotalCapacityPrecise(allocator, cap);
+        p.load();
+        return p;
+    }
+
+    /// Top-level forms from `pos` up to tape index `hi`, which must be a
+    /// top-level boundary: a form running past `hi` is `error.UnexpectedToken`
+    /// (the caller falls back to a sequential parse).
+    pub fn parseRangeAst(self: *Parser, hi: u32) ParseError!ast.Ast {
+        while (self.pos < hi) {
+            if (self.current.tag == .hash_cond_splice) {
+                const spliced = try self.parseReaderCondSplice();
+                for (spliced) |c| {
+                    self.tree.appendRoot(c) catch return error.OutOfMemory;
+                }
+                continue;
+            }
+            if (try self.parseFormAstOpt()) |form| {
+                self.tree.appendRoot(form) catch return error.OutOfMemory;
+            }
+        }
+        if (self.pos != hi) return error.UnexpectedToken;
+        const result = self.tree;
+        self.tree = ast.Ast.init(self.allocator);
+        return result;
+    }
+
+    /// Test oracle for the chunker: tape index at the start of every
+    /// top-level loop iteration of `parseAllAst` (the legal split points),
+    /// plus the final eof index.
+    pub fn topLevelBoundaries(self: *Parser, out: *std.ArrayListUnmanaged(u32)) ParseError!void {
+        while (self.current.tag != .eof) {
+            out.append(self.allocator, self.pos) catch return error.OutOfMemory;
+            if (self.current.tag == .hash_cond_splice) {
+                _ = try self.parseReaderCondSplice();
+                continue;
+            }
+            _ = try self.parseFormAstOpt();
+        }
+        out.append(self.allocator, self.pos) catch return error.OutOfMemory;
     }
 
     fn load(self: *Parser) void {
@@ -153,8 +216,9 @@ pub const Parser = struct {
     }
 
     /// Like `fail`, but sets `diag.msg` to a fixed diagnostic string (dialect /
-    /// read-cond violations). `msg` may be static or parser-allocator-owned
-    /// (valid until `deinit`).
+    /// read-cond violations). `msg` must be a static string: `failMsg` is
+    /// reachable from `parseAllAst`, whose diagnostic outlives the parser
+    /// (see `Diagnostic.msg`).
     fn failMsg(self: *Parser, msg: []const u8) ParseError {
         const first = self.diag == null;
         const err = self.fail(error.UnexpectedToken);

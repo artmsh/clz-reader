@@ -1,0 +1,268 @@
+//! Pre-spawned worker threads for the reader's parallel phases (clz#456 part 5,
+//! spec §3). One pool per session; `run` hands an index space [0, n) to the
+//! workers plus the calling thread and returns when every item is done.
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const compat = @import("../compat.zig");
+
+/// Idle-worker spin iterations before sleeping on the condition. The spike
+/// measured spin 100–20000 within noise; short spin keeps idle sessions off-CPU.
+const SPIN: u32 = 2000;
+
+/// Whether this target can run a `WorkPool`: the claim word is a 64-bit atomic,
+/// which 32-bit targets (the linux-armv7 dist build) lack. Where false, callers
+/// must not reference the pool's methods — `LazyWorkPool.get` returns null and
+/// `par_parse` parses sequentially, both comptime-gated so the u64 atomics are
+/// never analysed.
+pub const SUPPORTED = @bitSizeOf(usize) >= 64;
+
+/// Largest item count one `run` can dispatch (the `n` field of the claim word).
+const MAX_ITEMS: u32 = 0xFFFF;
+
+/// Work item runner: `run(ctx, i)` for every i in [0, n). `done` counts
+/// finished items; the caller owns the `Work` and it must outlive `run`.
+pub const Work = struct {
+    run: *const fn (ctx: *anyopaque, i: u32) void,
+    ctx: *anyopaque,
+    n: u32,
+    done: std.atomic.Value(u32) = .init(0),
+
+    /// Acquire pairs with each item's release `fetchAdd`: every item's writes
+    /// are visible to the caller once this returns.
+    fn waitDone(self: *Work) void {
+        while (self.done.load(.acquire) < self.n) std.atomic.spinLoopHint();
+    }
+};
+
+/// Adapts `fn (*Ctx, u32) void` to `Work.run`.
+pub fn typed(comptime Ctx: type, comptime f: fn (*Ctx, u32) void) *const fn (*anyopaque, u32) void {
+    return struct {
+        fn call(ctx: *anyopaque, i: u32) void {
+            // Safety: ctx was created from a `*Ctx` by the same `typed`
+            // instantiation's caller.
+            f(@ptrCast(@alignCast(ctx)), i);
+        }
+    }.call;
+}
+
+/// `min(cpus, 10) - 1`, at least 0: the worker count for a pool whose total
+/// parallelism (workers + caller) is `min(cpus, 10)`.
+pub fn defaultWorkers() u32 {
+    const cpus = std.Thread.getCpuCount() catch 1;
+    return @intCast(@min(@max(cpus, 1), 10) - 1);
+}
+
+/// Pre-spawned workers for the reader's parallel phases. Session-owned; not
+/// reentrant: callers take it with `tryAcquire` and fall back to sequential
+/// work on `false`.
+///
+/// Dispatch: items are claimed by CAS on one packed word
+/// `state = gen:32 | n:16 | next:16`. A late worker from an old generation can
+/// never claim (its CAS compares against a word carrying its stale `gen`, which
+/// no longer matches), and a successful claim of item i < n pins the
+/// generation's `work` (the caller is still waiting for item i). `run`
+/// therefore waits only for its items, not for every worker to wake: a
+/// descheduled idle worker cannot stall it.
+///
+/// Idle: workers spin `SPIN` iterations on `state`, then sleep on `cond`.
+///
+/// Synchronization:
+/// - `state`: generation publish is a release store (under `mutex`); claims
+///   are acq_rel CAS. Acquiring a generation's word makes `work` (written
+///   before the publish) visible.
+/// - `work`: written only by the holder in `run`, before publishing the new
+///   generation; read only by a thread that has just claimed an item of that
+///   generation. The next `run` cannot overwrite it before that item's
+///   release `done.fetchAdd`, which the caller's `waitDone` acquires.
+/// - `mutex` guards the sleep/wake handshake: `sleepers` changes only under
+///   the mutex, and `run` stores `state` and reads `sleepers` under it, so a
+///   worker about to wait cannot be missed (no lost wakeup).
+/// - `shutdown`: set under `mutex` by `destroy`, then broadcast.
+/// - `in_use`: try-lock over `run`; acquire on take, release on give back.
+pub const WorkPool = struct {
+    threads: []std.Thread,
+    mutex: compat.Mutex = .{},
+    cond: compat.Condition = .{},
+    state: std.atomic.Value(u64) = .init(0),
+    work: ?*Work = null,
+    sleepers: std.atomic.Value(u32) = .init(0),
+    shutdown: std.atomic.Value(bool) = .init(false),
+    in_use: std.atomic.Value(bool) = .init(false),
+
+    inline fn genOf(st: u64) u32 {
+        return @truncate(st >> 32);
+    }
+    inline fn nOf(st: u64) u32 {
+        return @truncate((st >> 16) & 0xFFFF);
+    }
+    inline fn nextOf(st: u64) u32 {
+        return @truncate(st & 0xFFFF);
+    }
+
+    /// Spawns `n_workers` threads. On a failed spawn, joins the threads
+    /// already spawned and frees everything.
+    pub fn create(allocator: Allocator, n_workers: u32) error{ OutOfMemory, ThreadSpawnFailed }!*WorkPool {
+        const self = try allocator.create(WorkPool);
+        errdefer allocator.destroy(self);
+        const threads = try allocator.alloc(std.Thread, n_workers);
+        errdefer allocator.free(threads);
+        self.* = .{ .threads = threads };
+        for (threads, 0..) |*th, i| {
+            th.* = std.Thread.spawn(.{}, loop, .{self}) catch {
+                self.stopAndJoin(threads[0..i]);
+                return error.ThreadSpawnFailed;
+            };
+        }
+        return self;
+    }
+
+    /// Joins all workers and frees the pool. The pool must not be held.
+    pub fn destroy(self: *WorkPool, allocator: Allocator) void {
+        std.debug.assert(!self.in_use.load(.monotonic));
+        self.stopAndJoin(self.threads);
+        allocator.free(self.threads);
+        allocator.destroy(self);
+    }
+
+    fn stopAndJoin(self: *WorkPool, threads: []std.Thread) void {
+        self.mutex.lock();
+        self.shutdown.store(true, .release);
+        self.cond.broadcast();
+        self.mutex.unlock();
+        for (threads) |th| th.join();
+    }
+
+    /// Total parallelism: workers + the calling thread.
+    pub fn parallelism(self: *const WorkPool) u32 {
+        return @intCast(self.threads.len + 1);
+    }
+
+    /// Takes the pool; `false` means another caller holds it (parse
+    /// sequentially instead). Never blocks.
+    pub fn tryAcquire(self: *WorkPool) bool {
+        return self.in_use.cmpxchgStrong(false, true, .acquire, .monotonic) == null;
+    }
+
+    /// Gives the pool back. Only the holder may call it.
+    pub fn release(self: *WorkPool) void {
+        std.debug.assert(self.in_use.load(.monotonic));
+        self.in_use.store(false, .release);
+    }
+
+    /// Claim and run items of generation `g` until none are left.
+    fn claimAll(self: *WorkPool, g: u32) void {
+        while (true) {
+            const st = self.state.load(.acquire);
+            if (genOf(st) != g or nextOf(st) >= nOf(st)) return;
+            // next < n <= 0xFFFF, so `st + 1` never carries into `n`.
+            if (self.state.cmpxchgWeak(st, st + 1, .acq_rel, .monotonic) != null) continue;
+            // Item nextOf(st) of gen g is ours; `work` is pinned until we finish it.
+            const w = self.work.?;
+            w.run(w.ctx, nextOf(st));
+            // Last touch of `w`: the caller may return and free it after this.
+            _ = w.done.fetchAdd(1, .release);
+        }
+    }
+
+    fn loop(self: *WorkPool) void {
+        var seen: u32 = 0;
+        while (true) {
+            var spins: u32 = 0;
+            while (genOf(self.state.load(.acquire)) == seen and spins < SPIN) : (spins += 1) {
+                if (self.shutdown.load(.acquire)) return;
+                std.atomic.spinLoopHint();
+            }
+            if (genOf(self.state.load(.acquire)) == seen) {
+                self.mutex.lock();
+                // `sleepers` changes only under the mutex (lost-wakeup rule).
+                _ = self.sleepers.fetchAdd(1, .monotonic);
+                while (genOf(self.state.load(.acquire)) == seen and !self.shutdown.load(.acquire))
+                    self.cond.wait(&self.mutex);
+                _ = self.sleepers.fetchSub(1, .monotonic);
+                self.mutex.unlock();
+            }
+            if (self.shutdown.load(.acquire)) return;
+            seen = genOf(self.state.load(.acquire));
+            self.claimAll(seen);
+        }
+    }
+
+    /// Run items [0, w.n) on workers + caller; returns when all are done.
+    /// Caller must hold the pool (tryAcquire). Asserts w.n <= 0xFFFF.
+    pub fn run(self: *WorkPool, w: *Work) void {
+        std.debug.assert(self.in_use.load(.monotonic));
+        std.debug.assert(w.n <= MAX_ITEMS);
+        std.debug.assert(w.done.load(.monotonic) == 0); // a fresh `Work` per run
+        if (w.n == 0) return;
+        const g: u32 = genOf(self.state.load(.monotonic)) +% 1;
+        self.work = w;
+        const st = (@as(u64, g) << 32) | (@as(u64, w.n) << 16);
+        // `sleepers` changes only under the mutex, so this check cannot miss
+        // a worker that is about to wait.
+        self.mutex.lock();
+        self.state.store(st, .release);
+        if (self.sleepers.load(.monotonic) > 0) self.cond.broadcast();
+        self.mutex.unlock();
+        self.claimAll(g);
+        w.waitDone();
+    }
+};
+
+/// A `WorkPool` created on first `get`, for an owner (the session) whose
+/// callers may race on first use. `mutex` guards `state` and `pool`. Creation
+/// is attempted once: a failure, a 1-CPU host (`defaultWorkers() == 0`) or a
+/// finite address-space limit (`RLIMIT_AS`, e.g. Linux `clz --max-memory`:
+/// each worker's stack reservation counts against it) leaves it `.off` for
+/// good, and `get` returns null (sequential parse). Allocates through
+/// `allocator`, fixed at init so creation and `deinit` always match.
+pub const LazyWorkPool = struct {
+    allocator: Allocator,
+    mutex: compat.Mutex = .{},
+    state: enum { unset, ready, off } = .unset,
+    pool: ?*WorkPool = null,
+
+    pub fn init(allocator: Allocator) LazyWorkPool {
+        return .{ .allocator = allocator };
+    }
+
+    /// The pool, created on first call; null when `.off`. Thread-safe.
+    pub fn get(self: *LazyWorkPool) ?*WorkPool {
+        if (comptime !SUPPORTED) return null;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        switch (self.state) {
+            .ready => return self.pool,
+            .off => return null,
+            .unset => {},
+        }
+        self.state = .off;
+        const n = defaultWorkers();
+        if (n == 0 or addressSpaceLimited()) return null;
+        self.pool = WorkPool.create(self.allocator, n) catch return null;
+        self.state = .ready;
+        return self.pool;
+    }
+
+    /// The pool if already created; never creates. Thread-safe.
+    pub fn peek(self: *LazyWorkPool) ?*WorkPool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.pool;
+    }
+
+    /// Joins the workers and frees the pool, if created.
+    pub fn deinit(self: *LazyWorkPool) void {
+        if (comptime SUPPORTED) {
+            if (self.pool) |p| p.destroy(self.allocator);
+        }
+        self.* = undefined;
+    }
+};
+
+/// True when `RLIMIT_AS` has a finite soft limit.
+pub fn addressSpaceLimited() bool {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return false;
+    const lim = std.posix.getrlimit(.AS) catch return false;
+    return lim.cur != std.posix.RLIM.INFINITY;
+}
