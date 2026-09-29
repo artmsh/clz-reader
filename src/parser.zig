@@ -4,11 +4,9 @@ const ast = @import("ast.zig");
 const lexer_mod = @import("lexer.zig");
 const Token = lexer_mod.Token;
 const tape_mod = @import("tape.zig");
+const datum = @import("datum.zig");
 const value_mod = @import("../data/value.zig");
 const CljVal = value_mod.CljVal;
-const PersistentList = value_mod.PersistentList;
-const PersistentVector = value_mod.PersistentVector;
-const PersistentHashMap = value_mod.PersistentHashMap;
 
 /// Reader conditional features recognized at read time. Source order within a
 /// `#?` form determines first-match precedence; this set just tells us which
@@ -32,12 +30,34 @@ pub fn isActiveFeature(keyword_name: []const u8) bool {
 const SpannedToken = struct {
     token: Token,
     span: ast.Span,
+    /// Tape index of this (already-consumed) token, for `failSpanned`'s `diag.pos`.
+    index: u32,
 };
 
 pub const ParseError = error{
     UnexpectedToken,
     UnterminatedCollection,
     OutOfMemory,
+};
+
+/// Grammar dialect. `.source` (default) accepts full clz/Clojure reader syntax;
+/// `.edn` rejects source-only syntax (quote/syntax-quote/unquote/deref/var-quote/
+/// fn-literal/regex/auto-keyword) per the EDN spec.
+pub const Dialect = enum { source, edn };
+
+/// Whether `#?(...)`/`#?@(...)` reader-conditional forms are read (`.allow`,
+/// default) or rejected outright (`.reject`).
+pub const ReadCond = enum { allow, reject };
+
+pub const Options = struct {
+    dialect: Dialect = .source,
+    read_cond: ReadCond = .allow,
+    /// AST atom payloads (symbols, keywords, unescape-free strings, regexes,
+    /// big numbers) alias the source instead of being copied. Only for a
+    /// caller that lowers the AST while the source is alive and keeps no AST
+    /// slice afterwards (value reads: `edn_builtins.readAttempt`). The
+    /// compiler keeps AST names in chunks, so it parses with the default.
+    borrow_source: bool = false,
 };
 
 /// First parse error encountered, with the offending token's lexeme and 1-based
@@ -48,6 +68,12 @@ pub const Diagnostic = struct {
     lexeme: []const u8,
     line: u32,
     col: u32,
+    /// Static or parser-allocator-owned message (valid until the parser's
+    /// `deinit`); set by `failMsg` (dialect/read-cond violations) and
+    /// `failMsgAt` (lowering failures: duplicate key, bad metadata, tags).
+    msg: ?[]const u8 = null,
+    /// Tape index of the failing token.
+    pos: u32 = 0,
 };
 
 pub const Parser = struct {
@@ -67,18 +93,23 @@ pub const Parser = struct {
     /// Set by the first `fail()` call. Deepest failing frame wins because outer
     /// frames only propagate via `try`; they never call `fail()` themselves.
     diag: ?Diagnostic = null,
+    opts: Options,
 
     /// Build the token tape (stage 1) in `allocator` and position on its first
     /// token. The parser owns the tape; `deinit` frees it.
-    pub fn init(allocator: Allocator, source: []const u8) tape_mod.BuildError!Parser {
-        var p = initFromTape(allocator, try tape_mod.Tape.build(allocator, source));
+    pub fn init(allocator: Allocator, source: []const u8, opts: Options) tape_mod.BuildError!Parser {
+        var t = try tape_mod.Tape.build(allocator, source);
+        errdefer t.deinit(allocator);
+        var p = try initFromTape(allocator, t, opts);
         p.owns_tape = true;
         return p;
     }
 
     /// Parse over a caller-built tape (the stage boundary). Borrows `t`: the
-    /// caller keeps it alive for the parser's lifetime and frees it.
-    pub fn initFromTape(allocator: Allocator, t: tape_mod.Tape) Parser {
+    /// caller keeps it alive for the parser's lifetime and frees it. Reserves
+    /// one AST node, child id and stack slot per token, so parsing never grows
+    /// them (every node but a few `#()` synthetics consumes a token).
+    pub fn initFromTape(allocator: Allocator, t: tape_mod.Tape, opts: Options) Allocator.Error!Parser {
         var p: Parser = .{
             .tape = t,
             .owns_tape = false,
@@ -88,7 +119,12 @@ pub const Parser = struct {
             .current = undefined,
             .tree = ast.Ast.init(allocator),
             .child_stack = .empty,
+            .opts = opts,
         };
+        errdefer p.deinit();
+        try p.tree.nodes.ensureTotalCapacity(allocator, t.len());
+        try p.tree.child_ids.ensureTotalCapacity(allocator, t.len());
+        try p.child_stack.ensureTotalCapacity(allocator, t.len());
         p.load();
         return p;
     }
@@ -110,9 +146,42 @@ pub const Parser = struct {
                 .lexeme = self.tape.lexeme(self.pos),
                 .line = at.line,
                 .col = at.col,
+                .pos = self.pos,
             };
         }
         return err;
+    }
+
+    /// Like `fail`, but sets `diag.msg` to a fixed diagnostic string (dialect /
+    /// read-cond violations). `msg` may be static or parser-allocator-owned
+    /// (valid until `deinit`).
+    fn failMsg(self: *Parser, msg: []const u8) ParseError {
+        const first = self.diag == null;
+        const err = self.fail(error.UnexpectedToken);
+        if (first) self.diag.?.msg = msg;
+        return err;
+    }
+
+    /// Like `failMsg`, but at a source `span` (a lowering failure found after
+    /// the form was parsed, e.g. a duplicate key). First failure wins.
+    pub fn failMsgAt(self: *Parser, span: ast.Span, msg: []const u8) ParseError {
+        if (self.diag == null) {
+            // Tape index of the token starting the span, for `failedAtEnd`.
+            const pos = std.sort.lowerBound(u32, self.tape.starts, span.start, orderU32);
+            self.diag = .{
+                .err = error.UnexpectedToken,
+                .lexeme = self.tape.source[span.start..span.end],
+                .line = span.start_line,
+                .col = span.start_col,
+                .msg = msg,
+                .pos = @intCast(pos),
+            };
+        }
+        return error.UnexpectedToken;
+    }
+
+    fn orderU32(a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
     }
 
     /// Like `fail`, but for an already-consumed token whose span is held in `tok`
@@ -124,14 +193,15 @@ pub const Parser = struct {
                 .lexeme = tok.token.lexeme,
                 .line = tok.span.start_line,
                 .col = tok.span.start_col,
+                .pos = tok.index,
             };
         }
         return err;
     }
 
-    /// Releases parser-owned AST and scratch storage. Any CljVal slices returned
-    /// by compatibility lowering must not be used after deinit. The parser must
-    /// not parse after `deinit`.
+    /// Releases parser-owned AST and scratch storage. Values returned by
+    /// `parseForm`/`parseAll` are allocated in `allocator` without aliasing the
+    /// AST, so they outlive `deinit`. The parser must not parse after `deinit`.
     pub fn deinit(self: *Parser) void {
         if (self.owns_tape) {
             self.tape.deinit(self.allocator);
@@ -151,7 +221,25 @@ pub const Parser = struct {
         return .{
             .token = .{ .tag = self.tape.tags[i], .lexeme = self.tape.lexeme(i) },
             .span = self.tape.span(i, &self.line_cursor),
+            .index = i,
         };
+    }
+
+    /// True iff the parser's diagnostic (set by the last failed parse) points
+    /// at the tape's trailing `.eof`, or at an `.err` token that runs to the
+    /// end of source (an unterminated string/regex) — i.e. the input was
+    /// truncated rather than malformed. Valid only after a `ParseError`.
+    pub fn failedAtEnd(self: *const Parser) bool {
+        const d = self.diag orelse return false;
+        const t = self.tape.tags[d.pos];
+        return t == .eof or (t == .err and self.tape.ends[d.pos] == self.tape.source.len);
+    }
+
+    /// Byte end of the last token consumed by `bump` (0 if none consumed yet).
+    /// `pos` indexes the next *unconsumed* token, so the last consumed one is
+    /// at `pos - 1`.
+    pub fn consumedEnd(self: *const Parser) u32 {
+        return if (self.pos == 0) 0 else self.tape.ends[self.pos - 1];
     }
 
     /// Parse all top-level forms until EOF. Returns a source AST.
@@ -180,6 +268,19 @@ pub const Parser = struct {
     /// Callers that require a concrete form (wrapper reads after ' ~ ~@ ^,
     /// map values, etc.) should call `parseFormAst` instead.
     pub fn parseFormAstOpt(self: *Parser) ParseError!?ast.NodeId {
+        if (self.opts.dialect == .edn) switch (self.current.tag) {
+            .quote => return self.failMsg("' not allowed in EDN"),
+            .backtick => return self.failMsg("` not allowed in EDN"),
+            .unquote => return self.failMsg("~ not allowed in EDN"),
+            .splice_unquote => return self.failMsg("~@ not allowed in EDN"),
+            .deref => return self.failMsg("@ not allowed in EDN"),
+            .var_quote => return self.failMsg("#' not allowed in EDN"),
+            .hash_fn => return self.failMsg("#( not allowed in EDN"),
+            .regex => return self.failMsg("#\" not allowed in EDN"),
+            .auto_keyword => return self.failMsg("Invalid token: ::"),
+            .namespaced_map => if (std.mem.startsWith(u8, self.tape.lexeme(self.pos), "#::")) return self.failMsg("Invalid token: ::"),
+            else => {},
+        };
         return switch (self.current.tag) {
             .integer => @as(?ast.NodeId, try self.parseIntegerAst()),
             .float => @as(?ast.NodeId, try self.parseFloatAst()),
@@ -207,7 +308,10 @@ pub const Parser = struct {
             .namespaced_map => @as(?ast.NodeId, try self.parseNamespacedMapAst()),
             .meta => @as(?ast.NodeId, try self.parseMetaAst()),
             .hash_cond => self.parseReaderCond(),
-            .hash_cond_splice => self.fail(error.UnexpectedToken),
+            .hash_cond_splice => if (self.opts.read_cond == .reject or self.opts.dialect == .edn)
+                self.failMsg("Conditional read not allowed")
+            else
+                self.fail(error.UnexpectedToken),
             .hash_discard => blk: {
                 _ = self.bump(); // consume #_
                 // Discard exactly one real datum. Loop past nested #_ and
@@ -264,6 +368,7 @@ pub const Parser = struct {
     /// further parse calls that mutate the tree). Empty slice if no branch
     /// matched. Winning branch MUST be a list or vector.
     fn parseReaderCondSplice(self: *Parser) ParseError![]const ast.NodeId {
+        if (self.opts.read_cond == .reject or self.opts.dialect == .edn) return self.failMsg("Conditional read not allowed");
         _ = self.bump(); // consume .hash_cond_splice
         if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
         _ = self.bump(); // consume '('
@@ -279,6 +384,7 @@ pub const Parser = struct {
 
     /// Read `#?(:kw form ...)`. Returns the winning form's NodeId or null.
     fn parseReaderCond(self: *Parser) ParseError!?ast.NodeId {
+        if (self.opts.read_cond == .reject or self.opts.dialect == .edn) return self.failMsg("Conditional read not allowed");
         _ = self.bump(); // consume .hash_cond
         if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
         _ = self.bump(); // consume '('
@@ -308,13 +414,13 @@ pub const Parser = struct {
             if (self.current.tag == .hash_cond_splice) {
                 const spliced = try self.parseReaderCondSplice();
                 for (spliced) |id| {
-                    const form = try self.lowerNode(id);
+                    const form = try self.lower(id);
                     forms.append(self.allocator, form) catch return error.OutOfMemory;
                 }
                 continue;
             }
             if (try self.parseFormAstOpt()) |id| {
-                const form = try self.lowerNode(id);
+                const form = try self.lower(id);
                 forms.append(self.allocator, form) catch return error.OutOfMemory;
             }
         }
@@ -323,8 +429,14 @@ pub const Parser = struct {
 
     /// Parse a single form.
     pub fn parseForm(self: *Parser) ParseError!CljVal {
-        const id = try self.parseFormAst();
-        return self.lowerNode(id);
+        return self.lower(try self.parseFormAst());
+    }
+
+    /// Lower AST node `id` into `self.allocator` with no namespace context
+    /// (see `datum.ParserResolver`).
+    fn lower(self: *Parser, id: ast.NodeId) ParseError!CljVal {
+        var r = datum.ParserResolver{ .parser = self };
+        return datum.lower(datum.ParserResolver, &r, &self.tree, id, self.allocator);
     }
 
     fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
@@ -358,20 +470,54 @@ pub const Parser = struct {
             const n = std.fmt.parseInt(i128, lhs, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
             const d = std.fmt.parseInt(u128, rhs, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
             if (d == 0) return self.failSpanned(error.UnexpectedToken, tok);
-            return self.tree.appendRatio(.{ .numerator = n, .denominator = d }, tok.span) catch return error.OutOfMemory;
+            // n == 0 short-circuits before gcd: gcd(0, d) == d, and d can be up to
+            // maxInt(u128) (e.g. 2^127), which does not fit i128 — never feed it to
+            // an unchecked cast.
+            if (n == 0) return self.tree.appendInteger(0, tok.span) catch return error.OutOfMemory;
+            const negate = n < 0;
+            // Magnitude math stays in u128 throughout; sign is reapplied only at the
+            // end, with a checked path for the i128-min edge case (2^127 has no
+            // positive i128 representation but *is* -minInt(i128)).
+            const mag: u128 = @abs(n);
+            const g: u128 = std.math.gcd(mag, d);
+            const rmag: u128 = mag / g;
+            const rd: u128 = d / g;
+            const i128_min_mag: u128 = @as(u128, 1) << 127;
+            if (rd == 1) {
+                if (!negate) {
+                    if (std.math.cast(i64, rmag)) |iv| return self.tree.appendInteger(iv, tok.span) catch return error.OutOfMemory;
+                    const big = try self.owned(std.fmt.allocPrint(self.allocator, "{d}", .{rmag}) catch return error.OutOfMemory);
+                    return self.tree.appendBigInt(big, tok.span) catch return error.OutOfMemory;
+                }
+                if (rmag <= @as(u128, std.math.maxInt(i64))) {
+                    const iv: i64 = -@as(i64, @intCast(rmag));
+                    return self.tree.appendInteger(iv, tok.span) catch return error.OutOfMemory;
+                }
+                const big = try self.owned(std.fmt.allocPrint(self.allocator, "-{d}", .{rmag}) catch return error.OutOfMemory);
+                return self.tree.appendBigInt(big, tok.span) catch return error.OutOfMemory;
+            }
+            // rmag <= mag <= maxInt(i128) (mag came from an i128 in the first place),
+            // so the only value that cannot go through a plain @intCast to i128 is a
+            // negated 2^127 — which is exactly minInt(i128).
+            const rn: i128 = if (!negate)
+                @intCast(rmag)
+            else if (rmag == i128_min_mag)
+                std.math.minInt(i128)
+            else
+                -@as(i128, @intCast(rmag));
+            return self.tree.appendRatio(.{ .numerator = rn, .denominator = rd }, tok.span) catch return error.OutOfMemory;
         }
         if (std.mem.endsWith(u8, tok.token.lexeme, "N")) {
-            const raw = tok.token.lexeme[0 .. tok.token.lexeme.len - 1];
-            const val = self.allocator.dupe(u8, raw) catch return error.OutOfMemory;
-            errdefer self.allocator.free(val);
+            var raw = tok.token.lexeme[0 .. tok.token.lexeme.len - 1];
+            if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
+            const val = try self.atom(raw);
             return self.tree.appendBigInt(val, tok.span) catch return error.OutOfMemory;
         }
         if (std.fmt.parseInt(i64, tok.token.lexeme, 10)) |val| {
             return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
         } else |err| switch (err) {
             error.Overflow => {
-                const raw = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
-                errdefer self.allocator.free(raw);
+                const raw = try self.atom(tok.token.lexeme);
                 return self.tree.appendBigInt(raw, tok.span) catch return error.OutOfMemory;
             },
             else => return self.failSpanned(error.UnexpectedToken, tok),
@@ -384,9 +530,9 @@ pub const Parser = struct {
         if (std.mem.eql(u8, tok.token.lexeme, "##Inf")) return self.tree.appendFloat(std.math.inf(f64), tok.span) catch return error.OutOfMemory;
         if (std.mem.eql(u8, tok.token.lexeme, "##-Inf")) return self.tree.appendFloat(-std.math.inf(f64), tok.span) catch return error.OutOfMemory;
         if (std.mem.endsWith(u8, tok.token.lexeme, "M")) {
-            const raw = tok.token.lexeme[0 .. tok.token.lexeme.len - 1];
-            const val = self.allocator.dupe(u8, raw) catch return error.OutOfMemory;
-            errdefer self.allocator.free(val);
+            var raw = tok.token.lexeme[0 .. tok.token.lexeme.len - 1];
+            if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
+            const val = try self.atom(raw);
             return self.tree.appendBigDecimal(val, tok.span) catch return error.OutOfMemory;
         }
         const val = std.fmt.parseFloat(f64, tok.token.lexeme) catch return self.failSpanned(error.UnexpectedToken, tok);
@@ -410,7 +556,7 @@ pub const Parser = struct {
         else if (std.mem.eql(u8, name, "formfeed"))
             0x0c
         else if (name.len == 5 and name[0] == 'u')
-            std.fmt.parseInt(u21, name[1..], 16) catch return self.failSpanned(error.UnexpectedToken, tok)
+            hex4(name, 1) orelse return self.failSpanned(error.UnexpectedToken, tok)
         else if (name.len == 1)
             name[0]
         else
@@ -422,9 +568,14 @@ pub const Parser = struct {
         const tok = self.bump();
         // Strip quotes and unescape once into the AST string side table.
         const raw = tok.token.lexeme[1 .. tok.token.lexeme.len - 1];
-        const unescaped = unescape(self.allocator, raw) catch return error.OutOfMemory;
-        errdefer self.allocator.free(unescaped);
-        return self.tree.appendString(unescaped, tok.span) catch return error.OutOfMemory;
+        const value = if (std.mem.indexOfScalar(u8, raw, '\\') == null)
+            try self.atom(raw)
+        else
+            try self.owned(unescape(self.allocator, raw) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadEscape => return self.failSpanned(error.UnexpectedToken, tok),
+            });
+        return self.tree.appendString(value, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseRegexAst(self: *Parser) ParseError!ast.NodeId {
@@ -432,22 +583,19 @@ pub const Parser = struct {
         // Regex literal content is RAW: backslashes (\d, \(, \r?\n) are part of the
         // pattern, not string escapes. Keep the source verbatim — no unescape.
         const raw = tok.token.lexeme[1 .. tok.token.lexeme.len - 1];
-        const pattern = self.allocator.dupe(u8, raw) catch return error.OutOfMemory;
-        errdefer self.allocator.free(pattern);
+        const pattern = try self.atom(raw);
         return self.tree.appendRegex(pattern, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        const name = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
-        errdefer self.allocator.free(name);
+        const name = try self.atom(tok.token.lexeme);
         return self.tree.appendSymbol(name, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseKeywordAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        const name = self.allocator.dupe(u8, tok.token.lexeme) catch return error.OutOfMemory;
-        errdefer self.allocator.free(name);
+        const name = try self.atom(tok.token.lexeme);
         return switch (tok.token.tag) {
             .keyword => self.tree.appendKeyword(name, tok.span),
             .auto_keyword => self.tree.appendAutoKeyword(name, tok.span),
@@ -483,9 +631,7 @@ pub const Parser = struct {
             if (self.tree.node(head).tag == .symbol and
                 std.mem.eql(u8, self.tree.symbolName(head), "Object."))
             {
-                const new_name = self.allocator.dupe(u8, "clz/sentinel") catch return error.OutOfMemory;
-                errdefer self.allocator.free(new_name);
-                const new_head = self.tree.appendSymbol(new_name, self.tree.node(head).span) catch return error.OutOfMemory;
+                const new_head = self.tree.appendSymbol("clz/sentinel", self.tree.node(head).span) catch return error.OutOfMemory;
                 kids[0] = new_head;
             }
         }
@@ -524,7 +670,7 @@ pub const Parser = struct {
         }
         const close = self.bump(); // consume '}'
         const count = self.child_stack.items.len - child_start;
-        if (count % 2 != 0) return self.fail(error.UnexpectedToken); // odd number of forms
+        if (count % 2 != 0) return self.failSpanned(error.UnexpectedToken, close); // odd number of forms
         const id = self.tree.appendChildren(.map, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;
@@ -552,10 +698,11 @@ pub const Parser = struct {
     }
 
     fn parseTaggedLiteralAst(self: *Parser) ParseError!ast.NodeId {
+        // `#=` is the JVM's read-eval dispatch; the lexer reads it as a tag.
+        if (std.mem.startsWith(u8, self.tape.lexeme(self.pos), "#=")) return self.failMsg("#= not supported");
         const tok = self.bump(); // consume `#<tag>` (lexeme includes leading '#')
         const tag_name = tok.token.lexeme[1..]; // strip '#'
-        const tag_dup = self.allocator.dupe(u8, tag_name) catch return error.OutOfMemory;
-        const tag_node = self.tree.appendSymbol(tag_dup, tok.span) catch return error.OutOfMemory;
+        const tag_node = self.tree.appendSymbol(try self.atom(tag_name), tok.span) catch return error.OutOfMemory;
         // Require a following form; a dangling `#foo` at EOF/terminator fails
         // cleanly via parseFormAst.
         const value = try self.parseFormAst();
@@ -566,10 +713,9 @@ pub const Parser = struct {
     fn parseNamespacedMapAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump(); // consume `#:...` (lexeme includes leading '#')
         const spec = tok.token.lexeme[1..]; // strip '#'; keeps leading ':' (":ns" / "::" / "::alias")
-        const spec_dup = self.allocator.dupe(u8, spec) catch return error.OutOfMemory;
-        const spec_node = self.tree.appendSymbol(spec_dup, tok.span) catch return error.OutOfMemory;
+        const spec_node = self.tree.appendSymbol(try self.atom(spec), tok.span) catch return error.OutOfMemory;
         // A map literal must follow. Namespace resolution + key qualification
-        // happen in the compiler, which holds the *ns*/alias context.
+        // happen at lowering (`datum.lower`, or the compiler's AST walk).
         if (self.current.tag != .lbrace) return self.fail(error.UnexpectedToken);
         const map_node = try self.parseMapAst();
         const children = [_]ast.NodeId{ spec_node, map_node };
@@ -618,23 +764,23 @@ pub const Parser = struct {
         while (pi <= max_n) : (pi += 1) {
             // Use `%` for position 1 if that's what the body uses, otherwise `%1`.
             const pname: []const u8 = if (pi == 1 and has_percent)
-                self.allocator.dupe(u8, "%") catch return error.OutOfMemory
+                "%"
             else
-                std.fmt.allocPrint(self.allocator, "%{d}", .{pi}) catch return error.OutOfMemory;
+                try self.owned(std.fmt.allocPrint(self.allocator, "%{d}", .{pi}) catch return error.OutOfMemory);
             const sym = self.tree.appendSymbol(pname, span) catch return error.OutOfMemory;
             self.child_stack.append(self.allocator, sym) catch return error.OutOfMemory;
         }
         if (has_rest) {
-            const amp = self.tree.appendSymbol(self.allocator.dupe(u8, "&") catch return error.OutOfMemory, span) catch return error.OutOfMemory;
+            const amp = self.tree.appendSymbol("&", span) catch return error.OutOfMemory;
             self.child_stack.append(self.allocator, amp) catch return error.OutOfMemory;
-            const rest_sym = self.tree.appendSymbol(self.allocator.dupe(u8, "%&") catch return error.OutOfMemory, span) catch return error.OutOfMemory;
+            const rest_sym = self.tree.appendSymbol("%&", span) catch return error.OutOfMemory;
             self.child_stack.append(self.allocator, rest_sym) catch return error.OutOfMemory;
         }
         const params_vec = self.tree.appendChildren(.vector, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(scratch_start);
 
         // Build (fn params body) list using the scratch area.
-        const fn_sym = self.tree.appendSymbol(self.allocator.dupe(u8, "fn") catch return error.OutOfMemory, span) catch return error.OutOfMemory;
+        const fn_sym = self.tree.appendSymbol("fn", span) catch return error.OutOfMemory;
         self.child_stack.append(self.allocator, fn_sym) catch return error.OutOfMemory;
         self.child_stack.append(self.allocator, params_vec) catch return error.OutOfMemory;
         self.child_stack.append(self.allocator, body_list) catch return error.OutOfMemory;
@@ -668,156 +814,6 @@ pub const Parser = struct {
         }
     }
 
-    fn lowerNode(self: *Parser, id: ast.NodeId) ParseError!CljVal {
-        const n = self.tree.node(id);
-        return switch (n.tag) {
-            .nil => .nil,
-            .boolean => CljVal{ .boolean = self.tree.booleanValue(id) },
-            .integer => CljVal{ .integer = self.tree.integerValue(id) },
-            .float => CljVal{ .float = self.tree.floatValue(id) },
-            .character => CljVal{ .character = self.tree.characterValue(id) },
-            .string => CljVal{ .string = self.allocator.dupe(u8, self.tree.stringValue(id)) catch return error.OutOfMemory },
-            .regex => blk: {
-                const pat = self.allocator.dupe(u8, self.tree.regexValue(id)) catch return error.OutOfMemory;
-                break :blk CljVal{ .regex = value_mod.Regex.init(self.allocator, pat) catch return error.OutOfMemory };
-            },
-            .ratio => CljVal{ .ratio = self.tree.ratioValue(id) },
-            .big_int => CljVal{ .big_int = self.allocator.dupe(u8, self.tree.bigIntValue(id)) catch return error.OutOfMemory },
-            .big_decimal => CljVal{ .big_decimal = self.allocator.dupe(u8, self.tree.bigDecimalValue(id)) catch return error.OutOfMemory },
-            .symbol => CljVal{ .symbol = self.allocator.dupe(u8, self.tree.symbolName(id)) catch return error.OutOfMemory },
-            .keyword, .auto_keyword => CljVal{ .keyword = self.allocator.dupe(u8, self.tree.keywordValue(id)) catch return error.OutOfMemory },
-            .list => self.lowerList(id),
-            .vector => self.lowerVector(id),
-            .map => self.lowerMap(id),
-            .set => self.lowerSet(id),
-            .quote => self.lowerWrapped(id, "quote"),
-            .syntax_quote => self.lowerWrapped(id, "syntax-quote"),
-            .unquote => self.lowerWrapped(id, "unquote"),
-            .unquote_splicing => self.lowerWrapped(id, "unquote-splicing"),
-            .deref => self.lowerWrapped(id, "deref"),
-            .var_quote => self.lowerWrapped(id, "var"),
-            .tagged_literal => self.lowerTaggedLiteral(id),
-            // Namespaced maps need *ns*/alias context the reader lacks; they are
-            // resolved by the compiler. This datum path (read-string/quote) can't.
-            .namespaced_map => error.UnexpectedToken,
-            .meta => error.UnexpectedToken,
-        };
-    }
-
-    /// Resolve a known tagged literal (#inst/#uuid/#local-date) to its constant
-    /// CljVal for the read-string / datum path. Unknown tags and invalid known
-    /// literals surface UnexpectedToken (records are out of scope here; the
-    /// compile path emits a precise diagnostic for `-e`/source loads).
-    fn lowerTaggedLiteral(self: *Parser, id: ast.NodeId) ParseError!CljVal {
-        const children = self.tree.children(id);
-        if (children.len != 2) return error.UnexpectedToken;
-        const tag = self.tree.symbolName(children[0]);
-        const value_node = children[1];
-        if (self.tree.node(value_node).tag != .string) return self.fail(error.UnexpectedToken);
-        const value_str = self.tree.stringValue(value_node);
-        if (value_mod.tagToCljVal(tag, value_str)) |v| return v;
-        return self.fail(error.UnexpectedToken);
-    }
-
-    fn lowerList(self: *Parser, id: ast.NodeId) ParseError!CljVal {
-        const children = self.tree.children(id);
-        if (try self.tryLowerDefWithMeta(children)) |def_form| {
-            return def_form;
-        }
-
-        var items: std.ArrayListUnmanaged(CljVal) = .empty;
-        for (children) |child| {
-            const form = try self.lowerNode(child);
-            items.append(self.allocator, form) catch return error.OutOfMemory;
-        }
-        const slice = items.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
-        const list = PersistentList.fromSlice(self.allocator, slice) catch return error.OutOfMemory;
-        return CljVal{ .list = list };
-    }
-
-    fn tryLowerDefWithMeta(self: *Parser, children: []const ast.NodeId) ParseError!?CljVal {
-        if (children.len < 2) return null;
-        if (self.tree.node(children[0]).tag != .symbol) return null;
-        if (!std.mem.eql(u8, self.tree.symbolName(children[0]), "def")) return null;
-        if (self.tree.node(children[1]).tag != .meta) return null;
-
-        var meta_map = PersistentHashMap.empty;
-        const name_id = try self.collectDefMeta(children[1], &meta_map);
-        if (self.tree.node(name_id).tag != .symbol) return error.UnexpectedToken;
-
-        const name_sym = CljVal{ .symbol = self.allocator.dupe(u8, self.tree.symbolName(name_id)) catch return error.OutOfMemory };
-        if (children.len > 3) {
-            for (children[3..]) |extra_id| {
-                if (self.tree.node(extra_id).tag == .meta) return error.UnexpectedToken;
-            }
-        }
-        const first_value_id = if (children.len >= 3) children[2] else null;
-        const value_id = if (first_value_id) |id|
-            if (self.tree.node(id).tag == .string and children.len >= 4) children[3] else id
-        else
-            null;
-        const val_form: CljVal = if (value_id) |id| try self.lowerNode(id) else .nil;
-
-        var new_items: std.ArrayListUnmanaged(CljVal) = .empty;
-        new_items.append(self.allocator, CljVal{ .symbol = "def*" }) catch return error.OutOfMemory;
-        new_items.append(self.allocator, name_sym) catch return error.OutOfMemory;
-        new_items.append(self.allocator, val_form) catch return error.OutOfMemory;
-        new_items.append(self.allocator, CljVal{ .map = meta_map }) catch return error.OutOfMemory;
-
-        const slice = new_items.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
-        return CljVal{ .list = PersistentList.fromSlice(self.allocator, slice) catch return error.OutOfMemory };
-    }
-
-    fn collectDefMeta(self: *Parser, id: ast.NodeId, meta_map: *PersistentHashMap) ParseError!ast.NodeId {
-        var cur = id;
-        while (self.tree.node(cur).tag == .meta) {
-            const meta_children = self.tree.children(cur);
-            if (meta_children.len != 2) return error.UnexpectedToken;
-
-            const key_id = meta_children[0];
-            if (self.tree.node(key_id).tag != .keyword) return error.UnexpectedToken;
-            const key = self.allocator.dupe(u8, self.tree.keywordValue(key_id)) catch return error.OutOfMemory;
-            meta_map.* = meta_map.put(self.allocator, CljVal{ .keyword = key }, CljVal{ .boolean = true }) catch return error.OutOfMemory;
-
-            cur = meta_children[1];
-        }
-        return cur;
-    }
-
-    fn lowerVector(self: *Parser, id: ast.NodeId) ParseError!CljVal {
-        var vec = PersistentVector.empty;
-        for (self.tree.children(id)) |child| {
-            vec = vec.conj(self.allocator, try self.lowerNode(child)) catch return error.OutOfMemory;
-        }
-        return CljVal{ .vector = vec };
-    }
-
-    fn lowerMap(self: *Parser, id: ast.NodeId) ParseError!CljVal {
-        var vec = PersistentVector.empty;
-        for (self.tree.children(id)) |child| {
-            vec = vec.conj(self.allocator, try self.lowerNode(child)) catch return error.OutOfMemory;
-        }
-        return CljVal{ .map_form = vec };
-    }
-
-    fn lowerSet(self: *Parser, id: ast.NodeId) ParseError!CljVal {
-        var vec = PersistentVector.empty;
-        for (self.tree.children(id)) |child| {
-            vec = vec.conj(self.allocator, try self.lowerNode(child)) catch return error.OutOfMemory;
-        }
-        return CljVal{ .set_form = vec };
-    }
-
-    fn lowerWrapped(self: *Parser, id: ast.NodeId, head: []const u8) ParseError!CljVal {
-        const children = self.tree.children(id);
-        if (children.len != 1) return error.UnexpectedToken;
-
-        var list = PersistentList.empty;
-        list = list.conj(self.allocator, try self.lowerNode(children[0])) catch return error.OutOfMemory;
-        list = list.conj(self.allocator, CljVal{ .symbol = head }) catch return error.OutOfMemory;
-        return CljVal{ .list = list };
-    }
-
     fn spanBetween(start: ast.Span, end: ast.Span) ast.Span {
         return .{
             .start = start.start,
@@ -841,8 +837,38 @@ pub const Parser = struct {
         };
     }
 
-    fn unescape(allocator: Allocator, raw: []const u8) ![]const u8 {
+    /// `raw` (a source slice) as an AST atom payload: borrowed, or copied and
+    /// owned by the tree (see `Options.borrow_source`).
+    fn atom(self: *Parser, raw: []const u8) ParseError![]const u8 {
+        if (self.opts.borrow_source) return raw;
+        return self.owned(self.allocator.dupe(u8, raw) catch return error.OutOfMemory);
+    }
+
+    /// Hands a freshly allocated payload to the tree, which frees it on deinit.
+    fn owned(self: *Parser, fresh: []const u8) ParseError![]const u8 {
+        self.tree.own(fresh) catch {
+            self.allocator.free(fresh);
+            return error.OutOfMemory;
+        };
+        return fresh;
+    }
+
+    /// The 4 hex digits at `raw[at..at+4]`, or null. std.fmt.parseInt alone
+    /// tolerates a leading '+'/'-' and '_' separators; `\u` wants exactly 4 hex digits.
+    fn hex4(raw: []const u8, at: usize) ?u16 {
+        if (at + 4 > raw.len) return null;
+        const digits = raw[at .. at + 4];
+        for (digits) |c| {
+            if (!std.ascii.isHex(c)) return null;
+        }
+        return std.fmt.parseInt(u16, digits, 16) catch null;
+    }
+
+    fn unescape(allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        // The result is never longer than `raw`.
+        try buf.ensureTotalCapacityPrecise(allocator, raw.len);
         var i: usize = 0;
         while (i < raw.len) {
             if (raw[i] == '\\' and i + 1 < raw.len) {
@@ -853,6 +879,25 @@ pub const Parser = struct {
                     'r' => try buf.append(allocator, '\r'),
                     '\\' => try buf.append(allocator, '\\'),
                     '"' => try buf.append(allocator, '"'),
+                    'b' => try buf.append(allocator, 0x08),
+                    'f' => try buf.append(allocator, 0x0c),
+                    'u' => {
+                        var cp: u21 = hex4(raw, i + 1) orelse return error.BadEscape;
+                        i += 4;
+                        // A high surrogate must pair with an immediately following
+                        // `\uDC00`-`\uDFFF`; lone halves (either order) are rejected.
+                        if (cp >= 0xDC00 and cp <= 0xDFFF) return error.BadEscape;
+                        if (cp >= 0xD800 and cp <= 0xDBFF) {
+                            if (i + 2 >= raw.len or raw[i + 1] != '\\' or raw[i + 2] != 'u') return error.BadEscape;
+                            const lo = hex4(raw, i + 3) orelse return error.BadEscape;
+                            if (lo < 0xDC00 or lo > 0xDFFF) return error.BadEscape;
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            i += 6;
+                        }
+                        var enc: [4]u8 = undefined;
+                        const n = std.unicode.utf8Encode(cp, &enc) catch return error.BadEscape;
+                        try buf.appendSlice(allocator, enc[0..n]);
+                    },
                     else => {
                         try buf.append(allocator, '\\');
                         try buf.append(allocator, raw[i]);
@@ -863,6 +908,6 @@ pub const Parser = struct {
             }
             i += 1;
         }
-        return buf.toOwnedSlice(allocator);
+        return buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
     }
 };

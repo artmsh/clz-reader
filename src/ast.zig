@@ -44,8 +44,8 @@ pub const NodeTag = enum {
     tagged_literal,
     // Namespaced map `#:ns{...}`/`#::{...}`/`#::alias{...}`: two children
     // [spec_symbol, map] where spec_symbol holds the lexeme minus '#' (":ns",
-    // "::", "::alias") and map is a normal .map node. Keys are qualified by the
-    // compiler, which has the namespace/alias context the reader lacks.
+    // "::", "::alias") and map is a normal .map node. Keys are qualified at
+    // lowering (`datum.lower`'s resolver, or the compiler), which has ns context.
     namespaced_map,
 };
 
@@ -77,21 +77,20 @@ pub const Ast = struct {
     keywords: std.ArrayListUnmanaged([]const u8) = .empty,
     ranges: std.ArrayListUnmanaged(ChildRange) = .empty,
     child_ids: std.ArrayListUnmanaged(NodeId) = .empty,
+    /// Slices this AST allocated and frees on `deinit`. The atom tables above
+    /// are views: an entry may instead alias the parser's source or a static
+    /// string (see `parser.Options.borrow_source`).
+    owned: std.ArrayListUnmanaged([]const u8) = .empty,
 
     pub fn init(allocator: Allocator) Ast {
         return .{ .allocator = allocator };
     }
 
-    /// Frees AST-owned side tables and scalar payload slices. Parser-created
-    /// string, symbol, and keyword payloads are allocated with this allocator.
+    /// Frees the side tables and every `owned` slice.
     pub fn deinit(self: *Ast) void {
         const allocator = self.allocator;
-        for (self.strings.items) |value| allocator.free(value);
-        for (self.regexes.items) |value| allocator.free(value);
-        for (self.big_ints.items) |value| allocator.free(value);
-        for (self.big_decimals.items) |value| allocator.free(value);
-        for (self.symbols.items) |value| allocator.free(value);
-        for (self.keywords.items) |value| allocator.free(value);
+        for (self.owned.items) |value| allocator.free(value);
+        self.owned.deinit(allocator);
         self.nodes.deinit(allocator);
         self.root_ids.deinit(allocator);
         self.integers.deinit(allocator);
@@ -108,6 +107,12 @@ pub const Ast = struct {
         self.ranges.deinit(allocator);
         self.child_ids.deinit(allocator);
         self.* = init(allocator);
+    }
+
+    /// Takes ownership of `slice` (allocated with this AST's allocator); on
+    /// error the caller still owns it.
+    pub fn own(self: *Ast, slice: []const u8) Allocator.Error!void {
+        try self.owned.append(self.allocator, slice);
     }
 
     pub fn roots(self: *const Ast) []const NodeId {
@@ -225,8 +230,6 @@ pub const Ast = struct {
     }
 
     pub fn appendString(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
-        // The AST owns scalar payload slices so deinit can release non-arena
-        // parser allocations deterministically.
         const payload: u32 = @intCast(self.strings.items.len);
         try self.strings.append(self.allocator, value);
         return self.appendNode(.{ .tag = .string, .span = span, .payload = payload });
@@ -257,16 +260,12 @@ pub const Ast = struct {
     }
 
     pub fn appendSymbol(self: *Ast, name: []const u8, span: Span) Allocator.Error!NodeId {
-        // The AST owns scalar payload slices so deinit can release non-arena
-        // parser allocations deterministically.
         const payload: u32 = @intCast(self.symbols.items.len);
         try self.symbols.append(self.allocator, name);
         return self.appendNode(.{ .tag = .symbol, .span = span, .payload = payload });
     }
 
     pub fn appendKeyword(self: *Ast, value: []const u8, span: Span) Allocator.Error!NodeId {
-        // The AST owns scalar payload slices so deinit can release non-arena
-        // parser allocations deterministically.
         const payload: u32 = @intCast(self.keywords.items.len);
         try self.keywords.append(self.allocator, value);
         return self.appendNode(.{ .tag = .keyword, .span = span, .payload = payload });

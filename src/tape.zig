@@ -93,7 +93,9 @@ pub const Tape = struct {
         // in a u32 (see `Tape.len`). `source.len == maxInt(u32)` would push
         // the count to `maxInt(u32) + 1`, overflowing — so it's rejected too.
         if (source.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
-        var toks: TokenBuf = try .init(allocator, source.len / 4 + 1);
+        // One token per two bytes covers real code without a regrow; `finish`
+        // shrinks to fit.
+        var toks: TokenBuf = try .init(allocator, source.len / 2 + 2);
         errdefer toks.deinit(allocator);
 
         var lx = lexer_mod.Lexer.init(source);

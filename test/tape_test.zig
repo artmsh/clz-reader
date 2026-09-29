@@ -327,7 +327,7 @@ test "parser: diagnostic line/col + lexeme pin against master's own CLI output" 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     {
-        var p = try Parser.init(arena.allocator(), "#\"abc");
+        var p = try Parser.init(arena.allocator(), "#\"abc", .{});
         try testing.expectError(error.UnexpectedToken, p.parseAllAst());
         const diag = p.diag.?;
         try testing.expectEqual(error.UnexpectedToken, diag.err);
@@ -336,7 +336,7 @@ test "parser: diagnostic line/col + lexeme pin against master's own CLI output" 
         try testing.expectEqual(@as(u32, 1), diag.col);
     }
     {
-        var p = try Parser.init(arena.allocator(), "(a\n  #\"x");
+        var p = try Parser.init(arena.allocator(), "(a\n  #\"x", .{});
         try testing.expectError(error.UnexpectedToken, p.parseAllAst());
         const diag = p.diag.?;
         try testing.expectEqualStrings("\"x", diag.lexeme);
@@ -375,7 +375,7 @@ fn checkDiagLineCol(counts: *SpanCheckCounts, src: []const u8, p: *const Parser)
 /// diagnostic's line/col (on failure) against `naiveLineCol` — the same
 /// invariant `checkTape` pins at the tape level, carried through stage 2.
 fn checkAstSpans(counts: *SpanCheckCounts, a: std.mem.Allocator, src: []const u8) !void {
-    var p = try Parser.init(a, src);
+    var p = try Parser.init(a, src, .{});
     defer p.deinit();
     if (p.parseAllAst()) |tree| {
         for (tree.nodes.items) |n| {
