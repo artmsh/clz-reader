@@ -14,9 +14,11 @@
 //!   5. prefix  — per-table bases per chunk (prefix sums); one exact-size
 //!                final array per table from the caller's allocator.
 //!   6. merge   — per chunk (parallel or serial): relocate into the finals.
-//! Any parse error, slab exhaustion or `hi` overshoot in a chunk frees the
-//! parallel state and reruns the whole tape sequentially, so the result and
-//! the diagnostic are the sequential ones. Caller-thread OOM is returned.
+//! Any parse error, slab exhaustion, nesting past `MAX_CHUNK_DEPTH` or `hi`
+//! overshoot in a chunk frees the parallel state and reruns the whole tape
+//! sequentially, so the result and the diagnostic are the sequential ones.
+//! Caller-thread OOM on the parallel path (pair table, slabs, final arrays)
+//! also falls back; only the sequential parse's own OOM is returned.
 //!
 //! Relocation invariant (spec §2.6): within a chunk every append (nodes,
 //! payloads, child ids — including the `#()` synthetics and the `(Object.)`
@@ -48,6 +50,16 @@ const WorkPool = wp.WorkPool;
 /// that create a pool lazily check it first so small inputs never spawn one.
 pub const MIN_TOKENS: u32 = 4096;
 
+/// Most nested forms a chunk parser reads (`Options.max_depth`); deeper input
+/// falls back to the sequential parse on the caller's stack. Real code nests
+/// <= 15 (src/clj + test/clojure). Measured worst Debug stack per level:
+/// ~5.6 KiB (`#?@(:clj [` chains; ~2.5 KiB in ReleaseSafe).
+pub const MAX_CHUNK_DEPTH: u32 = 128;
+comptime {
+    // 8 KiB/level bounds the measured worst; 512 KiB for everything else.
+    std.debug.assert(MAX_CHUNK_DEPTH * (8 << 10) + (512 << 10) <= wp.STACK_SIZE);
+}
+
 /// Knobs for tests; production uses the defaults.
 pub const Tuning = struct {
     min_tokens: u32 = MIN_TOKENS,
@@ -58,7 +70,7 @@ pub const Tuning = struct {
 };
 
 /// Why the parse ran sequentially (`.none`: it ran in parallel).
-pub const Fallback = enum { none, no_pool, below_threshold, busy, err_token, unbalanced, one_chunk, chunk_failed };
+pub const Fallback = enum { none, no_pool, below_threshold, busy, err_token, unbalanced, one_chunk, chunk_failed, oom };
 
 /// Largest chunk count one `WorkPool.run` can dispatch.
 const MAX_CHUNKS: u32 = 0xFFFF;
@@ -75,22 +87,33 @@ pub fn parseAllAstPar(allocator: Allocator, t: Tape, opts: parser_mod.Options, p
 pub fn parseAllAstParTuned(allocator: Allocator, t: Tape, opts: parser_mod.Options, pool_opt: ?*WorkPool, tuning: Tuning, diag: *?parser_mod.Diagnostic, fallback: *Fallback) ParseError!ast.Ast {
     diag.* = null;
     fallback.* = .none;
-    if (comptime !wp.SUPPORTED) {
+    const par = if (comptime wp.SUPPORTED)
+        parallel(allocator, t, opts, pool_opt, tuning, fallback) catch oom: {
+            fallback.* = .oom;
+            break :oom null;
+        }
+    else no_pool: {
         fallback.* = .no_pool;
-        return sequential(allocator, t, opts, diag);
-    }
+        break :no_pool null;
+    };
+    return par orelse sequential(allocator, t, opts, diag);
+}
+
+/// The parallel parse, or null (with `fallback.*` set) when the input must be
+/// parsed sequentially. Every allocation it makes is freed on its error.
+fn parallel(allocator: Allocator, t: Tape, opts: parser_mod.Options, pool_opt: ?*WorkPool, tuning: Tuning, fallback: *Fallback) Allocator.Error!?ast.Ast {
     const pool = pool_opt orelse {
         fallback.* = .no_pool;
-        return sequential(allocator, t, opts, diag);
+        return null;
     };
     const n = t.len();
     if (n < tuning.min_tokens) {
         fallback.* = .below_threshold;
-        return sequential(allocator, t, opts, diag);
+        return null;
     }
     if (!pool.tryAcquire()) {
         fallback.* = .busy;
-        return sequential(allocator, t, opts, diag);
+        return null;
     }
     defer pool.release();
     const par = pool.parallelism();
@@ -103,11 +126,11 @@ pub fn parseAllAstParTuned(allocator: Allocator, t: Tape, opts: parser_mod.Optio
     defer pt.deinit(allocator);
     if (pt.has_err) {
         fallback.* = .err_token;
-        return sequential(allocator, t, opts, diag);
+        return null;
     }
     if (!pt.balanced) {
         fallback.* = .unbalanced;
-        return sequential(allocator, t, opts, diag);
+        return null;
     }
 
     // 2. chunks (split's precondition — balanced, no `.err` — holds here)
@@ -117,7 +140,7 @@ pub fn parseAllAstParTuned(allocator: Allocator, t: Tape, opts: parser_mod.Optio
     const nc: u32 = @intCast(chunks.len);
     if (nc < 2) {
         fallback.* = .one_chunk;
-        return sequential(allocator, t, opts, diag);
+        return null;
     }
 
     // 3. slabs: one allocation, carved per chunk (sub-slab sizes are multiples
@@ -125,8 +148,10 @@ pub fn parseAllAstParTuned(allocator: Allocator, t: Tape, opts: parser_mod.Optio
     var total: usize = 0;
     for (chunks) |c| total += std.mem.alignForward(usize, slabBytes(c, t), 16);
     // Plain u8 alignment: `Ast.deinit` frees it as `[]const u8`; the FBA
-    // aligns each allocation inside the slab itself.
-    const big = try allocator.alloc(u8, total);
+    // aligns each allocation inside the slab itself. Unpoisoned: mostly
+    // unused, and poisoning it (a memset in safe builds) cost more than the
+    // parallel parse (clz#478).
+    const big = try tape_mod.allocUnpoisoned(allocator, u8, total);
     var big_owned = true;
     defer if (big_owned) allocator.free(big);
     const slabs = try allocator.alloc([]u8, nc);
@@ -154,8 +179,9 @@ pub fn parseAllAstParTuned(allocator: Allocator, t: Tape, opts: parser_mod.Optio
         // Every chunk's state lives in the slab block: freeing it frees all.
         fallback.* = .chunk_failed;
         big_owned = false;
-        allocator.free(big);
-        return sequential(allocator, t, opts, diag);
+        // As allocated: unpoisoned (`free` would memset every slab page).
+        allocator.rawFree(big, .of(u8), @returnAddress());
+        return null;
     };
 
     // 5. prefix sums + exact final arrays.
@@ -290,7 +316,9 @@ fn parseChunk(job: *ChunkJob, ci: u32) void {
     const fns = counts[@intFromEnum(TokenTag.hash_fn)];
     const toks = c.hi - c.lo + 1;
 
-    var p = Parser.initRange(a, job.t, job.opts, c.lo, toks + 8 * fns) catch return;
+    var opts = job.opts;
+    opts.max_depth = @min(opts.max_depth, MAX_CHUNK_DEPTH);
+    var p = Parser.initRange(a, job.t, opts, c.lo, toks + 8 * fns) catch return;
     const tr = &p.tree;
     if (!reserve(a, tr, "integers", tagCount(&counts, &.{.integer}))) return;
     if (!reserve(a, tr, "floats", tagCount(&counts, &.{.float}))) return;
@@ -343,8 +371,11 @@ fn mergeChunk(job: *MergeJob, ci: u32) void {
     }
 }
 
-/// `tree.<name>` sized to exactly `n` (contents undefined until the merge).
+/// `tree.<name>` (empty) sized to exactly `n`, unpoisoned: the merge writes
+/// every element.
 fn allocExact(allocator: Allocator, tree: *ast.Ast, comptime name: []const u8, n: u32) Allocator.Error!void {
-    try @field(tree, name).ensureTotalCapacityPrecise(allocator, n);
-    @field(tree, name).items.len = n;
+    const List = @TypeOf(@field(tree, name));
+    std.debug.assert(@field(tree, name).capacity == 0);
+    const buf = try tape_mod.allocUnpoisoned(allocator, @typeInfo(List.Slice).pointer.child, n);
+    @field(tree, name) = .{ .items = buf, .capacity = n };
 }

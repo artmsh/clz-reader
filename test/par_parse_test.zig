@@ -451,9 +451,45 @@ const SweepArgs = struct {
     tuning: pp.Tuning,
 };
 
-/// Each induced failure must surface as `error.OutOfMemory`; any other
-/// outcome must equal the sequential one (tree, or error + diagnostic).
-fn sweepOnce(a: Allocator, args: SweepArgs) !void {
+/// Fails exactly one allocation (index `fail_index`); every other one goes
+/// to `testing.allocator`. Unlike `testing.FailingAllocator`, which fails
+/// every allocation from the index on, this lets a fallback recover.
+const OneShotFail = struct {
+    fail_index: usize,
+    index: usize = 0,
+    induced: bool = false,
+
+    fn allocator(self: *OneShotFail) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *OneShotFail = @ptrCast(@alignCast(ctx));
+        defer self.index += 1;
+        if (self.index == self.fail_index) {
+            self.induced = true;
+            return null;
+        }
+        return testing.allocator.rawAlloc(len, al, ra);
+    }
+    fn resize(_: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        return testing.allocator.rawResize(m, al, n, ra);
+    }
+    fn remap(_: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(m, al, n, ra);
+    }
+    fn free(_: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, al, ra);
+    }
+};
+
+/// One parse with allocation `fail_index` failing. A failure on the parallel
+/// path falls back to the sequential parse (`.oom`); one in the sequential
+/// parse surfaces as `error.OutOfMemory`. Any completed outcome must equal the
+/// sequential one (tree, or error + diagnostic). Returns whether a failure
+/// was induced, and bumps `oom_fallbacks` when it was absorbed.
+fn sweepOnce(args: SweepArgs, fail_index: usize, oom_fallbacks: *usize) !bool {
+    var fa: OneShotFail = .{ .fail_index = fail_index };
+    const a = fa.allocator();
     var diag: ?Diagnostic = null;
     var fb: pp.Fallback = .none;
     if (pp.parseAllAstParTuned(a, args.t, .{}, args.pool, args.tuning, &diag, &fb)) |tree_c| {
@@ -461,15 +497,26 @@ fn sweepOnce(a: Allocator, args: SweepArgs) !void {
         defer tree.deinit();
         try testing.expect(args.seq.tree != null);
         try testing.expectEqual(@as(u64, 0), diff(&args.seq.tree.?, &tree));
+        if (fa.induced) {
+            try testing.expectEqual(pp.Fallback.oom, fb);
+            oom_fallbacks.* += 1;
+        }
     } else |e| {
-        if (e == error.OutOfMemory) return error.OutOfMemory;
+        if (e == error.OutOfMemory) {
+            try testing.expect(fa.induced);
+            return true;
+        }
         try testing.expect(args.seq.tree == null);
         try testing.expectEqual(args.seq.err.?, e);
         try testing.expect(diagEql(diag, args.seq.diag));
+        if (fa.induced) oom_fallbacks.* += 1;
     }
+    return fa.induced;
 }
 
-fn sweep(src: []const u8, expect_fb: pp.Fallback) !void {
+/// Fails each allocation index in turn (leaks are caught by
+/// `testing.allocator`). Returns how many failures the `.oom` fallback absorbed.
+fn sweep(src: []const u8, expect_fb: pp.Fallback) !usize {
     const a = testing.allocator;
     const pool = try WorkPool.create(a, 3);
     defer pool.destroy(a);
@@ -487,7 +534,12 @@ fn sweep(src: []const u8, expect_fb: pp.Fallback) !void {
         tree.deinit();
     } else |_| {}
     try testing.expectEqual(expect_fb, fb);
-    try testing.checkAllAllocationFailures(a, sweepOnce, .{SweepArgs{ .t = t, .pool = pool, .seq = &seq, .tuning = tuning }});
+    const args: SweepArgs = .{ .t = t, .pool = pool, .seq = &seq, .tuning = tuning };
+    var absorbed: usize = 0;
+    var i: usize = 0;
+    while (try sweepOnce(args, i, &absorbed)) i += 1;
+    try testing.expect(i > 0);
+    return absorbed;
 }
 
 test "par_parse: allocation-failure sweep over core.clj (chunks = 7)" {
@@ -495,12 +547,13 @@ test "par_parse: allocation-failure sweep over core.clj (chunks = 7)" {
     // path makes only a few dozen caller-thread allocations.
     const src = try o.readFile(testing.allocator, "src/clj/clz/core.clj");
     defer testing.allocator.free(src);
-    try sweep(src, .none);
+    // Every parallel-path allocation failure is absorbed (clz#476).
+    try testing.expect(try sweep(src, .none) > 0);
 }
 
 test "par_parse: allocation-failure sweep over a chunk_failed fallback" {
     // Frees the slab block, then the sequential fallback allocates (and fails).
-    try sweep("(a) (b) {:k} (c) (d) (e) (f) (g)", .chunk_failed);
+    _ = try sweep("(a) (b) {:k} (c) (d) (e) (f) (g)", .chunk_failed);
 }
 
 // ---------------------------------------------------------------------------
@@ -579,4 +632,143 @@ test "par_parse: parseAllAstPar clears diag and reports the sequential diagnosti
     var tree = try pp.parseAllAstPar(a, ok_t, .{}, pool, &diag);
     defer tree.deinit();
     try testing.expect(diag == null);
+}
+
+// ---------------------------------------------------------------------------
+// (h) nesting depth (clz#476)
+
+/// Recursive shapes: `open` repeated `d` times around `x`, then `close` `d`
+/// times, inside `pre`/`post`. Each adds >= 1 `parseFormAstOpt` frame per level.
+const DeepShape = struct { pre: []const u8 = "", open: []const u8, close: []const u8 = "", post: []const u8 = "" };
+const deep_shapes = [_]DeepShape{
+    .{ .open = "(", .close = ")" },
+    .{ .open = "[", .close = "]" },
+    .{ .open = "{:k ", .close = "}" },
+    .{ .open = "#{", .close = "}" },
+    .{ .open = "#(", .close = ")" },
+    .{ .open = "'" },
+    .{ .open = "`" },
+    .{ .open = "~" },
+    .{ .open = "@" },
+    .{ .open = "#'" },
+    .{ .open = "^:a " },
+    .{ .open = "^{:a 1} " },
+    .{ .open = "#foo " },
+    .{ .open = "#_", .close = " y" },
+    .{ .open = "#?(:clj ", .close = ")" },
+    .{ .pre = "[", .open = "#?@(:clj [", .close = "])", .post = "]" },
+    .{ .open = "#:a{:k ", .close = "}" },
+};
+
+fn deepSource(a: Allocator, sh: DeepShape, d: usize) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(a);
+    try buf.appendSlice(a, sh.pre);
+    for (0..d) |_| try buf.appendSlice(a, sh.open);
+    try buf.appendSlice(a, "x");
+    for (0..d) |_| try buf.appendSlice(a, sh.close);
+    try buf.appendSlice(a, sh.post);
+    return buf.toOwnedSlice(a);
+}
+
+/// Parse `src` with `max_depth`; true on success, false on "Nesting too deep".
+fn parsesWithin(a: Allocator, src: []const u8, max_depth: u32) !bool {
+    var t = try Tape.build(a, src);
+    defer t.deinit(a);
+    var p = try Parser.initFromTape(a, t, .{ .max_depth = max_depth });
+    defer p.deinit();
+    var tree = p.parseAllAst() catch |e| {
+        try testing.expectEqual(error.UnexpectedToken, e);
+        try testing.expectEqualStrings("Nesting too deep", p.diag.?.msg.?);
+        return false;
+    };
+    tree.deinit();
+    return true;
+}
+
+/// Smallest `max_depth` that parses `src`.
+fn depthOf(a: Allocator, src: []const u8) !u32 {
+    var k: u32 = 1;
+    while (!try parsesWithin(a, src, k)) k += 1;
+    return k;
+}
+
+test "parser: max_depth counts every recursive shape once per level" {
+    const a = testing.allocator;
+    for (deep_shapes) |sh| {
+        const s10 = try deepSource(a, sh, 10);
+        defer a.free(s10);
+        const s20 = try deepSource(a, sh, 20);
+        defer a.free(s20);
+        const k10 = try depthOf(a, s10);
+        const k20 = try depthOf(a, s20);
+        // >= 1 frame per level, and a failing limit is below the need.
+        try testing.expect(k20 - k10 >= 10);
+        try testing.expect(!try parsesWithin(a, s20, k20 - 1));
+        // Unbounded by default.
+        var t = try Tape.build(a, s20);
+        defer t.deinit(a);
+        var p = try Parser.initFromTape(a, t, .{});
+        defer p.deinit();
+        var tree = try p.parseAllAst();
+        tree.deinit();
+    }
+}
+
+/// `n` top-level copies of `sh`, each nested to exactly `need` frames.
+fn deepForms(a: Allocator, sh: DeepShape, need: u32, n: usize) ![]u8 {
+    // Frames grow by a fixed step per level: solve for the level count.
+    const one = try deepSource(a, sh, 1);
+    defer a.free(one);
+    const two = try deepSource(a, sh, 2);
+    defer a.free(two);
+    const k1 = try depthOf(a, one);
+    const step = try depthOf(a, two) - k1;
+    const d: usize = 1 + (need - k1) / step;
+    const form = try deepSource(a, sh, d);
+    defer a.free(form);
+    try testing.expectEqual(need, try depthOf(a, form));
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(a);
+    for (0..n) |_| {
+        try buf.appendSlice(a, form);
+        try buf.append(a, ' ');
+    }
+    return buf.toOwnedSlice(a);
+}
+
+test "par_parse: chunks nested to MAX_CHUNK_DEPTH parse in parallel on production-size worker stacks" {
+    const a = testing.allocator;
+    // The production pool: `STACK_SIZE` workers, `defaultWorkers()` of them.
+    const n = clz.work_pool.defaultWorkers();
+    if (n == 0) return error.SkipZigTest;
+    const pool = try WorkPool.create(a, n);
+    defer pool.destroy(a);
+    var tuning = DIFF_TUNING;
+    tuning.chunks = 4 * pool.parallelism();
+    // The deepest frames per level (Debug: `#?@(:clj [` ~5.6 KiB, `#:a{:k`
+    // ~4.2 KiB, `#?(:clj` ~3.9 KiB). Not `#(`: nested `#()` overruns the
+    // chunk's slab reservation and falls back regardless of depth.
+    for ([_]DeepShape{ deep_shapes[15], deep_shapes[16], deep_shapes[14], deep_shapes[0] }) |sh| {
+        const src = try deepForms(a, sh, pp.MAX_CHUNK_DEPTH, 64);
+        defer a.free(src);
+        try expectFallback(src, pool, tuning, .none);
+    }
+}
+
+test "par_parse: a chunk nested past MAX_CHUNK_DEPTH falls back to the sequential parse" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    var tuning = DIFF_TUNING;
+    tuning.chunks = 8;
+    const shallow = try manyForms(a, "", 200);
+    defer a.free(shallow);
+    for (deep_shapes) |sh| {
+        const deep = try deepForms(a, sh, pp.MAX_CHUNK_DEPTH + 1, 1);
+        defer a.free(deep);
+        const src = try std.mem.concat(a, u8, &.{ shallow, deep, shallow });
+        defer a.free(src);
+        try expectFallback(src, pool, tuning, .chunk_failed);
+    }
 }

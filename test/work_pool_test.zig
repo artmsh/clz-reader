@@ -193,25 +193,19 @@ test "work_pool: defaultWorkers is min(cpus, 10) - 1" {
     try testing.expectEqual(want, wp.defaultWorkers());
 }
 
-test "LazyWorkPool: a finite RLIMIT_AS keeps it off for good; otherwise created once" {
+test "LazyWorkPool: created once, even under a finite RLIMIT_AS" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const saved = try std.posix.getrlimit(.AS);
     if (saved.cur != std.posix.RLIM.INFINITY or wp.defaultWorkers() == 0) return error.SkipZigTest;
-    var off = wp.LazyWorkPool.init(testing.allocator);
-    defer off.deinit();
-    {
-        // A huge but finite soft limit: harmless, and enough to turn it off.
-        try std.posix.setrlimit(.AS, .{ .cur = @as(std.posix.rlim_t, 1) << 60, .max = saved.max });
-        defer std.posix.setrlimit(.AS, saved) catch unreachable; // raising cur back to max is always permitted
-        try testing.expect(wp.addressSpaceLimited());
-        try testing.expect(off.get() == null);
-    }
-    try testing.expect(!wp.addressSpaceLimited());
-    try testing.expect(off.get() == null); // remembered: not retried
-    try testing.expect(off.peek() == null);
     var lp = wp.LazyWorkPool.init(testing.allocator);
     defer lp.deinit();
     try testing.expect(lp.peek() == null);
-    const p = lp.get() orelse return error.TestExpectedPool;
-    try testing.expect(lp.get().? == p);
+    {
+        // A huge but finite soft limit used to turn the pool off (clz#476).
+        try std.posix.setrlimit(.AS, .{ .cur = @as(std.posix.rlim_t, 1) << 60, .max = saved.max });
+        defer std.posix.setrlimit(.AS, saved) catch unreachable; // raising cur back to max is always permitted
+        const p = lp.get() orelse return error.TestExpectedPool;
+        try testing.expect(lp.get().? == p);
+        try testing.expect(lp.peek().? == p);
+    }
 }

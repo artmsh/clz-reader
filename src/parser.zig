@@ -58,6 +58,12 @@ pub const Options = struct {
     /// slice afterwards (value reads: `edn_builtins.readAttempt`). The
     /// compiler keeps AST names in chunks, so it parses with the default.
     borrow_source: bool = false,
+    /// Most `parseFormAstOpt` frames that may nest (every recursion passes
+    /// through it). A form nested deeper fails with "Nesting too deep".
+    /// Unbounded by default; `par_parse` caps chunk parsers so they fit a
+    /// `WorkPool` worker's stack, and a capped chunk falls back to the
+    /// sequential parse.
+    max_depth: u32 = std.math.maxInt(u32),
 };
 
 /// First parse error encountered, with the offending token's lexeme and 1-based
@@ -97,6 +103,8 @@ pub const Parser = struct {
     /// frames only propagate via `try`; they never call `fail()` themselves.
     diag: ?Diagnostic = null,
     opts: Options,
+    /// `parseFormAstOpt` frames currently on the stack (see `Options.max_depth`).
+    depth: u32 = 0,
 
     /// Build the token tape (stage 1) in `allocator` and position on its first
     /// token. The parser owns the tape; `deinit` frees it.
@@ -332,6 +340,9 @@ pub const Parser = struct {
     /// Callers that require a concrete form (wrapper reads after ' ~ ~@ ^,
     /// map values, etc.) should call `parseFormAst` instead.
     pub fn parseFormAstOpt(self: *Parser) ParseError!?ast.NodeId {
+        if (self.depth >= self.opts.max_depth) return self.failMsg("Nesting too deep");
+        self.depth += 1;
+        defer self.depth -= 1;
         if (self.opts.dialect == .edn) switch (self.current.tag) {
             .quote => return self.failMsg("' not allowed in EDN"),
             .backtick => return self.failMsg("` not allowed in EDN"),

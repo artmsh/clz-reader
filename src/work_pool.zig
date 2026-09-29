@@ -2,7 +2,6 @@
 //! spec §3). One pool per session; `run` hands an index space [0, n) to the
 //! workers plus the calling thread and returns when every item is done.
 const std = @import("std");
-const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const compat = @import("../compat.zig");
 
@@ -19,6 +18,13 @@ pub const SUPPORTED = @bitSizeOf(usize) >= 64;
 
 /// Largest item count one `run` can dispatch (the `n` field of the claim word).
 const MAX_ITEMS: u32 = 0xFFFF;
+
+/// Worker stack size (clz#476). Every job is shallow except the chunk parse,
+/// whose recursion `par_parse.MAX_CHUNK_DEPTH` bounds (checked there against
+/// this size). Small, so nine idle workers reserve 18 MiB of address space
+/// rather than 144 MiB at the 16 MiB default: the pool stays on under a
+/// finite `RLIMIT_AS` (Linux `clz --max-memory`).
+pub const STACK_SIZE: usize = 2 << 20;
 
 /// Work item runner: `run(ctx, i)` for every i in [0, n). `done` counts
 /// finished items; the caller owns the `Work` and it must outlive `run`.
@@ -109,7 +115,7 @@ pub const WorkPool = struct {
         errdefer allocator.free(threads);
         self.* = .{ .threads = threads };
         for (threads, 0..) |*th, i| {
-            th.* = std.Thread.spawn(.{}, loop, .{self}) catch {
+            th.* = std.Thread.spawn(.{ .stack_size = STACK_SIZE }, loop, .{self}) catch {
                 self.stopAndJoin(threads[0..i]);
                 return error.ThreadSpawnFailed;
             };
@@ -211,11 +217,10 @@ pub const WorkPool = struct {
 
 /// A `WorkPool` created on first `get`, for an owner (the session) whose
 /// callers may race on first use. `mutex` guards `state` and `pool`. Creation
-/// is attempted once: a failure, a 1-CPU host (`defaultWorkers() == 0`) or a
-/// finite address-space limit (`RLIMIT_AS`, e.g. Linux `clz --max-memory`:
-/// each worker's stack reservation counts against it) leaves it `.off` for
-/// good, and `get` returns null (sequential parse). Allocates through
-/// `allocator`, fixed at init so creation and `deinit` always match.
+/// is attempted once: a failure or a 1-CPU host (`defaultWorkers() == 0`)
+/// leaves it `.off` for good, and `get` returns null (sequential parse).
+/// Allocates through `allocator`, fixed at init so creation and `deinit`
+/// always match.
 pub const LazyWorkPool = struct {
     allocator: Allocator,
     mutex: compat.Mutex = .{},
@@ -238,7 +243,7 @@ pub const LazyWorkPool = struct {
         }
         self.state = .off;
         const n = defaultWorkers();
-        if (n == 0 or addressSpaceLimited()) return null;
+        if (n == 0) return null;
         self.pool = WorkPool.create(self.allocator, n) catch return null;
         self.state = .ready;
         return self.pool;
@@ -259,10 +264,3 @@ pub const LazyWorkPool = struct {
         self.* = undefined;
     }
 };
-
-/// True when `RLIMIT_AS` has a finite soft limit.
-pub fn addressSpaceLimited() bool {
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return false;
-    const lim = std.posix.getrlimit(.AS) catch return false;
-    return lim.cur != std.posix.RLIM.INFINITY;
-}

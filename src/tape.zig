@@ -4,7 +4,8 @@
 //! stored: they are derived from byte offsets via `newlines` (spec §2).
 //! `build` is the indexed stage 1 (`tape_index.zig`, part 4); `buildScalar` is
 //! the reference; neither changes what stage 2 reads. Part 5 adds a
-//! bracket-pair table, also without touching stage 2.
+//! bracket-pair table, also without touching stage 2; `par_tape.zig`
+//! (clz#478) builds the same tape per byte range in parallel.
 //! Immutable after `build`; owns its arrays, freed by `deinit`.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -199,21 +200,38 @@ fn scanNewlines(allocator: Allocator, source: []const u8) Allocator.Error![]u32 
     return out.toOwnedSlice(allocator);
 }
 
-/// Stage-1 token columns written by index (`buildScalar`, `tape_index.build`).
-/// Arrays grow in lockstep; `finish` shrinks them to `len` (an in-place remap
-/// on an arena) and hands ownership to the `Tape`.
+/// `allocator.alloc(T, n)` skipping, outside Debug, the `undefined` poisoning
+/// `alloc` does in safe builds — a memset of every byte, which for stage 1's
+/// upper-bound reservations costs more than the build (clz#478). For buffers
+/// written before they are read. Freed with `allocator.free`.
+pub fn allocUnpoisoned(allocator: Allocator, comptime T: type, n: usize) Allocator.Error![]T {
+    // As `alloc`: no allocator call for nothing (an arena asserts len > 0).
+    if (n == 0 or @sizeOf(T) == 0) return &.{};
+    const bytes = std.math.mul(usize, @sizeOf(T), n) catch return error.OutOfMemory;
+    const p = allocator.rawAlloc(bytes, .of(T), @returnAddress()) orelse return error.OutOfMemory;
+    // Safety: `rawAlloc` returned `bytes` bytes aligned for `T`.
+    const tp: [*]T = @ptrCast(@alignCast(p));
+    // Debug keeps the poison: tests still catch reads before writes.
+    if (builtin.mode == .Debug) @memset(tp[0..n], undefined);
+    return tp[0..n];
+}
+
+/// Stage-1 token columns written by index (`buildScalar`, `tape_index.build`,
+/// `par_tape`). Arrays grow in lockstep; `finish` shrinks them to `len` (an
+/// in-place remap on an arena) and hands ownership to the `Tape`.
 pub const TokenBuf = struct {
     tags: []TokenTag,
     starts: []u32,
     ends: []u32,
     len: usize = 0,
 
+    /// Columns of `cap` entries, unpoisoned (written before read).
     pub fn init(allocator: Allocator, cap: usize) Allocator.Error!TokenBuf {
-        const tags = try allocator.alloc(TokenTag, cap);
+        const tags = try allocUnpoisoned(allocator, TokenTag, cap);
         errdefer allocator.free(tags);
-        const starts = try allocator.alloc(u32, cap);
+        const starts = try allocUnpoisoned(allocator, u32, cap);
         errdefer allocator.free(starts);
-        const ends = try allocator.alloc(u32, cap);
+        const ends = try allocUnpoisoned(allocator, u32, cap);
         return .{ .tags = tags, .starts = starts, .ends = ends };
     }
 

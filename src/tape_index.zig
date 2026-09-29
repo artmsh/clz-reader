@@ -46,7 +46,7 @@ const READ_PAST = 8;
 /// whole groups of 8 from the pre-call count `n`: indices `n .. n+63` at
 /// most (up to 7 past the new count, never more than 64 entries); the
 /// extra 8 is headroom.
-const SLACK = BLOCK + 8;
+pub const SLACK = BLOCK + 8;
 
 /// One 64-byte block's class bit planes (spec §1); bit i is byte i.
 pub const Planes = struct {
@@ -263,38 +263,84 @@ pub const Classifier = struct {
 pub fn build(comptime C: type, allocator: Allocator, source: []const u8) tape.BuildError!Tape {
     // Same guard as `buildScalar`: the token count (<= len + 1) must fit u32.
     if (source.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
+    const len32: u32 = @intCast(source.len);
     var out: Out = try .init(allocator, source.len);
     errdefer out.deinit(allocator);
+    const blocks: Blocks = .init(source);
+    const exit = try indexRange(C, true, allocator, &out, &blocks, source, .{}, len32);
+    try out.reserveTokens(allocator, 2);
+    finishEof(&out.toks, &out.ne, exit.cursor.st.mode == .string, len32);
+    return out.finish(allocator, source);
+}
 
-    var blocks: Blocks = .init(source);
-    var st: RState = .{};
-    var last_t: M = 0;
-    var prev: Prev = .{};
-    const nblocks = (source.len + BLOCK - 1) / BLOCK;
-    const len32: u32 = @intCast(source.len);
+/// The sequential build's state at byte `pos`, from which `indexRange`
+/// resumes exactly: a token boundary, or a position inside a string.
+pub const Cursor = struct {
+    pos: u32 = 0,
+    st: RState = .{},
+    /// Token bit of byte `pos - 1`; read only when `pos` is block-aligned.
+    last_t: M = 0,
+    /// The end at `pos` is already emitted (a hard-zone resume point).
+    end_emitted: bool = false,
+};
 
-    var b: usize = 0;
+/// Where `indexRange` stopped.
+pub const Exit = struct {
+    /// State at `hi`, or at a hard zone's resume point past `hi`.
+    cursor: Cursor,
+    /// A fresh `Cursor{ .pos = hi }` is exact: nothing is open at `hi`, every
+    /// token ended before it, and no hard zone ran past it. Only meaningful
+    /// at a split (`par_tape`: the byte before `hi` is a `\n` not preceded by
+    /// a `\`).
+    clean: bool,
+};
+
+/// Emits the tokens starting in [cur.pos, hi) — and the newlines, if
+/// `emit_nl` — as the sequential build does, from state `cur`. Tokens are
+/// complete except the last one open at `hi` (its end is the next range's);
+/// a hard zone may run past `hi` (then `exit.cursor.pos > hi`). Blocks keep
+/// the sequential alignment (bit i = byte 64k + i), so a resumed range
+/// classifies exactly the blocks the whole-source build does.
+/// O(hi - cur.pos) time.
+pub fn indexRange(comptime C: type, comptime emit_nl: bool, allocator: Allocator, out: *Out, blocks: *const Blocks, source: []const u8, cur: Cursor, hi: u32) Allocator.Error!Exit {
+    // Passed through: a hard zone from an earlier range covers this one.
+    if (cur.pos >= hi) return .{ .cursor = cur, .clean = false };
+    // Every token open here or started since has ended iff the ends emitted
+    // since equal the starts since, plus one for a string open at `cur.pos`
+    // (its start was emitted before).
+    const ne0 = out.ne + @intFromBool(cur.st.mode == .string);
+    const nt0 = out.toks.len;
+    var st: RState = cur.st;
+    var last_t: M = cur.last_t;
+    var b: usize = cur.pos / BLOCK;
+    var prev: Prev = if (b > 0) .of(C.classify(blocks.ptr((b - 1) * BLOCK)[0..BLOCK])) else .{};
+    const nblocks = (@as(usize, hi) + BLOCK - 1) / BLOCK;
+
     // Resume point within block `b`: starts below `lo`, ends below `e_lo` are
     // already emitted (0 = whole block).
-    var lo: u32 = 0;
-    var e_lo: u32 = 0;
+    var lo: u32 = cur.pos % BLOCK;
+    var e_lo: u32 = lo + @intFromBool(cur.end_emitted);
     outer: while (b < nblocks) {
         const base = b * BLOCK;
         const base32: u32 = @intCast(base);
         const bp = blocks.ptr(base);
-        const valid: M = if (source.len - base >= BLOCK) ~@as(M, 0) else below(@intCast(source.len - base));
+        const valid: M = if (hi - base >= BLOCK) ~@as(M, 0) else below(@intCast(hi - base));
         const blk = index(C, bp, valid, lo, &st, &last_t, &prev);
         try out.reserveTokens(allocator, SLACK);
-        try out.reserveNewlines(allocator, SLACK);
-        out.emitNewlines(base32, blk.nl);
+        if (emit_nl) {
+            try out.reserveNewlines(allocator, SLACK);
+            out.emitNewlines(base32, blk.nl);
+        }
         var s = blk.starts & above(lo);
         var e = blk.ends & above(e_lo);
         var h_bits = blk.hard & above(lo);
         while (h_bits != 0) {
             const h: u32 = @ctz(h_bits);
             out.emit(bp, base32, s & below(h), e & below(h + 1), blk.plus1, blk.kw_cand);
-            const r = try hardZone(allocator, &out, source, base32 + h);
+            const r = try hardZone(allocator, out, source, base32 + h);
             try out.reserveTokens(allocator, SLACK);
+            // Past a split: the next range resumes at `r`.
+            if (r >= hi and hi < source.len) return .{ .cursor = .{ .pos = r, .end_emitted = true }, .clean = false };
             if (r < base + BLOCK) {
                 const rr = r - base32;
                 s &= above(rr);
@@ -304,10 +350,12 @@ pub fn build(comptime C: type, allocator: Allocator, source: []const u8) tape.Bu
                 // Resume in the block holding `r`; blocks in between only
                 // contribute newlines.
                 const nb = r / BLOCK;
-                var k = b + 1;
-                while (k < nb and k < nblocks) : (k += 1) {
-                    try out.reserveNewlines(allocator, SLACK);
-                    out.emitNewlines(@intCast(k * BLOCK), newlineBits(blocks.ptr(k * BLOCK)));
+                if (emit_nl) {
+                    var k = b + 1;
+                    while (k < nb and k < nblocks) : (k += 1) {
+                        try out.reserveNewlines(allocator, SLACK);
+                        out.emitNewlines(@intCast(k * BLOCK), newlineBits(blocks.ptr(k * BLOCK)));
+                    }
                 }
                 st = .{};
                 if (nb < nblocks) prev = .of(C.classify(blocks.ptr((nb - 1) * BLOCK)[0..BLOCK]));
@@ -322,28 +370,34 @@ pub fn build(comptime C: type, allocator: Allocator, source: []const u8) tape.Bu
         lo = 0;
         e_lo = 0;
     }
+    return .{
+        .cursor = .{ .pos = hi, .st = st, .last_t = last_t },
+        .clean = st.mode == .none and !st.skip0 and out.ne + nt0 == out.toks.len + ne0,
+    };
+}
 
-    // EOF fixups: the end of a token running to EOF, lexer `.err` cases the
-    // index cannot see, then the single `.eof`.
-    try out.reserveTokens(allocator, 2);
-    if (out.ne < out.toks.len) {
-        out.toks.ends[out.ne] = len32;
-        out.ne += 1;
+/// EOF fixups on a complete token list (`ne` ends, capacity for one more
+/// token): the end of a token running to EOF, lexer `.err` cases the index
+/// cannot see (`string_open`: a string or regex runs to EOF), then the single
+/// `.eof`.
+pub fn finishEof(toks: *tape.TokenBuf, ne: *usize, string_open: bool, len32: u32) void {
+    if (ne.* < toks.len) {
+        toks.ends[ne.*] = len32;
+        ne.* += 1;
     }
-    std.debug.assert(out.ne == out.toks.len);
-    if (out.toks.len > 0) {
-        const l = out.toks.len - 1;
+    std.debug.assert(ne.* == toks.len);
+    if (toks.len > 0) {
+        const l = toks.len - 1;
         // An unterminated string or regex runs to EOF as `.err`.
-        if (st.mode == .string) out.toks.tags[l] = .err;
+        if (string_open) toks.tags[l] = .err;
         // A lone `\` as the last byte is `.err`, not `.character`.
-        if (out.toks.tags[l] == .character and out.toks.starts[l] + 1 == len32) out.toks.tags[l] = .err;
+        if (toks.tags[l] == .character and toks.starts[l] + 1 == len32) toks.tags[l] = .err;
     }
-    out.toks.tags[out.toks.len] = .eof;
-    out.toks.starts[out.toks.len] = len32;
-    out.toks.ends[out.ne] = len32;
-    out.toks.len += 1;
-    out.ne += 1;
-    return out.finish(allocator, source);
+    toks.tags[toks.len] = .eof;
+    toks.starts[toks.len] = len32;
+    toks.ends[ne.*] = len32;
+    toks.len += 1;
+    ne.* += 1;
 }
 
 inline fn above(p: u32) M {
@@ -426,10 +480,10 @@ inline fn kwTag(bp: [*]const u8, p: u32) ?TokenTag {
     return null;
 }
 
-const Mode = enum(u8) { none, string, char_first, char_rest, comment };
+pub const Mode = enum(u8) { none, string, char_first, char_rest, comment };
 
 /// Region state carried across blocks.
-const RState = struct {
+pub const RState = struct {
     mode: Mode = .none,
     /// String mode: an escape at the previous block's last byte consumes bit 0.
     skip0: bool = false,
@@ -541,8 +595,11 @@ const Prev = struct {
 const BlockIndex = struct { starts: M, ends: M, hard: M, plus1: M, nl: M, kw_cand: M };
 
 /// Index of the block at `bp` (`bp[0..64+READ_PAST]` readable), bits below
-/// `valid`'s set bits only. Regions start at bit `p0`. `last_t` carries the
-/// previous block's token bit 63; `prev` its planes.
+/// `valid`'s set bits only: no start, end or hard start at or past a range
+/// end `hi` inside the block, and `st` is left as the region state at `hi`
+/// (no event past it; a comment open at `hi` ends at the `\n` before it).
+/// `nl` is unmasked: only whole-source builds emit it. Regions start at bit
+/// `p0`. `last_t` carries the previous block's token bit 63; `prev` its planes.
 inline fn index(comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RState, last_t: *M, prev: *Prev) BlockIndex {
     const r = C.classify(bp[0..BLOCK]);
     const pv = prev.*;
@@ -574,7 +631,7 @@ inline fn index(comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RStat
     var hard = (atom_start & (r.hash | (r.plus_minus & n_digit))) | (qs0 & n_apos) | (colon_start & n_colon & n_colon2);
     const plus1 = (r.tilde & n_at) | (colon_start & n_colon);
 
-    const ev = r.quote | r.bslash | r.semi;
+    const ev = (r.quote | r.bslash | r.semi) & valid;
     const rg = regions(bp, ev, r.nl, p0, st);
     const opq = rg.opaque_ & valid;
     const cmt = rg.comment;
@@ -596,12 +653,14 @@ inline fn index(comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RStat
         }
     }
     const live = ~opq & ~cmt;
-    hard &= live;
+    hard &= live & valid;
 
     const tok = (~r.ws | opq) & ~cmt & valid;
     const cont = (cont_out & live) | opq;
     const starts = tok & ~cont;
-    const ends = ((tok << 1) | last_t.*) & (starts | ~tok);
+    // Past `valid` no end: the end at `hi` of a token open there is the next
+    // range's (at EOF, `finishEof` emits it).
+    const ends = ((tok << 1) | last_t.*) & (starts | ~tok) & valid;
     last_t.* = tok >> 63;
     const n1_ira = n1 == 'i' or n1 == 'r' or n1 == 'a';
     const kw_cand = starts & r.ntf & ((r.ira >> 1) | flag(n1_ira, 63));
@@ -617,7 +676,7 @@ fn newlineBits(bp: [*]const u8) M {
 
 /// Output columns. `toks.len` counts starts/tags; `ne` counts ends (they
 /// pair up by index and are equal at the end of `build`).
-const Out = struct {
+pub const Out = struct {
     toks: tape.TokenBuf,
     ne: usize = 0,
     nls: []u32,
@@ -633,7 +692,13 @@ const Out = struct {
         return .{ .toks = toks, .nls = nls };
     }
 
-    fn deinit(self: *Out, allocator: Allocator) void {
+    /// Token columns only (`indexRange` with `emit_nl = false`), `cap` tokens
+    /// plus `SLACK`.
+    pub fn initTokens(allocator: Allocator, cap: usize) Allocator.Error!Out {
+        return .{ .toks = try .init(allocator, cap + SLACK), .nls = &.{} };
+    }
+
+    pub fn deinit(self: *Out, allocator: Allocator) void {
         self.toks.deinit(allocator);
         allocator.free(self.nls);
     }
@@ -752,13 +817,13 @@ fn hardZone(allocator: Allocator, out: *Out, source: []const u8, h: u32) Allocat
 /// leaving `source`: a block whose over-read would pass the end of `source`
 /// is served from `tail`, a zero-padded copy of the source suffix (0x00 is in
 /// no class). Only the last two blocks can be such blocks.
-const Blocks = struct {
+pub const Blocks = struct {
     src: []const u8,
     /// First block base served from `tail`.
     tail_base: usize,
     tail: [2 * BLOCK + READ_PAST]u8,
 
-    fn init(src: []const u8) Blocks {
+    pub fn init(src: []const u8) Blocks {
         // Smallest block base `b` with `b + 64 + READ_PAST > src.len`; never
         // past the last block (`floor((len - 8) / 64) * 64 < len`).
         const tb = if (src.len < BLOCK + READ_PAST) 0 else ((src.len - BLOCK - READ_PAST) / BLOCK + 1) * BLOCK;
