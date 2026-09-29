@@ -1,0 +1,774 @@
+//! Indexed stage 1 of the reader (clz#456 part 4): builds exactly the tape of
+//! `Tape.buildScalar` (tags, starts, ends, newlines) from per-64-byte-block
+//! class bit planes instead of one `Lexer.next()` dispatch per token.
+//!
+//! Per block (spec §2): classify into bit planes (bit i = byte i) → resolve
+//! string/regex/char/comment regions over the sparse `"` `\` `;` `\n` events →
+//! token start/end bitmaps `S`/`E` and hard-start bitmap `H` → emit starts and
+//! tags (first-byte `TAG_LUT`, +1 for `::`/`~@`, `nil`/`true`/`false` patched
+//! after a prefilter), ends and newlines by bit iteration. Rare hard tokens
+//! (`#…` dispatch, signed/non-plain numbers, `''`, `:::`) go through the
+//! scalar `Lexer` from the lowest `H` bit.
+//!
+//! Resume invariant (the fallback's correctness argument): the scalar lexer
+//! runs from a true token start `h` until a token end `r` where
+//! `!atom(src[r]) or !atom(src[r-1])`. Every mask decision at or after `r`
+//! depends only on bytes `>= r-1`, and at `r` those match a fresh token start,
+//! so the mask path resumes at `r` (dropping starts `< r` and ends `<= r`). If
+//! `r` lies in a later block, the blocks in between contribute newlines only
+//! and the region state resets to none.
+//!
+//! Every token decision has a single owner: the scalar `Lexer` for hard
+//! tokens, and the index rules here (checked exactly against it by
+//! `test/reader_tape_index_test.zig`) for the rest.
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const lexer = @import("lexer.zig");
+const tape = @import("tape.zig");
+
+const TokenTag = lexer.TokenTag;
+const Tape = tape.Tape;
+
+comptime {
+    if (builtin.cpu.arch.endian() != .little) {
+        @compileError("tape_index: @bitCast(@Vector(64,bool)) and plane order assume bit i = byte i (little-endian)");
+    }
+}
+
+const BLOCK = 64;
+const M = u64;
+const V = @Vector(BLOCK, u8);
+/// Bytes past a block's end that its processing reads: `bp[64]`/`bp[65]`
+/// (carry-in of the next block) and `kwTag`'s 8-byte load at a start `<= 63`.
+const READ_PAST = 8;
+/// Capacity reserved ahead of each emission. `emit`/`emitNewlines` write
+/// whole groups of 8 from the pre-call count `n`: indices `n .. n+63` at
+/// most (up to 7 past the new count, never more than 64 entries); the
+/// extra 8 is headroom.
+const SLACK = BLOCK + 8;
+
+/// One 64-byte block's class bit planes (spec §1); bit i is byte i.
+pub const Planes = struct {
+    /// `lexer.char_class & SYMBOL_CHAR`.
+    sym: M,
+    colon: M,
+    apos: M,
+    tilde: M,
+    digit: M,
+    hash: M,
+    plus_minus: M,
+    at: M,
+    /// Space, `\t`, `\r`, `\n`, `,`.
+    ws: M,
+    quote: M,
+    bslash: M,
+    semi: M,
+    nl: M,
+    /// `n`, `t`, `f`: first bytes of `nil`/`true`/`false`.
+    ntf: M,
+    /// `i`, `r`, `a`: their second bytes.
+    ira: M,
+};
+
+/// Block classifiers: each is a type with `pub fn classify(block: *const [64]u8) Planes`.
+/// All classifiers produce identical planes.
+pub const Classifier = struct {
+    /// `@Vector(64, u8)` compares ORed in the vector domain, one bitmask
+    /// conversion per plane. No inline asm: compiles on every target.
+    pub const portable = struct {
+        pub fn classify(block: *const [BLOCK]u8) Planes {
+            const v: V = block.*;
+            // Symbol chars: letters, digits and `!#$%&'*+-./<=>?_` (see
+            // `lexer.char_class`), as ranges: `#`..`'`, `*`..`+`, `-`..`9`,
+            // `<`..`?`.
+            const letter = in(v | @as(V, @splat(0x20)), 'a', 'z');
+            const sym = letter | in(v, '#', '\'') | in(v, '*', '+') | in(v, '-', '9') |
+                in(v, '<', '?') | eq(v, '!') | eq(v, '_');
+            return .{
+                .sym = bits(sym),
+                .colon = bits(eq(v, ':')),
+                .apos = bits(eq(v, '\'')),
+                .tilde = bits(eq(v, '~')),
+                .digit = bits(in(v, '0', '9')),
+                .hash = bits(eq(v, '#')),
+                .plus_minus = bits(eq(v, '+') | eq(v, '-')),
+                .at = bits(eq(v, '@')),
+                .ws = bits(eq(v, ' ') | eq(v, '\t') | eq(v, '\r') | eq(v, '\n') | eq(v, ',')),
+                .quote = bits(eq(v, '"')),
+                .bslash = bits(eq(v, '\\')),
+                .semi = bits(eq(v, ';')),
+                .nl = bits(eq(v, '\n')),
+                .ntf = bits(eq(v, 'n') | eq(v, 't') | eq(v, 'f')),
+                .ira = bits(eq(v, 'i') | eq(v, 'r') | eq(v, 'a')),
+            };
+        }
+
+        const BV = @Vector(BLOCK, bool);
+        inline fn eq(v: V, c: u8) BV {
+            return v == @as(V, @splat(c));
+        }
+        inline fn in(v: V, lo: u8, hi: u8) BV {
+            return v -% @as(V, @splat(lo)) <= @as(V, @splat(hi - lo));
+        }
+        inline fn bits(x: BV) M {
+            // lane 0 = LSB (little-endian; asserted at file scope).
+            return @bitCast(x);
+        }
+    };
+
+    /// aarch64 only (`void` elsewhere, so other targets never analyze it).
+    /// Two 128-entry table lookups (`tbl4` for bytes 0..63, `tbx4` for
+    /// 64..127; bytes >= 128 stay 0) map each byte to a class byte per
+    /// table; a plane is `cmtst` against its class bit, lane weights
+    /// `1,2,..,128` and an `addp` tree, two planes per vector→GPR transfer.
+    pub const neon = if (builtin.cpu.arch == .aarch64) struct {
+        pub inline fn classify(block: *const [BLOCK]u8) Planes {
+            const v: [4]V16 = @bitCast(block.*);
+            var a: [4]V16 = undefined;
+            var b: [4]V16 = undefined;
+            inline for (0..4) |i| {
+                const hi = v[i] -% @as(V16, @splat(64));
+                a[i] = tbx4(tbl4(TA[0], TA[1], TA[2], TA[3], v[i]), TA[4], TA[5], TA[6], TA[7], hi);
+                b[i] = tbx4(tbl4(TB[0], TB[1], TB[2], TB[3], v[i]), TB[4], TB[5], TB[6], TB[7], hi);
+            }
+            const m0 = planes2(a, A_SYM, a, A_COLON);
+            const m1 = planes2(a, A_APOS, a, A_TILDE);
+            const m2 = planes2(a, A_DIGIT, a, A_HASH);
+            const m3 = planes2(a, A_PLUS_MINUS, a, A_AT);
+            const m4 = planes2(b, B_WS, b, B_QUOTE);
+            const m5 = planes2(b, B_BSLASH, b, B_SEMI);
+            const m6 = planes2(b, B_NL, b, B_NTF);
+            const m7 = planes2(b, B_IRA, b, B_IRA);
+            return .{
+                .sym = m0[0],
+                .colon = m0[1],
+                .apos = m1[0],
+                .tilde = m1[1],
+                .digit = m2[0],
+                .hash = m2[1],
+                .plus_minus = m3[0],
+                .at = m3[1],
+                .ws = m4[0],
+                .quote = m4[1],
+                .bslash = m5[0],
+                .semi = m5[1],
+                .nl = m6[0],
+                .ntf = m6[1],
+                .ira = m7[0],
+            };
+        }
+
+        const V16 = @Vector(16, u8);
+
+        // LLVM AArch64 NEON intrinsics (LLVM backend only; every aarch64
+        // build of this repo uses it). Contract, per the Arm ARM:
+        // `tbl4(t0..t3, idx)`: lane i = byte idx[i] of the 64-byte table
+        // t0..t3, or 0 if idx[i] >= 64. `tbx4(acc, t0..t3, idx)`: the same,
+        // but lanes with idx[i] >= 64 keep acc[i]. `addp(x, y)`: pairwise
+        // add, lanes 0..7 = x[2i]+x[2i+1], lanes 8..15 = y[2i]+y[2i+1].
+        // No memory access, no side effects; the compiler allocates the
+        // consecutive table registers.
+        extern fn @"llvm.aarch64.neon.tbl4.v16i8"(V16, V16, V16, V16, V16) V16;
+        extern fn @"llvm.aarch64.neon.tbx4.v16i8"(V16, V16, V16, V16, V16, V16) V16;
+        extern fn @"llvm.aarch64.neon.addp.v16i8"(V16, V16) V16;
+
+        inline fn tbl4(t0: V16, t1: V16, t2: V16, t3: V16, idx: V16) V16 {
+            return @"llvm.aarch64.neon.tbl4.v16i8"(t0, t1, t2, t3, idx);
+        }
+        inline fn tbx4(acc: V16, t0: V16, t1: V16, t2: V16, t3: V16, idx: V16) V16 {
+            return @"llvm.aarch64.neon.tbx4.v16i8"(acc, t0, t1, t2, t3, idx);
+        }
+        inline fn addp(x: V16, y: V16) V16 {
+            return @"llvm.aarch64.neon.addp.v16i8"(x, y);
+        }
+
+        const A_SYM: u8 = 1;
+        const A_COLON: u8 = 2;
+        const A_APOS: u8 = 4;
+        const A_TILDE: u8 = 8;
+        const A_DIGIT: u8 = 16;
+        const A_HASH: u8 = 32;
+        const A_PLUS_MINUS: u8 = 64;
+        const A_AT: u8 = 128;
+        const B_WS: u8 = 1;
+        const B_QUOTE: u8 = 2;
+        const B_BSLASH: u8 = 4;
+        const B_SEMI: u8 = 8;
+        const B_NL: u8 = 16;
+        const B_NTF: u8 = 32;
+        const B_IRA: u8 = 64;
+
+        fn classA(c: u8) u8 {
+            var k: u8 = 0;
+            if (isSym(c)) k |= A_SYM;
+            if (c == ':') k |= A_COLON;
+            if (c == '\'') k |= A_APOS;
+            if (c == '~') k |= A_TILDE;
+            if (isDigit(c)) k |= A_DIGIT;
+            if (c == '#') k |= A_HASH;
+            if (c == '+' or c == '-') k |= A_PLUS_MINUS;
+            if (c == '@') k |= A_AT;
+            return k;
+        }
+        fn classB(c: u8) u8 {
+            var k: u8 = 0;
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ',') k |= B_WS;
+            if (c == '"') k |= B_QUOTE;
+            if (c == '\\') k |= B_BSLASH;
+            if (c == ';') k |= B_SEMI;
+            if (c == '\n') k |= B_NL;
+            if (c == 'n' or c == 't' or c == 'f') k |= B_NTF;
+            if (c == 'i' or c == 'r' or c == 'a') k |= B_IRA;
+            return k;
+        }
+        /// Class bytes of 0..127 as eight 16-byte table registers. Every
+        /// class is ASCII, so bytes >= 128 (no table hit) are 0 as required.
+        fn table(comptime f: fn (u8) u8) [8]V16 {
+            @setEvalBranchQuota(20_000);
+            var t: [128]u8 = undefined;
+            for (0..128) |i| t[i] = f(@intCast(i));
+            for (128..256) |i| std.debug.assert(f(@intCast(i)) == 0);
+            return @bitCast(t);
+        }
+        const TA = table(classA);
+        const TB = table(classB);
+
+        /// Lane weights: byte i of a 16-lane chunk contributes bit i % 8.
+        const WB: V16 = .{ 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+
+        /// Bit `k` of four class vectors (one 64-byte block) reduced to 16
+        /// bytes: output byte j is the weighted sum of block bytes 4j..4j+3.
+        /// `planes2`'s final `addp` pairs them, so byte j of the mask holds
+        /// block bytes 8j..8j+7 (bit i = byte i).
+        inline fn plane(x: [4]V16, comptime k: u8) V16 {
+            const z: V16 = @splat(0);
+            var w: [4]V16 = undefined;
+            inline for (0..4) |i| w[i] = @select(u8, (x[i] & @as(V16, @splat(k))) != z, WB, z);
+            return addp(addp(w[0], w[1]), addp(w[2], w[3]));
+        }
+        /// Planes `k1` of `x` and `k2` of `y` as u64 masks (bit i = byte i).
+        inline fn planes2(x: [4]V16, comptime k1: u8, y: [4]V16, comptime k2: u8) [2]M {
+            // lane 0 = LSB (little-endian; asserted at file scope).
+            const r: @Vector(2, u64) = @bitCast(addp(plane(x, k1), plane(y, k2)));
+            return .{ r[0], r[1] };
+        }
+    } else void;
+
+    pub const native = if (builtin.cpu.arch == .aarch64) neon else portable;
+};
+
+/// Builds the tape of `Tape.buildScalar` for `source`, classifying blocks with
+/// `C` (a `Classifier`). O(n) time; O(tokens + lines) space.
+pub fn build(comptime C: type, allocator: Allocator, source: []const u8) tape.BuildError!Tape {
+    // Same guard as `buildScalar`: the token count (<= len + 1) must fit u32.
+    if (source.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
+    var out: Out = try .init(allocator, source.len);
+    errdefer out.deinit(allocator);
+
+    var blocks: Blocks = .init(source);
+    var st: RState = .{};
+    var last_t: M = 0;
+    var prev: Prev = .{};
+    const nblocks = (source.len + BLOCK - 1) / BLOCK;
+    const len32: u32 = @intCast(source.len);
+
+    var b: usize = 0;
+    // Resume point within block `b`: starts below `lo`, ends below `e_lo` are
+    // already emitted (0 = whole block).
+    var lo: u32 = 0;
+    var e_lo: u32 = 0;
+    outer: while (b < nblocks) {
+        const base = b * BLOCK;
+        const base32: u32 = @intCast(base);
+        const bp = blocks.ptr(base);
+        const valid: M = if (source.len - base >= BLOCK) ~@as(M, 0) else below(@intCast(source.len - base));
+        const blk = index(C, bp, valid, lo, &st, &last_t, &prev);
+        try out.reserveTokens(allocator, SLACK);
+        try out.reserveNewlines(allocator, SLACK);
+        out.emitNewlines(base32, blk.nl);
+        var s = blk.starts & above(lo);
+        var e = blk.ends & above(e_lo);
+        var h_bits = blk.hard & above(lo);
+        while (h_bits != 0) {
+            const h: u32 = @ctz(h_bits);
+            out.emit(bp, base32, s & below(h), e & below(h + 1), blk.plus1, blk.kw_cand);
+            const r = try hardZone(allocator, &out, source, base32 + h);
+            try out.reserveTokens(allocator, SLACK);
+            if (r < base + BLOCK) {
+                const rr = r - base32;
+                s &= above(rr);
+                e &= above(rr + 1);
+                h_bits &= above(rr);
+            } else {
+                // Resume in the block holding `r`; blocks in between only
+                // contribute newlines.
+                const nb = r / BLOCK;
+                var k = b + 1;
+                while (k < nb and k < nblocks) : (k += 1) {
+                    try out.reserveNewlines(allocator, SLACK);
+                    out.emitNewlines(@intCast(k * BLOCK), newlineBits(blocks.ptr(k * BLOCK)));
+                }
+                st = .{};
+                if (nb < nblocks) prev = .of(C.classify(blocks.ptr((nb - 1) * BLOCK)[0..BLOCK]));
+                b = nb;
+                lo = r - @as(u32, @intCast(nb * BLOCK));
+                e_lo = lo + 1;
+                continue :outer;
+            }
+        }
+        out.emit(bp, base32, s, e, blk.plus1, blk.kw_cand);
+        b += 1;
+        lo = 0;
+        e_lo = 0;
+    }
+
+    // EOF fixups: the end of a token running to EOF, lexer `.err` cases the
+    // index cannot see, then the single `.eof`.
+    try out.reserveTokens(allocator, 2);
+    if (out.ne < out.toks.len) {
+        out.toks.ends[out.ne] = len32;
+        out.ne += 1;
+    }
+    std.debug.assert(out.ne == out.toks.len);
+    if (out.toks.len > 0) {
+        const l = out.toks.len - 1;
+        // An unterminated string or regex runs to EOF as `.err`.
+        if (st.mode == .string) out.toks.tags[l] = .err;
+        // A lone `\` as the last byte is `.err`, not `.character`.
+        if (out.toks.tags[l] == .character and out.toks.starts[l] + 1 == len32) out.toks.tags[l] = .err;
+    }
+    out.toks.tags[out.toks.len] = .eof;
+    out.toks.starts[out.toks.len] = len32;
+    out.toks.ends[out.ne] = len32;
+    out.toks.len += 1;
+    out.ne += 1;
+    return out.finish(allocator, source);
+}
+
+inline fn above(p: u32) M {
+    return if (p >= 64) 0 else ~@as(M, 0) << @intCast(p);
+}
+inline fn below(p: u32) M {
+    return if (p >= 64) ~@as(M, 0) else (@as(M, 1) << @intCast(p)) - 1;
+}
+inline fn bit(p: u32) M {
+    return @as(M, 1) << @intCast(p);
+}
+inline fn flag(x: bool, comptime p: u6) M {
+    return @as(M, @intFromBool(x)) << p;
+}
+
+inline fn isSym(c: u8) bool {
+    return lexer.char_class[c] & lexer.SYMBOL_CHAR != 0;
+}
+inline fn isAtom(c: u8) bool {
+    return isSym(c) or c == ':';
+}
+inline fn isDigit(c: u8) bool {
+    return c >= '0' and c <= '9';
+}
+/// `Lexer.isDelimiter`: where a character literal ends.
+fn isDelim(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\r', '\n', ',', '(', ')', '[', ']', '{', '}' => true,
+        else => false,
+    };
+}
+
+fn tagByte(t: TokenTag) u8 {
+    return @intFromEnum(t);
+}
+
+/// Tag of a token from its first byte, for non-hard starts. `::` and `~@`
+/// add 1 (`plus1` bits); `nil`/`true`/`false` are patched by `kwTag`.
+const TAG_LUT: [256]u8 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t = [_]u8{tagByte(.err)} ** 256;
+    for (0..256) |i| {
+        const c: u8 = @intCast(i);
+        if (lexer.char_class[c] & lexer.SYMBOL_START != 0) t[i] = tagByte(.symbol);
+        if (isDigit(c)) t[i] = tagByte(.integer);
+    }
+    t['('] = tagByte(.lparen);
+    t[')'] = tagByte(.rparen);
+    t['['] = tagByte(.lbracket);
+    t[']'] = tagByte(.rbracket);
+    t['{'] = tagByte(.lbrace);
+    t['}'] = tagByte(.rbrace);
+    t['\''] = tagByte(.quote);
+    t['`'] = tagByte(.backtick);
+    t['~'] = tagByte(.unquote);
+    t['@'] = tagByte(.deref);
+    t['^'] = tagByte(.meta);
+    t['"'] = tagByte(.string);
+    t['\\'] = tagByte(.character);
+    t[':'] = tagByte(.keyword);
+    break :blk t;
+};
+
+comptime {
+    std.debug.assert(tagByte(.keyword) + 1 == tagByte(.auto_keyword));
+    std.debug.assert(tagByte(.unquote) + 1 == tagByte(.splice_unquote));
+}
+
+const NIL: u64 = std.mem.readInt(u24, "nil", .little);
+const TRUE: u64 = std.mem.readInt(u32, "true", .little);
+const FALSE: u64 = std.mem.readInt(u40, "false", .little);
+
+/// `nil`/`true`/`false` at start `p` (a prefilter candidate), else null.
+/// Reads `bp[p..p+8]` (within `READ_PAST`).
+inline fn kwTag(bp: [*]const u8, p: u32) ?TokenTag {
+    const w = std.mem.readInt(u64, bp[p..][0..8], .little);
+    if ((w & 0xFFFFFF) == NIL and !isSym(@truncate(w >> 24))) return .kw_nil;
+    if ((w & 0xFFFFFFFF) == TRUE and !isSym(@truncate(w >> 32))) return .kw_true;
+    if ((w & 0xFFFFFFFFFF) == FALSE and !isSym(@truncate(w >> 40))) return .kw_false;
+    return null;
+}
+
+const Mode = enum(u8) { none, string, char_first, char_rest, comment };
+
+/// Region state carried across blocks.
+const RState = struct {
+    mode: Mode = .none,
+    /// String mode: an escape at the previous block's last byte consumes bit 0.
+    skip0: bool = false,
+};
+
+/// `opaque_`: bytes inside strings, regex bodies and char literals (token
+/// continuation). `comment`: `;` comment bytes (not tokens).
+const Regions = struct { opaque_: M, comment: M };
+
+/// Sequential string/char/comment resolution from bit `p0` over the sparse
+/// events `ev` (`"` | `\` | `;`) and `nl`. O(events) per block.
+inline fn regions(bp: [*]const u8, ev: M, nl: M, p0: u32, st: *RState) Regions {
+    var opq: M = 0;
+    var cmt: M = 0;
+    var p: u32 = p0;
+    if (st.skip0) {
+        st.skip0 = false;
+        if (p == 0) {
+            opq |= 1;
+            p = 1;
+        }
+    }
+    if (st.mode == .none and (ev & above(p)) == 0) return .{ .opaque_ = 0, .comment = 0 };
+    while (p < 64) {
+        switch (st.mode) {
+            .none => {
+                const e = ev & above(p);
+                if (e == 0) break;
+                const i: u32 = @ctz(e);
+                const c = bp[i];
+                if (c == '"') {
+                    st.mode = .string;
+                    p = i + 1;
+                } else if (c == '\\') {
+                    st.mode = .char_first;
+                    p = i + 1;
+                } else {
+                    st.mode = .comment;
+                    p = i;
+                }
+            },
+            .string => {
+                // `;` inside a string is not an event.
+                var e = ev & above(p);
+                while (e != 0) {
+                    const i: u32 = @ctz(e);
+                    if (bp[i] != ';') break;
+                    e &= e - 1;
+                }
+                if (e == 0) {
+                    opq |= above(p);
+                    p = 64;
+                    break;
+                }
+                const i: u32 = @ctz(e);
+                if (bp[i] == '"') {
+                    opq |= above(p) & below(i + 1);
+                    st.mode = .none;
+                    p = i + 1;
+                } else {
+                    // `\` escapes the next byte, possibly the next block's bit 0.
+                    opq |= above(p) & below(i + 2);
+                    p = i + 2;
+                    if (p == 65) st.skip0 = true;
+                }
+            },
+            .char_first => {
+                // The first byte after `\` always belongs to the literal.
+                opq |= bit(p);
+                p += 1;
+                st.mode = .char_rest;
+            },
+            .char_rest => {
+                while (p < 64 and !isDelim(bp[p])) : (p += 1) opq |= bit(p);
+                if (p < 64) st.mode = .none;
+            },
+            .comment => {
+                const e = nl & above(p);
+                if (e == 0) {
+                    cmt |= above(p);
+                    p = 64;
+                    break;
+                }
+                const i: u32 = @ctz(e);
+                cmt |= above(p) & below(i);
+                st.mode = .none;
+                p = i;
+            },
+        }
+    }
+    return .{ .opaque_ = opq, .comment = cmt };
+}
+
+/// Planes of the previous block carried into the next (bits 62/63 used).
+const Prev = struct {
+    sym_colon: M = 0,
+    apos: M = 0,
+    colon: M = 0,
+    tilde: M = 0,
+
+    fn of(p: Planes) Prev {
+        return .{ .sym_colon = p.sym | p.colon, .apos = p.apos, .colon = p.colon, .tilde = p.tilde };
+    }
+};
+
+/// One block's index. `starts`/`ends`: the k-th start pairs with the k-th
+/// end. `hard`: starts owned by the scalar lexer. `plus1`: `::`/`~@` starts
+/// (tag + 1). `kw_cand`: `nil`/`true`/`false` prefilter hits.
+const BlockIndex = struct { starts: M, ends: M, hard: M, plus1: M, nl: M, kw_cand: M };
+
+/// Index of the block at `bp` (`bp[0..64+READ_PAST]` readable), bits below
+/// `valid`'s set bits only. Regions start at bit `p0`. `last_t` carries the
+/// previous block's token bit 63; `prev` its planes.
+inline fn index(comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RState, last_t: *M, prev: *Prev) BlockIndex {
+    const r = C.classify(bp[0..BLOCK]);
+    const pv = prev.*;
+    prev.* = .of(r);
+
+    const n1 = bp[BLOCK];
+    const n2 = bp[BLOCK + 1];
+    // Atom chars (symbol or `:`) shifted to "previous byte" / "byte before that".
+    const sc = r.sym | r.colon;
+    const p_sc = (sc << 1) | (pv.sym_colon >> 63);
+    const p_sc2 = (sc << 2) | (pv.sym_colon >> 62);
+    const as0 = r.sym & ~p_sc;
+    // `'` starting an atom, and the byte after it (a fresh atom start).
+    const qs0 = as0 & r.apos;
+    const pq = ((r.apos << 1) | (pv.apos >> 63)) & ~p_sc2;
+    const atom_start = as0 | (r.sym & pq);
+    const atom_cont = r.sym & p_sc & ~pq;
+    const p_colon = (r.colon << 1) | (pv.colon >> 63);
+    const colon_cont = r.colon & p_colon;
+    const at_cont = r.at & ((r.tilde << 1) | (pv.tilde >> 63));
+    const cont_out = atom_cont | colon_cont | at_cont;
+    const colon_start = r.colon & ~p_colon;
+    const n_digit = (r.digit >> 1) | flag(isDigit(n1), 63);
+    const n_colon = (r.colon >> 1) | flag(n1 == ':', 63);
+    const n_colon2 = (r.colon >> 2) | flag(n1 == ':', 62) | flag(n2 == ':', 63);
+    const n_apos = (r.apos >> 1) | flag(n1 == '\'', 63);
+    const n_at = (r.at >> 1) | flag(n1 == '@', 63);
+    // Hard: `#` at an atom start, `+`/`-` before a digit, `''`, `:::`.
+    var hard = (atom_start & (r.hash | (r.plus_minus & n_digit))) | (qs0 & n_apos) | (colon_start & n_colon & n_colon2);
+    const plus1 = (r.tilde & n_at) | (colon_start & n_colon);
+
+    const ev = r.quote | r.bslash | r.semi;
+    const rg = regions(bp, ev, r.nl, p0, st);
+    const opq = rg.opaque_ & valid;
+    const cmt = rg.comment;
+
+    const num = atom_start & r.digit;
+    if (num != 0) {
+        // Digit-start atoms stay on the index only as plain integers that end
+        // inside the block; otherwise their start is hard.
+        const t = atom_cont +% (num << 1);
+        const num_cont = atom_cont & ~t;
+        var bad = num_cont & ~r.digit;
+        while (bad != 0) {
+            const x: u32 = @ctz(bad);
+            hard |= bit(63 - @as(u32, @clz(num & below(x))));
+            bad &= bad - 1;
+        }
+        if (((num_cont | num) >> 63) & 1 != 0 and isSym(n1)) {
+            hard |= bit(63 - @as(u32, @clz(num)));
+        }
+    }
+    const live = ~opq & ~cmt;
+    hard &= live;
+
+    const tok = (~r.ws | opq) & ~cmt & valid;
+    const cont = (cont_out & live) | opq;
+    const starts = tok & ~cont;
+    const ends = ((tok << 1) | last_t.*) & (starts | ~tok);
+    last_t.* = tok >> 63;
+    const n1_ira = n1 == 'i' or n1 == 'r' or n1 == 'a';
+    const kw_cand = starts & r.ntf & ((r.ira >> 1) | flag(n1_ira, 63));
+    return .{ .starts = starts, .ends = ends, .hard = hard, .plus1 = plus1, .nl = r.nl, .kw_cand = kw_cand };
+}
+
+/// Newline bits of the block at `bp`, for blocks skipped by the fallback.
+fn newlineBits(bp: [*]const u8) M {
+    const v: V = bp[0..BLOCK].*;
+    // lane 0 = LSB (little-endian; asserted at file scope).
+    return @bitCast(v == @as(V, @splat('\n')));
+}
+
+/// Output columns. `toks.len` counts starts/tags; `ne` counts ends (they
+/// pair up by index and are equal at the end of `build`).
+const Out = struct {
+    toks: tape.TokenBuf,
+    ne: usize = 0,
+    nls: []u32,
+    nn: usize = 0,
+
+    /// Pre-sized like `buildScalar` (one token per two bytes, one newline
+    /// per 32) plus the `SLACK` every emission reserves, so a small source
+    /// never regrows.
+    fn init(allocator: Allocator, n: usize) Allocator.Error!Out {
+        var toks: tape.TokenBuf = try .init(allocator, n / 2 + 2 + SLACK);
+        errdefer toks.deinit(allocator);
+        const nls = try allocator.alloc(u32, n / 32 + SLACK);
+        return .{ .toks = toks, .nls = nls };
+    }
+
+    fn deinit(self: *Out, allocator: Allocator) void {
+        self.toks.deinit(allocator);
+        allocator.free(self.nls);
+    }
+
+    fn reserveTokens(self: *Out, allocator: Allocator, extra: usize) Allocator.Error!void {
+        while (@max(self.toks.len, self.ne) + extra > self.toks.tags.len) try self.toks.grow(allocator);
+    }
+
+    fn reserveNewlines(self: *Out, allocator: Allocator, extra: usize) Allocator.Error!void {
+        if (self.nn + extra <= self.nls.len) return;
+        self.nls = try allocator.realloc(self.nls, @max(self.nls.len * 2, self.nn + extra));
+    }
+
+    /// Emits starts+tags of `starts` and ends of `ends` (block at `bp`, file
+    /// offset `base`). Writes in groups of 8, up to 7 past the counts, into
+    /// the `SLACK` reserved before each call. O(bits) per call.
+    inline fn emit(self: *Out, bp: [*]const u8, base: u32, starts: M, ends: M, plus1: M, kw_cand: M) void {
+        const ns = self.toks.len;
+        const cs: usize = @popCount(starts);
+        var s = starts;
+        var k = ns;
+        while (true) {
+            inline for (0..8) |j| {
+                const p: u32 = @ctz(s);
+                // p == 64 past the last bit: a slack write, overwritten later.
+                // `+%`: `base + 64` wraps for a source within 64 bytes of
+                // 2^32; only such slack values can wrap.
+                const pp = p & 63;
+                self.toks.starts[k + j] = base +% p;
+                self.toks.tags[k + j] = @enumFromInt(TAG_LUT[bp[pp]] + @as(u8, @intCast((plus1 >> @intCast(pp)) & 1)));
+                s &= s -% 1;
+            }
+            k += 8;
+            if (k >= ns + cs) break;
+        }
+        var c = starts & kw_cand;
+        while (c != 0) : (c &= c - 1) {
+            const p: u32 = @ctz(c);
+            if (kwTag(bp, p)) |t| self.toks.tags[ns + @popCount(starts & below(p))] = t;
+        }
+        self.toks.len += cs;
+
+        const ce: usize = @popCount(ends);
+        var e = ends;
+        k = self.ne;
+        while (true) {
+            inline for (0..8) |j| {
+                self.toks.ends[k + j] = base +% @ctz(e); // `+%`: see starts.
+                e &= e -% 1;
+            }
+            k += 8;
+            if (k >= self.ne + ce) break;
+        }
+        self.ne += ce;
+    }
+
+    /// Emits the newline offsets of `nl`, like `emit` (groups of 8 into slack).
+    inline fn emitNewlines(self: *Out, base: u32, nl: M) void {
+        const c: usize = @popCount(nl);
+        var m = nl;
+        var k = self.nn;
+        while (true) {
+            inline for (0..8) |j| {
+                self.nls[k + j] = base +% @ctz(m); // `+%`: slack as in `emit`.
+                m &= m -% 1;
+            }
+            k += 8;
+            if (k >= self.nn + c) break;
+        }
+        self.nn += c;
+    }
+
+    /// Shrinks every column to its count and moves ownership into the `Tape`.
+    /// On error the columns stay valid for `deinit`.
+    fn finish(self: *Out, allocator: Allocator, source: []const u8) Allocator.Error!Tape {
+        self.nls = try allocator.realloc(self.nls, self.nn);
+        return self.toks.finish(allocator, self.nls, source);
+    }
+};
+
+/// Emits the tokens from hard start `h` with the scalar `Lexer` until the
+/// resume rule holds (see module doc); returns the resume offset `r`.
+/// `#(`/`#{` are emitted inline (`r = h + 2`).
+fn hardZone(allocator: Allocator, out: *Out, source: []const u8, h: u32) Allocator.Error!u32 {
+    @branchHint(.unlikely);
+    if (source[h] == '#' and h + 1 < source.len and (source[h + 1] == '(' or source[h + 1] == '{')) {
+        try out.reserveTokens(allocator, 1);
+        out.toks.tags[out.toks.len] = if (source[h + 1] == '(') .hash_fn else .hash_set;
+        out.toks.starts[out.toks.len] = h;
+        out.toks.ends[out.ne] = h + 2;
+        out.toks.len += 1;
+        out.ne += 1;
+        return h + 2;
+    }
+    var lx = lexer.Lexer.init(source);
+    lx.pos = h;
+    while (true) {
+        try out.reserveTokens(allocator, 1);
+        const start = lx.pos;
+        const tok = lx.next();
+        // `h`, and every later `r` the loop continues from, is a true token
+        // start: no whitespace or comment is skipped.
+        std.debug.assert(lx.tok_start == start);
+        std.debug.assert(tok.tag != .eof);
+        out.toks.tags[out.toks.len] = tok.tag;
+        out.toks.starts[out.toks.len] = lx.tok_start;
+        out.toks.ends[out.ne] = lx.pos;
+        out.toks.len += 1;
+        out.ne += 1;
+        const r = lx.pos;
+        if (r >= source.len or !isAtom(source[r]) or !isAtom(source[r - 1])) return r;
+    }
+}
+
+/// Block byte pointers with `ptr(base)[0 .. 64 + READ_PAST]` readable without
+/// leaving `source`: a block whose over-read would pass the end of `source`
+/// is served from `tail`, a zero-padded copy of the source suffix (0x00 is in
+/// no class). Only the last two blocks can be such blocks.
+const Blocks = struct {
+    src: []const u8,
+    /// First block base served from `tail`.
+    tail_base: usize,
+    tail: [2 * BLOCK + READ_PAST]u8,
+
+    fn init(src: []const u8) Blocks {
+        // Smallest block base `b` with `b + 64 + READ_PAST > src.len`; never
+        // past the last block (`floor((len - 8) / 64) * 64 < len`).
+        const tb = if (src.len < BLOCK + READ_PAST) 0 else ((src.len - BLOCK - READ_PAST) / BLOCK + 1) * BLOCK;
+        var self: Blocks = .{ .src = src, .tail_base = tb, .tail = @splat(0) };
+        @memcpy(self.tail[0 .. src.len - tb], src[tb..]);
+        return self;
+    }
+
+    inline fn ptr(self: *const Blocks, base: usize) [*]const u8 {
+        if (base >= self.tail_base) return self.tail[base - self.tail_base ..].ptr;
+        return self.src[base..].ptr;
+    }
+};

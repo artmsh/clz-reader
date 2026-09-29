@@ -353,13 +353,13 @@ pub const Lexer = struct {
     }
 };
 
-const SYMBOL_START: u8 = 1;
-const SYMBOL_CHAR: u8 = 2;
+pub const SYMBOL_START: u8 = 1;
+pub const SYMBOL_CHAR: u8 = 2;
 
 /// Per-byte character classes for the symbol scanners (one load instead of a
 /// compare chain). Symbol start: ASCII letters and `_-+*/!?.=<>&%$`. Symbol
 /// char: a symbol start, a digit, `#`, or `'`.
-const char_class: [256]u8 = blk: {
+pub const char_class: [256]u8 = blk: {
     @setEvalBranchQuota(10_000);
     var t = [_]u8{0} ** 256;
     for (0..256) |i| {

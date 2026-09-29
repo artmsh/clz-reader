@@ -430,3 +430,19 @@ test "ast: every node span and every diagnostic line/col matches the naive refer
     try testing.expect(counts.nodes > 0);
     try testing.expect(counts.diags > 0);
 }
+
+test "tape: buildScalar is the reference build and matches build" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (EDGE_CASES) |src| {
+        var s = try tape.Tape.buildScalar(a, src);
+        defer s.deinit(a);
+        var t = try tape.Tape.build(a, src);
+        defer t.deinit(a);
+        try testing.expectEqualSlices(clz.lexer.TokenTag, s.tags, t.tags);
+        try testing.expectEqualSlices(u32, s.starts, t.starts);
+        try testing.expectEqualSlices(u32, s.ends, t.ends);
+        try testing.expectEqualSlices(u32, s.newlines, t.newlines);
+    }
+}

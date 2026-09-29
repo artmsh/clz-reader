@@ -1,16 +1,17 @@
 //! Token tape — stage 1 of the reader (clz#456 part 2). Struct-of-arrays, one
 //! entry per token in source order, terminated by exactly one `.eof`. Stage 2
 //! (`parser.zig`) reads only the tape and never the lexer. Line/col are not
-//! stored: they are derived from byte offsets via `newlines` (spec §2). Part 2
-//! already uses SIMD within `build` for newline scanning (see `scanNewlines`);
-//! part 4 replaces `build` with SIMD *tokenization* (batching `Lexer.next()`
-//! itself), and part 5 adds a bracket-pair table — neither touches stage 2.
+//! stored: they are derived from byte offsets via `newlines` (spec §2).
+//! `build` is the indexed stage 1 (`tape_index.zig`, part 4); `buildScalar` is
+//! the reference; neither changes what stage 2 reads. Part 5 adds a
+//! bracket-pair table, also without touching stage 2.
 //! Immutable after `build`; owns its arrays, freed by `deinit`.
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const lexer_mod = @import("lexer.zig");
 const ast = @import("ast.zig");
+const tape_index = @import("tape_index.zig");
 
 pub const TokenTag = lexer_mod.TokenTag;
 pub const BuildError = error{ OutOfMemory, SourceTooLarge };
@@ -86,8 +87,17 @@ pub const Tape = struct {
     newlines: []const u32,
     source: []const u8,
 
-    /// O(n) time; O(tokens + lines) space.
+    /// The tape builder used by the reader: the indexed stage 1
+    /// (`tape_index.zig`), exactly equal to `buildScalar`. O(n) time;
+    /// O(tokens + lines) space.
     pub fn build(allocator: Allocator, source: []const u8) BuildError!Tape {
+        return tape_index.build(tape_index.Classifier.native, allocator, source);
+    }
+
+    /// Reference build: `Lexer.next()` per token plus a vector newline scan.
+    /// The differential reference for `build` and the bench baseline
+    /// (`tape_scalar`). O(n) time; O(tokens + lines) space.
+    pub fn buildScalar(allocator: Allocator, source: []const u8) BuildError!Tape {
         // `>=`, not `>`: token count is at most `source.len + 1` (one token
         // per byte, plus the trailing `.eof`), and that sum must itself fit
         // in a u32 (see `Tape.len`). `source.len == maxInt(u32)` would push
@@ -174,16 +184,16 @@ fn scanNewlines(allocator: Allocator, source: []const u8) Allocator.Error![]u32 
     return out.toOwnedSlice(allocator);
 }
 
-/// Stage-1 token columns written by index: one capacity check per token.
+/// Stage-1 token columns written by index (`buildScalar`, `tape_index.build`).
 /// Arrays grow in lockstep; `finish` shrinks them to `len` (an in-place remap
 /// on an arena) and hands ownership to the `Tape`.
-const TokenBuf = struct {
+pub const TokenBuf = struct {
     tags: []TokenTag,
     starts: []u32,
     ends: []u32,
     len: usize = 0,
 
-    fn init(allocator: Allocator, cap: usize) Allocator.Error!TokenBuf {
+    pub fn init(allocator: Allocator, cap: usize) Allocator.Error!TokenBuf {
         const tags = try allocator.alloc(TokenTag, cap);
         errdefer allocator.free(tags);
         const starts = try allocator.alloc(u32, cap);
@@ -192,13 +202,13 @@ const TokenBuf = struct {
         return .{ .tags = tags, .starts = starts, .ends = ends };
     }
 
-    fn deinit(self: *TokenBuf, allocator: Allocator) void {
+    pub fn deinit(self: *TokenBuf, allocator: Allocator) void {
         allocator.free(self.tags);
         allocator.free(self.starts);
         allocator.free(self.ends);
     }
 
-    fn grow(self: *TokenBuf, allocator: Allocator) Allocator.Error!void {
+    pub fn grow(self: *TokenBuf, allocator: Allocator) Allocator.Error!void {
         const cap = self.tags.len * 2;
         self.tags = try allocator.realloc(self.tags, cap);
         self.starts = try allocator.realloc(self.starts, cap);
@@ -207,7 +217,7 @@ const TokenBuf = struct {
 
     /// Shrinks to `len` and moves ownership into the `Tape`. On error the
     /// buffer stays valid for `deinit`.
-    fn finish(self: *TokenBuf, allocator: Allocator, newlines: []const u32, source: []const u8) Allocator.Error!Tape {
+    pub fn finish(self: *TokenBuf, allocator: Allocator, newlines: []const u32, source: []const u8) Allocator.Error!Tape {
         const n = self.len;
         self.tags = try allocator.realloc(self.tags, n);
         self.starts = try allocator.realloc(self.starts, n);
