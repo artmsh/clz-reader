@@ -1,6 +1,7 @@
 //! WorkPool (clz#456 part 5): pre-spawned workers for the reader's parallel
 //! phases. Every item runs exactly once; the generation counter survives more
-//! than 2^16 runs; the pool is a try-lock; shutdown never hangs.
+//! than 2^16 runs; the pool is a try-lock; shutdown never hangs; a caller
+//! waiting on a slow worker parks, and no wakeup is lost (clz#474).
 const std = @import("std");
 const testing = std.testing;
 const clz = @import("clz");
@@ -20,6 +21,9 @@ test "work_pool: every item of a run executes exactly once" {
     const a = testing.allocator;
     const pool = try WorkPool.create(a, 3);
     defer pool.destroy(a);
+    var wd: Watchdog = .{ .pool = pool };
+    try wd.start();
+    defer wd.stop();
     try testing.expectEqual(@as(u32, 4), pool.parallelism());
 
     const slots = try a.alloc(u32, 1000);
@@ -32,7 +36,6 @@ test "work_pool: every item of a run executes exactly once" {
     defer pool.release();
     pool.run(&w);
     for (slots) |c| try testing.expectEqual(@as(u32, 1), c);
-    try testing.expectEqual(@as(u32, 1000), w.done.load(.acquire));
 }
 
 const Sum = struct {
@@ -47,6 +50,9 @@ test "work_pool: 70,000 consecutive runs (generation wider than 16 bits)" {
     const a = testing.allocator;
     const pool = try WorkPool.create(a, 3);
     defer pool.destroy(a);
+    var wd: Watchdog = .{ .pool = pool };
+    try wd.start();
+    defer wd.stop();
 
     var sum: Sum = .{};
     try testing.expect(pool.tryAcquire());
@@ -100,6 +106,58 @@ test "work_pool: destroy right after create joins (100x)" {
     }
 }
 
+/// Turns a hung `run` into a test failure instead of a CI hang (clz#474).
+/// - Lost wakeup: the in-flight run's items are all counted (`n`, set by the
+///   holder; 0 = not tracked) while its caller stays parked for over a second.
+///   The last finisher saw `PARKED` and should have woken it. Recorded in
+///   `lost`, and the caller is woken so the test can fail.
+/// - Stall: neither `state` nor `done` changes for 30 s. Panics: the run
+///   cannot be rescued and the test binary must not hang.
+const Watchdog = struct {
+    pool: *WorkPool,
+    n: std.atomic.Value(u32) = .init(0),
+    lost: std.atomic.Value(u32) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn start(self: *Watchdog) !void {
+        self.thread = try std.Thread.spawn(.{}, loop, .{self});
+    }
+
+    fn stop(self: *Watchdog) void {
+        self.stopping.store(true, .release);
+        if (self.thread) |th| th.join();
+    }
+
+    fn loop(self: *Watchdog) void {
+        var last_state = self.pool.state.load(.acquire);
+        var last_done = self.pool.done.load(.acquire);
+        var since = clz.compat.nanoTimestamp();
+        while (!self.stopping.load(.acquire)) {
+            clz.compat.sleepNs(10 * std.time.ns_per_ms);
+            const now = clz.compat.nanoTimestamp();
+            const st = self.pool.state.load(.acquire);
+            const d = self.pool.done.load(.acquire);
+            if (st != last_state or d != last_done) {
+                last_state = st;
+                last_done = d;
+                since = now;
+                continue;
+            }
+            const n = self.n.load(.acquire);
+            if (n != 0 and d == (n | wp.PARKED) and now - since > std.time.ns_per_s) {
+                _ = self.lost.fetchAdd(1, .monotonic);
+                clz.compat.currentIo().futexWake(u32, &self.pool.done.raw, 1);
+                since = now;
+            }
+            if (now - since > 30 * std.time.ns_per_s) {
+                std.debug.print("work_pool watchdog: state {x} done {x} frozen 30 s\n", .{ st, d });
+                @panic("work_pool: a run made no progress for 30 s");
+            }
+        }
+    }
+};
+
 /// Waits (bounded) until every worker is parked in `cond.wait`.
 fn waitAllAsleep(pool: *WorkPool) !void {
     const deadline = clz.compat.nanoTimestamp() + 5 * std.time.ns_per_s;
@@ -134,6 +192,9 @@ test "work_pool: sleeping workers wake and all threads run items concurrently" {
     const a = testing.allocator;
     const pool = try WorkPool.create(a, 3);
     defer pool.destroy(a);
+    var wd: Watchdog = .{ .pool = pool };
+    try wd.start();
+    defer wd.stop();
     try waitAllAsleep(pool);
 
     try testing.expect(pool.tryAcquire());
@@ -170,7 +231,6 @@ test "work_pool: run with n = 0 returns immediately" {
     defer pool.release();
     pool.run(&w);
     try testing.expectEqual(@as(u64, 0), sum.total.load(.monotonic));
-    try testing.expectEqual(@as(u32, 0), w.done.load(.acquire));
 }
 
 test "work_pool: zero workers runs everything on the caller" {
@@ -208,4 +268,216 @@ test "LazyWorkPool: created once, even under a finite RLIMIT_AS" {
         try testing.expect(lp.get().? == p);
         try testing.expect(lp.peek().? == p);
     }
+}
+
+// --- clz#474: the caller parks instead of spinning on a slow worker --------
+
+fn threadCpuNs() u64 {
+    var ts: std.c.timespec = undefined;
+    std.debug.assert(std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) == 0);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Every item sleeps `short_ns`, except the first item a worker (not the
+/// caller) runs, which sleeps `long_ns`: a worker descheduled mid-item. The
+/// caller finishes its own items long before that one.
+const SlowWorker = struct {
+    caller: std.Thread.Id,
+    short_ns: u64,
+    long_ns: u64,
+    long_taken: std.atomic.Value(bool) = .init(false),
+    worker_items: std.atomic.Value(u32) = .init(0),
+
+    fn item(self: *SlowWorker, _: u32) void {
+        if (std.Thread.getCurrentId() != self.caller) {
+            _ = self.worker_items.fetchAdd(1, .monotonic);
+            if (self.long_taken.cmpxchgStrong(false, true, .monotonic, .monotonic) == null) {
+                clz.compat.sleepNs(self.long_ns);
+                return;
+            }
+        }
+        clz.compat.sleepNs(self.short_ns);
+    }
+};
+
+test "work_pool: a caller waiting on a slow worker parks instead of spinning" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    var wd: Watchdog = .{ .pool = pool };
+    try wd.start();
+    defer wd.stop();
+    try testing.expect(pool.tryAcquire());
+    defer pool.release();
+
+    const long_ns: u64 = 100 * std.time.ns_per_ms;
+    var sw: SlowWorker = .{ .caller = std.Thread.getCurrentId(), .short_ns = std.time.ns_per_ms, .long_ns = long_ns };
+    var w: Work = .{ .run = wp.typed(SlowWorker, SlowWorker.item), .ctx = &sw, .n = 4 * pool.parallelism() };
+    const t0 = clz.compat.nanoTimestamp();
+    const c0 = threadCpuNs();
+    pool.run(&w);
+    const cpu = threadCpuNs() - c0;
+    const wall: u64 = @intCast(clz.compat.nanoTimestamp() - t0);
+
+    try testing.expect(sw.long_taken.load(.monotonic));
+    try testing.expect(sw.worker_items.load(.monotonic) > 0);
+    try testing.expect(wall >= long_ns);
+    // A spinning caller burns ~the whole 100 ms wait; a parked one burns the
+    // bounded spin (< 1 ms) plus its own short items' bookkeeping.
+    if (cpu * 4 >= long_ns) {
+        std.debug.print("caller cpu {d} us over a {d} us run\n", .{ cpu / 1000, wall / 1000 });
+        return error.CallerSpun;
+    }
+}
+
+// --- clz#474: park/wake stress with a lost-wakeup watchdog -----------------
+
+fn mix(x0: u64) u64 {
+    var x = x0 +% 0x9E3779B97F4A7C15;
+    x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+    x = (x ^ (x >> 27)) *% 0x94D049BB133111EB;
+    return x ^ (x >> 31);
+}
+
+/// Items count their own runs, then idle for a per-(run, item) pseudo-random
+/// time: none, a busy spin, or a sleep (a descheduled worker), sized around
+/// the pool's `wait_spin` so the last item lands on both sides of the park.
+const Jitter = struct {
+    seed: u64,
+    run_ix: u64 = 0,
+    spin_max: u32 = 1,
+    counts: []std.atomic.Value(u32),
+
+    fn item(self: *Jitter, i: u32) void {
+        _ = self.counts[i].fetchAdd(1, .monotonic);
+        const r = mix(self.seed ^ (self.run_ix << 20) ^ i);
+        switch (r % 4) {
+            0 => {},
+            1, 2 => {
+                var k: u32 = @intCast((r >> 8) % self.spin_max);
+                while (k > 0) : (k -= 1) std.atomic.spinLoopHint();
+            },
+            else => clz.compat.sleepNs(((r >> 8) % 200) * std.time.ns_per_us),
+        }
+    }
+};
+
+test "work_pool: park/wake stress, no lost wakeup (watchdog)" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 5);
+    defer pool.destroy(a);
+    const p = pool.parallelism();
+
+    const max_n: u32 = 200;
+    const counts = try a.alloc(std.atomic.Value(u32), max_n);
+    defer a.free(counts);
+    const seed: u64 = @truncate(@as(u128, @bitCast(@as(i128, clz.compat.nanoTimestamp()))));
+    errdefer std.debug.print("work_pool stress seed = {d}\n", .{seed});
+
+    var wd: Watchdog = .{ .pool = pool };
+    try wd.start();
+    defer wd.stop();
+
+    try testing.expect(pool.tryAcquire());
+    defer pool.release();
+    const spins = [_]u32{ 0, 1, 64, 2048, wp.WAIT_SPIN };
+    const ns = [_]u32{ 1, 2, p - 1, p, p + 1, 3 * p, max_n };
+    var jt: Jitter = .{ .seed = seed, .counts = counts };
+    var total: u64 = 0;
+    var rep: u32 = 0;
+    while (rep < 40) : (rep += 1) {
+        for (spins) |sp| {
+            pool.wait_spin = sp;
+            jt.spin_max = @max(1, 2 * sp);
+            for (ns) |n| {
+                for (counts[0..n]) |*c| c.store(0, .monotonic);
+                wd.n.store(n, .release);
+                var w: Work = .{ .run = wp.typed(Jitter, Jitter.item), .ctx = &jt, .n = n };
+                pool.run(&w);
+                wd.n.store(0, .release); // no run in flight
+                total += 1;
+                jt.run_ix = total;
+                if (wd.lost.load(.monotonic) != 0) return error.LostWakeup;
+                for (counts[0..n]) |*c| try testing.expectEqual(@as(u32, 1), c.load(.monotonic));
+            }
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), wd.lost.load(.monotonic));
+    // The park path must actually run: a green stress that never parked
+    // proves nothing. wait_spin 0 parks whenever the caller is not last.
+    try testing.expect(pool.parks * 5 >= total);
+}
+
+// --- clz#474: holders on short-lived threads race the main thread ----------
+
+const Racer = struct {
+    pool: *WorkPool,
+    wd: *Watchdog,
+    iters: u32,
+    seed: u64,
+    pooled: u32 = 0,
+    sequential: u32 = 0,
+    failed: bool = false,
+
+    fn go(self: *Racer) void {
+        var counts: [64]std.atomic.Value(u32) = undefined;
+        var jt: Jitter = .{ .seed = self.seed, .spin_max = 256, .counts = &counts };
+        var k: u32 = 0;
+        while (k < self.iters and self.wd.lost.load(.monotonic) == 0) : (k += 1) {
+            const n: u32 = 1 + @as(u32, @intCast(mix(self.seed ^ k) % counts.len));
+            for (counts[0..n]) |*c| c.store(0, .monotonic);
+            jt.run_ix = k;
+            if (self.pool.tryAcquire()) {
+                self.wd.n.store(n, .release); // holder-only, like the run
+                var w: Work = .{ .run = wp.typed(Jitter, Jitter.item), .ctx = &jt, .n = n };
+                self.pool.run(&w);
+                self.wd.n.store(0, .release); // no run in flight
+                self.pool.release();
+                self.pooled += 1;
+            } else {
+                for (0..n) |i| jt.item(@intCast(i));
+                self.sequential += 1;
+            }
+            for (counts[0..n]) |*c| {
+                if (c.load(.monotonic) != 1) self.failed = true;
+            }
+        }
+    }
+};
+
+test "work_pool: holders on exiting threads race the main thread (parking)" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    pool.wait_spin = 0; // every non-last caller parks
+
+    var wd: Watchdog = .{ .pool = pool };
+    try wd.start();
+    defer wd.stop();
+
+    var main_racer: Racer = .{ .pool = pool, .wd = &wd, .iters = 50, .seed = 1 };
+    var pooled: u32 = 0;
+    var wave: u32 = 0;
+    // Waves of short-lived "socket handler" threads: each exits right after
+    // its last run, while the main thread keeps taking the pool.
+    while (wave < 8) : (wave += 1) {
+        var racers: [4]Racer = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (&racers, &threads, 0..) |*r, *th, i| {
+            r.* = .{ .pool = pool, .wd = &wd, .iters = 50, .seed = @as(u64, 100) * wave + i + 2 };
+            th.* = try std.Thread.spawn(.{}, Racer.go, .{r});
+        }
+        main_racer.go();
+        for (threads) |th| th.join();
+        for (racers) |r| {
+            try testing.expect(!r.failed);
+            pooled += r.pooled;
+        }
+    }
+    try testing.expect(!main_racer.failed);
+    pooled += main_racer.pooled;
+    try testing.expectEqual(@as(u32, 0), wd.lost.load(.monotonic));
+    try testing.expect(pooled > 0);
+    try testing.expect(pool.parks > 0);
 }
