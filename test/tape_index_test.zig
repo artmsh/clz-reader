@@ -82,7 +82,7 @@ test "index: (b) every corpus file" {
         defer arena.deinit();
         const a = arena.allocator();
         const n = try o.walkCorpusWith(a, "src/clj", {}, fileCb(C)) + try o.walkCorpusWith(a, "test/clojure", {}, fileCb(C));
-        try testing.expectEqual(@as(usize, 92), n);
+        try testing.expectEqual(@as(usize, 93), n);
     }
 }
 

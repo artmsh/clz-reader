@@ -48,7 +48,7 @@ const EDGE_CASES = [_][]const u8{
 
 /// Generates sources that exercise the vector-boundary paths of
 /// `lexer.readStringAs`/`findQuoteOrBackslash` (16 bytes/step) and
-/// `tape.scanNewlines` (64 bytes/step): the differential corpus (92 fixed
+/// `tape.scanNewlines` (64 bytes/step): the differential corpus (93 fixed
 /// files) and `EDGE_CASES` (all < 64 bytes, strings < 16 bytes) only cross
 /// those boundaries by chance. Calls `f(ctx, allocator, tag, src)` once per
 /// generated case, each on its own arena rooted at `base`, and returns the
@@ -268,7 +268,7 @@ test "tape: whole corpus" {
     defer arena.deinit();
     const a = arena.allocator();
     const n = try o.walkCorpusWith(a, "src/clj", {}, corpusCb) + try o.walkCorpusWith(a, "test/clojure", {}, corpusCb);
-    try testing.expectEqual(@as(usize, 92), n);
+    try testing.expectEqual(@as(usize, 93), n);
 }
 
 fn corpusCb(_: void, a: std.mem.Allocator, _: []const u8, src: []const u8) anyerror!void {
@@ -421,7 +421,7 @@ test "ast: every node span and every diagnostic line/col matches the naive refer
         defer arena.deinit();
         const corpus_n = try o.walkCorpusWith(arena.allocator(), "src/clj", &counts, astSpanCorpusCb) +
             try o.walkCorpusWith(arena.allocator(), "test/clojure", &counts, astSpanCorpusCb);
-        try testing.expectEqual(@as(usize, 92), corpus_n);
+        try testing.expectEqual(@as(usize, 93), corpus_n);
     }
 
     // Guard against a vacuous pass: this must actually have exercised both
