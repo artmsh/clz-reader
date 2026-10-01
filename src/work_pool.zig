@@ -20,13 +20,19 @@ pub const SUPPORTED = @bitSizeOf(usize) >= 64;
 const MAX_ITEMS: u32 = 0xFFFF;
 
 /// Caller wait-spin iterations before parking on the `done` futex (clz#474).
-/// Covers the unloaded tail: on the #490 E2E corpus (Apple M5, 400 runs) the
-/// caller waited at most 22k iterations after its last item (p99 18k), so an
-/// unloaded read does not park and pays no wake syscall. Under
-/// oversubscription the caller burns at most this much per `run`, not the
-/// descheduled worker's whole timeslice: ~0.3 ms on an M5 P core (~8 ns per
-/// `isb` iteration), ~0.6 ms on an E core. x86 `pause` latency varies ~10x by
-/// microarchitecture and is not calibrated here.
+/// Iterations, not time, so the budget's length depends on the CPU's spin
+/// hint:
+/// - Apple M5 (`isb`): ~8 ns per iteration on a P core, ~19 ns on an E core,
+///   so ~0.3–0.6 ms. On the #490 E2E corpus (400 runs) the caller waited at
+///   most 22k iterations after its last item (p99 18k): unloaded reads do not
+///   park and pay no wake syscall.
+/// - x86 Haswell (`pause`, i7-4870HQ): ~3.6 ns per iteration, so ~120 µs.
+///   Unloaded reads park in ~12% of runs (59 parks per 100 reads); the E2E
+///   cost was not measurable. Short budget: more parks, not long spins.
+/// - x86 Skylake and later: `pause` is ~140 cycles, so ~1.3–1.5 ms per run
+///   (not measured).
+/// Under oversubscription the caller burns at most the budget per `run`, not
+/// the descheduled worker's whole timeslice.
 pub const WAIT_SPIN: u32 = 1 << 15;
 
 /// `WorkPool.done` bit: the caller is parked (or about to park) on the futex.

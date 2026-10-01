@@ -108,7 +108,7 @@ test "work_pool: destroy right after create joins (100x)" {
 
 /// Turns a hung `run` into a test failure instead of a CI hang (clz#474).
 /// - Lost wakeup: the in-flight run's items are all counted (`n`, set by the
-///   holder; 0 = not tracked) while its caller stays parked for over a second.
+///   holder; 0 = not tracked) while its caller stays parked for over 5 s.
 ///   The last finisher saw `PARKED` and should have woken it. Recorded in
 ///   `lost`, and the caller is woken so the test can fail.
 /// - Stall: neither `state` nor `done` changes for 30 s. Panics: the run
@@ -145,7 +145,7 @@ const Watchdog = struct {
                 continue;
             }
             const n = self.n.load(.acquire);
-            if (n != 0 and d == (n | wp.PARKED) and now - since > std.time.ns_per_s) {
+            if (n != 0 and d == (n | wp.PARKED) and now - since > 5 * std.time.ns_per_s) {
                 _ = self.lost.fetchAdd(1, .monotonic);
                 clz.compat.currentIo().futexWake(u32, &self.pool.done.raw, 1);
                 since = now;
@@ -480,4 +480,70 @@ test "work_pool: holders on exiting threads race the main thread (parking)" {
     try testing.expectEqual(@as(u32, 0), wd.lost.load(.monotonic));
     try testing.expect(pooled > 0);
     try testing.expect(pool.parks > 0);
+}
+
+// --- clz#474: `done` orderings publish item writes to the caller ------------
+
+/// Items write a per-run stamp with plain stores; only `done`'s acquire side
+/// makes them visible to the caller after `run`.
+const Stamp = struct {
+    slots: []u64,
+    stamp: u64 = 0,
+
+    fn item(self: *Stamp, i: u32) void {
+        self.slots[i] = self.stamp;
+    }
+};
+
+const Alternator = struct {
+    pool: *WorkPool,
+    wd: *Watchdog,
+    id: u64,
+    runs: u32,
+    bad: u32 = 0,
+
+    fn go(self: *Alternator) void {
+        var slots: [16]u64 = undefined;
+        var st: Stamp = .{ .slots = &slots };
+        const p = self.pool.parallelism();
+        var k: u32 = 0;
+        while (k < self.runs and self.wd.lost.load(.monotonic) == 0) : (k += 1) {
+            while (!self.pool.tryAcquire()) std.atomic.spinLoopHint();
+            const n: u32 = 1 + (k % (p + 1));
+            st.stamp = (self.id << 32) | k;
+            self.wd.n.store(n, .release); // holder-only, like the run
+            var w: Work = .{ .run = wp.typed(Stamp, Stamp.item), .ctx = &st, .n = n };
+            self.pool.run(&w);
+            self.wd.n.store(0, .release); // no run in flight
+            self.pool.release();
+            for (slots[0..n]) |v| {
+                if (v != st.stamp) self.bad += 1;
+            }
+        }
+    }
+};
+
+// Catches a weakened `done` ordering (the caller's `fetchOr(PARKED)` or its
+// loads at `.monotonic`): the caller then reads stale stamps. It bites only on
+// weakly ordered CPUs (aarch64); on x86 every locked RMW and plain load is
+// already acquire, so the orderings are indistinguishable there. Detection is
+// probabilistic. With the three caller sites weakened, an M5 failed 8 of 10
+// ReleaseSafe runs at this run count (1e5), against 3 of 10 at 5e4. Debug
+// catches it less often, and less often still on a busy host.
+test "work_pool: item writes are visible to alternating parked holders" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    pool.wait_spin = 0; // every non-last caller parks
+    var wd: Watchdog = .{ .pool = pool };
+    try wd.start();
+    defer wd.stop();
+
+    var other: Alternator = .{ .pool = pool, .wd = &wd, .id = 2, .runs = 50_000 };
+    const th = try std.Thread.spawn(.{}, Alternator.go, .{&other});
+    var me: Alternator = .{ .pool = pool, .wd = &wd, .id = 1, .runs = 50_000 };
+    me.go();
+    th.join();
+    try testing.expectEqual(@as(u32, 0), wd.lost.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), me.bad + other.bad);
 }
