@@ -85,6 +85,13 @@ pub const Diagnostic = struct {
     pos: u32 = 0,
 };
 
+/// Whole-source parses this process has started: each `Parser.parseAllAst`,
+/// plus each parallel `par_parse.parseAllAstPar` that did not fall back to it.
+/// A test/debug hook (clz#565): `CLZ_CACHE_DEBUG` reports how many of these a
+/// script run spent on its own source. Lock-free, `.monotonic`: a counter
+/// nothing synchronizes on.
+pub var whole_parses: std.atomic.Value(u32) = .init(0);
+
 pub const Parser = struct {
     /// Stage-1 product. Owned iff `owns_tape`; see `init` / `initFromTape`.
     tape: tape_mod.Tape,
@@ -316,6 +323,7 @@ pub const Parser = struct {
 
     /// Parse all top-level forms until EOF. Returns a source AST.
     pub fn parseAllAst(self: *Parser) ParseError!ast.Ast {
+        _ = whole_parses.fetchAdd(1, .monotonic);
         while (self.current.tag != .eof) {
             if (self.current.tag == .hash_cond_splice) {
                 const spliced = try self.parseReaderCondSplice();

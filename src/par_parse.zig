@@ -96,7 +96,11 @@ pub fn parseAllAstParTuned(allocator: Allocator, t: Tape, opts: parser_mod.Optio
         fallback.* = .no_pool;
         break :no_pool null;
     };
-    return par orelse sequential(allocator, t, opts, diag);
+    if (par) |tree| {
+        _ = parser_mod.whole_parses.fetchAdd(1, .monotonic);
+        return tree;
+    }
+    return sequential(allocator, t, opts, diag);
 }
 
 /// The parallel parse, or null (with `fallback.*` set) when the input must be
