@@ -31,7 +31,6 @@ const wp = @import("work_pool.zig");
 const Tape = tape.Tape;
 const TokenTag = tape.TokenTag;
 const WorkPool = wp.WorkPool;
-const C = ti.Classifier.native;
 
 /// Below this many source bytes `build` is always sequential; callers that
 /// create a pool lazily check it first. At ~5.4 bytes/token it is above
@@ -157,7 +156,9 @@ fn parallel(allocator: Allocator, source: []const u8, pool_opt: ?*WorkPool, tuni
         const from: ti.Cursor = if (exit.clean) .{ .pos = j.lo } else exit.cursor;
         if (exit.clean) stats.redone += 1 else stats.resumed += 1;
         cont.* = try ti.Out.initTokens(allocator, tokenCap(j.hi - j.lo));
-        exit = try ti.indexRange(C, false, allocator, &cont.*.?, &blocks, source, from, j.hi);
+        exit = switch (ti.pick()) {
+            inline else => |c| try ti.indexRange(ti.Picked(c), false, allocator, &cont.*.?, &blocks, source, from, j.hi),
+        };
     }
 
     // 4. exact final arrays (+1 token for `.eof`), then the parallel copy.
@@ -270,7 +271,9 @@ fn lexRange(ctx: *LexJob, i: u32) void {
     // the caller relexes the range.
     var out = ti.Out.initTokens(a, tokenCap(j.hi - j.lo)) catch return;
     const blocks: ti.Blocks = .init(ctx.source);
-    j.exit = ti.indexRange(C, false, a, &out, &blocks, ctx.source, .{ .pos = j.lo }, j.hi) catch return;
+    j.exit = switch (ti.pick()) {
+        inline else => |c| ti.indexRange(ti.Picked(c), false, a, &out, &blocks, ctx.source, .{ .pos = j.lo }, j.hi),
+    } catch return;
     j.out = out;
     j.ok = true;
 }

@@ -255,8 +255,208 @@ pub const Classifier = struct {
         }
     } else void;
 
-    pub const native = if (builtin.cpu.arch == .aarch64) neon else portable;
+    /// x86_64 only, and `void` where its asm cannot be assembled: off
+    /// x86_64, and in a build without SSSE3 on Zig's own x86_64 backend
+    /// (the Debug default), whose encoder rejects instructions the target
+    /// lacks. LLVM assembles it at any CPU level. Each 16-byte chunk maps to two class bytes, `a` and `b`, each
+    /// the AND of a low-nibble and a high-nibble `pshufb` lookup, so every
+    /// class bit is one rectangle (high-nibble set × low-nibble set). A
+    /// plane is a class bit, or a nonzero test over several bits (`sym` is
+    /// five rectangles), or a byte compare for the single-char planes that
+    /// did not fit; then `pmovmskb`. Classification takes about half the
+    /// instructions of `portable` at SSE2; the 60 mask extractions per
+    /// block are the same.
+    ///
+    /// `pshufb` is SSSE3, so a baseline (SSE2) build reaches this only
+    /// through `pick` after CPUID reports SSSE3. It is legacy-encoded: it is
+    /// never `native` in a build with AVX, where mixing it with VEX code costs
+    /// an SSE/AVX state transition per block (measured 29x slower on Haswell).
+    pub const ssse3 = if (X86 and (CT_SSSE3 or LLVM)) struct {
+        pub inline fn classify(block: *const [BLOCK]u8) Planes {
+            const v: [4]V16 = @bitCast(block.*);
+            const c: [4][NPLANES]u16 = .{ chunk(v[0]), chunk(v[1]), chunk(v[2]), chunk(v[3]) };
+            var p: Planes = undefined;
+            inline for (@typeInfo(Planes).@"struct".fields, 0..) |f, i| {
+                @field(p, f.name) = @as(M, c[0][i]) | @as(M, c[1][i]) << 16 | @as(M, c[2][i]) << 32 | @as(M, c[3][i]) << 48;
+            }
+            return p;
+        }
+
+        const V16 = @Vector(16, u8);
+        const NPLANES = @typeInfo(Planes).@"struct".fields.len;
+
+        /// The plane masks of one chunk, in `Planes` field order.
+        inline fn chunk(v: V16) [NPLANES]u16 {
+            // High nibble: a 16-bit shift pulls the next byte's low bits in; mask them.
+            const hi = @as(V16, @bitCast(@as(@Vector(8, u16), @bitCast(v)) >> @splat(4))) & @as(V16, @splat(0x0F));
+            // The low lookup indexes with `v` itself: `pshufb` yields 0 for an
+            // index byte >= 0x80, so bytes >= 128 are in no class.
+            const a = pshufb(TA[0], v) & pshufb(TA[1], hi);
+            const b = pshufb(TB[0], v) & pshufb(TB[1], hi);
+            return .{
+                any(a, A_SYM), bitk(a, A_COLON),      bitk(b, B_APOS), eq(v, '~'),    bitk(a, A_DIGIT),
+                eq(v, '#'),    bitk(a, A_PLUS_MINUS), eq(v, '@'),      any(b, B_WS),  eq(v, '"'),
+                eq(v, '\\'),   eq(v, ';'),            bitk(b, B_NL),   any(b, B_NTF), any(b, B_IRA),
+            };
+        }
+
+        /// `pshufb`: lane i = `t[idx[i] & 15]`, or 0 if `idx[i] >= 0x80`.
+        /// Register-only, no side effects. Inline asm because a baseline
+        /// module cannot select the SSSE3 intrinsic.
+        inline fn pshufb(t: V16, idx: V16) V16 {
+            return asm ("pshufb %[idx], %[ret]"
+                : [ret] "=x" (-> V16),
+                : [t] "0" (t),
+                  [idx] "x" (idx),
+            );
+        }
+
+        /// Bit 7 of each lane (`pmovmskb`).
+        inline fn top(x: V16) u16 {
+            // lane 0 = LSB (little-endian; asserted at file scope).
+            return @bitCast(@as(@Vector(16, i8), @bitCast(x)) < @as(@Vector(16, i8), @splat(0)));
+        }
+        /// Lanes with any bit of `m` set: adding `0x80 - lowest bit of m` to
+        /// `x & m` sets bit 7 exactly when it is nonzero (no carry out, since
+        /// `m < 0x80` here).
+        inline fn any(x: V16, comptime m: u8) u16 {
+            comptime std.debug.assert(m < 0x80);
+            return top((x & @as(V16, @splat(m))) +% @as(V16, @splat(0x80 - (m & (~m +% 1)))));
+        }
+        /// Lanes with bit `k` set: a 16-bit shift by `7 - k` moves bit k of
+        /// both bytes of a word to their bit 7.
+        inline fn bitk(x: V16, comptime k: u3) u16 {
+            if (k == 7) return top(x);
+            return top(@bitCast(@as(@Vector(8, u16), @bitCast(x)) << @splat(7 - @as(u4, k))));
+        }
+        inline fn eq(v: V16, comptime c: u8) u16 {
+            // lane 0 = LSB (little-endian; asserted at file scope).
+            return @bitCast(v == @as(V16, @splat(c)));
+        }
+
+        /// A class-bit rectangle: high-nibble set × low-nibble set (bit n = nibble n).
+        const Rect = struct { hi: u16, lo: u16 };
+        fn nib(comptime xs: []const u4) u16 {
+            var m: u16 = 0;
+            for (xs) |x| m |= @as(u16, 1) << x;
+            return m;
+        }
+        const DIGITS = [_]u4{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        // Symbol chars (`lexer.char_class`): rows 0x2_ .. 0x7_, covered by
+        // five rectangles; their union is exactly the symbol set.
+        const RA = [8]Rect{
+            .{ .hi = nib(&.{ 3, 4, 6 }), .lo = nib(&(DIGITS[1..].* ++ [_]u4{ 0xC, 0xD, 0xE, 0xF })) },
+            .{ .hi = nib(&.{ 2, 3 }), .lo = nib(&.{ 1, 3, 4, 5, 6, 7, 0xD, 0xE, 0xF }) },
+            .{ .hi = nib(&.{ 3, 5 }), .lo = nib(&(DIGITS ++ [_]u4{0xF})) },
+            .{ .hi = nib(&.{ 5, 7 }), .lo = nib(&(DIGITS ++ [_]u4{0xA})) },
+            .{ .hi = nib(&.{ 2, 4, 6 }), .lo = nib(&.{ 0xA, 0xB }) },
+            .{ .hi = nib(&.{3}), .lo = nib(&DIGITS) }, // digit
+            .{ .hi = nib(&.{2}), .lo = nib(&.{ 0xB, 0xD }) }, // + -
+            .{ .hi = nib(&.{3}), .lo = nib(&.{0xA}) }, // :
+        };
+        const A_SYM: u8 = 0x1F;
+        const A_DIGIT = 5;
+        const A_PLUS_MINUS = 6;
+        const A_COLON = 7;
+        const RB = [8]Rect{
+            .{ .hi = nib(&.{2}), .lo = nib(&.{ 0, 0xC }) }, // space ,
+            .{ .hi = nib(&.{0}), .lo = nib(&.{ 9, 0xA, 0xD }) }, // \t \n \r
+            .{ .hi = nib(&.{0}), .lo = nib(&.{0xA}) }, // \n
+            .{ .hi = nib(&.{6}), .lo = nib(&.{ 6, 0xE }) }, // f n
+            .{ .hi = nib(&.{7}), .lo = nib(&.{4}) }, // t
+            .{ .hi = nib(&.{6}), .lo = nib(&.{ 1, 9 }) }, // a i
+            .{ .hi = nib(&.{7}), .lo = nib(&.{2}) }, // r
+            .{ .hi = nib(&.{2}), .lo = nib(&.{7}) }, // '
+        };
+        const B_WS: u8 = 0x03;
+        const B_NL = 2;
+        const B_NTF: u8 = 0x18;
+        const B_IRA: u8 = 0x60;
+        const B_APOS = 7;
+
+        /// `{low-nibble table, high-nibble table}`: bit k of `lo[n]` / `hi[n]`
+        /// is set iff nibble n is in rectangle k's low / high set.
+        fn tables(comptime rs: [8]Rect) [2]V16 {
+            var lo: [16]u8 = @splat(0);
+            var hi: [16]u8 = @splat(0);
+            for (rs, 0..) |r, k| {
+                for (0..16) |n| {
+                    if ((r.lo >> n) & 1 != 0) lo[n] |= 1 << k;
+                    if ((r.hi >> n) & 1 != 0) hi[n] |= 1 << k;
+                }
+            }
+            return .{ lo, hi };
+        }
+        const TA = tables(RA);
+        const TB = tables(RB);
+    } else void;
+
+    /// The best classifier known at compile time: `neon` on aarch64,
+    /// `ssse3` on x86_64 with SSSE3 and without AVX, else `portable`. With
+    /// AVX2 the compiler's own `portable` code is the fastest measured: 20
+    /// ns/block on Haswell, against 31 for `ssse3` and 45 for `portable` at
+    /// SSE2. A baseline x86_64 build upgrades at run time: see `pick`.
+    pub const native = if (builtin.cpu.arch == .aarch64) neon else if (CT_SSSE3 and !CT_AVX) ssse3 else portable;
 };
+
+const X86 = builtin.cpu.arch == .x86_64;
+const CT_SSSE3 = X86 and std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3);
+const CT_AVX = X86 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx);
+const LLVM = builtin.zig_backend == .stage2_llvm;
+/// An x86_64 build without SSSE3: `-Dcpu=baseline` (SSE2), which is what
+/// nix and `dist` ship. Its builds pick `ssse3` at run time when the CPU has it.
+const RUNTIME_SSSE3 = X86 and !CT_SSSE3 and LLVM;
+
+/// Classifier choice made at run time, once per build or range (never per
+/// block): call `build`/`indexRange` with `Picked(pick())` through an
+/// `inline else` switch. Both arms are `Classifier.native` unless
+/// `RUNTIME_SSSE3`.
+pub const Pick = enum { native, ssse3 };
+
+pub fn Picked(comptime p: Pick) type {
+    return switch (p) {
+        .native => Classifier.native,
+        .ssse3 => if (RUNTIME_SSSE3) Classifier.ssse3 else Classifier.native,
+    };
+}
+
+pub fn pick() Pick {
+    return if (RUNTIME_SSSE3 and hasSsse3()) .ssse3 else .native;
+}
+
+/// The running CPU has SSSE3 (`false` off x86_64). Compile-time when the
+/// build has it; otherwise CPUID once, cached.
+pub fn hasSsse3() bool {
+    if (!X86) return false;
+    if (CT_SSSE3) return true;
+    // 0 = not yet probed, 1 = no, 2 = yes. Monotonic is enough: every racing
+    // prober stores the same value, and nothing else is published with it.
+    // Cached because CPUID traps to the hypervisor in a VM, and value reads
+    // (`read-string`, `(read)`) build a tape per form.
+    const s = ssse3_probe.load(.monotonic);
+    if (s != 0) return s == 2;
+    const yes = cpuidEcx1() & (1 << 9) != 0; // CPUID.1:ECX.SSSE3[bit 9]
+    ssse3_probe.store(if (yes) 2 else 1, .monotonic);
+    return yes;
+}
+
+var ssse3_probe: std.atomic.Value(u8) = .init(0);
+
+fn cpuidEcx1() u32 {
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [_] "={eax}" (eax),
+          [_] "={ebx}" (ebx),
+          [_] "={ecx}" (ecx),
+          [_] "={edx}" (edx),
+        : [_] "{eax}" (@as(u32, 1)),
+          [_] "{ecx}" (@as(u32, 0)),
+    );
+    return ecx;
+}
 
 /// Builds the tape of `Tape.buildScalar` for `source`, classifying blocks with
 /// `C` (a `Classifier`). O(n) time; O(tokens + lines) space.

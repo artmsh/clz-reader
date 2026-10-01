@@ -107,7 +107,10 @@ pub const Tape = struct {
     /// (`tape_index.zig`), exactly equal to `buildScalar`. O(n) time;
     /// O(tokens + lines) space.
     pub fn build(allocator: Allocator, source: []const u8) BuildError!Tape {
-        return tape_index.build(tape_index.Classifier.native, allocator, source);
+        // Classifier picked once per build (CPUID cached), never per block.
+        return switch (tape_index.pick()) {
+            inline else => |c| tape_index.build(tape_index.Picked(c), allocator, source),
+        };
     }
 
     /// Reference build: `Lexer.next()` per token plus a vector newline scan.

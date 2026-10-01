@@ -8,9 +8,20 @@ const tape = clz.tape;
 const ti = clz.tape_index;
 const o = @import("reader_grammar_oracle_lib.zig");
 
-const CLASSIFIERS = .{ ti.Classifier.portable, ti.Classifier.native };
+const SSSE3 = ti.Classifier.ssse3;
+/// Every classifier of this build. `ssse3` is listed wherever it exists, also
+/// when it is not `native`: a baseline (SSE2) build picks it at run time
+/// (clz#468).
+const CLASSIFIERS = .{ ti.Classifier.portable, ti.Classifier.native } ++ if (SSSE3 != void) .{SSSE3} else .{};
+
+/// `ssse3` needs the CPU to have SSSE3; the others always run. Checked in
+/// `check` (a runtime `continue` cannot leave an `inline for`).
+fn runs(comptime C: type) bool {
+    return if (comptime C == SSSE3) ti.hasSsse3() else true;
+}
 
 fn check(comptime C: type, a: std.mem.Allocator, src: []const u8) !void {
+    if (!runs(C)) return;
     var want = try tape.Tape.buildScalar(a, src);
     defer want.deinit(a);
     var got = try ti.build(C, a, src);
@@ -276,6 +287,7 @@ test "index: classifier planes match per-byte class definitions" {
         for (0..256) |ci| {
             const c: u8 = @intCast(ci);
             for (0..64) |lane_i| {
+                if (!runs(C)) continue;
                 const lane: u6 = @intCast(lane_i);
                 var block = [_]u8{0} ** 64;
                 block[lane] = c;
@@ -328,6 +340,24 @@ test "index: neon planes equal portable planes for every byte at every lane" {
             const p = ti.Classifier.portable.classify(&block);
             const n = ti.Classifier.neon.classify(&block);
             try testing.expectEqualDeep(p, n);
+        }
+    }
+}
+
+test "index: ssse3 planes equal portable planes for every byte at every lane" {
+    // Comptime: where `Classifier.ssse3` is `void` it must not be analyzed.
+    if (comptime SSSE3 == void) return error.SkipZigTest;
+    if (!ti.hasSsse3()) return error.SkipZigTest;
+    for ([_]u8{ 'a', 0x00, 0xFF }) |fill| {
+        var b: usize = 0;
+        while (b < 256) : (b += 1) {
+            for (0..64) |lane| {
+                var block = [_]u8{fill} ** 64;
+                block[lane] = @intCast(b);
+                const p = ti.Classifier.portable.classify(&block);
+                const n = SSSE3.classify(&block);
+                try testing.expectEqualDeep(p, n);
+            }
         }
     }
 }
