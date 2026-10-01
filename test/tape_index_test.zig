@@ -7,6 +7,7 @@ const clz = @import("clz");
 const tape = clz.tape;
 const ti = clz.tape_index;
 const o = @import("reader_grammar_oracle_lib.zig");
+const qb = @import("reader_quote_blocks_lib.zig");
 
 const SSSE3 = ti.Classifier.ssse3;
 /// Every classifier of this build. `ssse3` is listed wherever it exists, also
@@ -47,7 +48,17 @@ fn checkReuse(comptime C: type, arena: *std.heap.ArenaAllocator, src: []const u8
 const DENSE = "\"\\;#:'@^~`()[]{} \n\t\r,abcdefghijklmnopqrstuvwxyzeNMrRXE0123456789.-+/_?!*&%$=<>|" ++ [_]u8{ 0x00, 0x01, 0x7F, 0x80, 0xC3 };
 const CODE = DENSE ++ "\r\n";
 
-const PROBES = [_][]const u8{ "~@x", "::kw", " nil", " true", " false", "\\a", "\\\"", "\"a\\\\\"b\"", "\"\\\"\"", "1.5", "-1", "'a", "''a", "#{}", ":::a", "; c\nx", "\\", "\"abc", "#\"re\"", "12abc", "a#", "#_x" };
+const PROBES = [_][]const u8{ "~@x", "::kw", " nil", " true", " false", "\\a", "\\\"", "\"a\\\\\"b\"", "\"\\\"\"", "1.5", "-1", "'a", "''a", "#{}", ":::a", "; c\nx", "\\", "\"abc", "#\"re\"", "12abc", "a#", "#_x" } ++ INLINE_PROBES;
+
+/// clz#469: kinds read without the scalar lexer (numbers, `##` and regexes on
+/// the index, other `#` forms inline in a hard zone), and their near misses (still lexed), each
+/// placed across the block edges by (d).
+const INLINE_PROBES = NUM_PROBES ++ LEXED_NUM_PROBES ++ REGEX_PROBES ++ HASH_PROBES;
+const NUM_PROBES = [_][]const u8{ "-", "-a", "+", "+1", "-12", "-1.5", "1.", "-1.", ".5", "-.5", "1..", "1.2.3", "--1", "+-1", "'-1", "-1:k", "123.456789", "1.5abc", "1.5'", "x-1", "1#\"r\"", "1.-2", "12.3.", "-1..5", "1.5-" };
+const LEXED_NUM_PROBES = [_][]const u8{ "1.5e3", "1e5", "1/2", "0x1F", "-0x1F", "2r101", "1N", "1.5M", "1.x", "1.5/2" };
+const REGEX_PROBES = [_][]const u8{ "#\"\\\"\"", "#\"", "#\"a\\", "#\"\"", "#\"a\"b", "x#\"a\"", "'#\"a\"", "#\"a;b\"\n" };
+/// `##`, `#_`, `#'`, `#?`.
+const HASH_PROBES = [_][]const u8{ "##Inf", "##-Inf", "###", "##a:b", "##", "#_ #_ a b c", "#_-1", "#_(a)", "#'a/b", "#'-1", "#'a:b", "#'nil", "#?(:clj 1)", "#?@(:clj [1])", "#?", "#?@", "#_", "#'" };
 
 const CorpusBuf = struct {
     a: std.mem.Allocator,
@@ -215,6 +226,60 @@ test "index: (e) corpus mutations" {
     }
 }
 
+/// Sources from `fuzzSources` (the local long run sets `CLZ_FUZZ_470`).
+const FUZZ_SOURCES = 300;
+
+/// `CLZ_FUZZ_470=N`: N sources, each checked at every prefix and suffix.
+/// Unset: `FUZZ_SOURCES`, each at 8 random cuts.
+fn fuzzSources() !?usize {
+    const v = clz.compat.getenvOwned(testing.allocator, "CLZ_FUZZ_470") catch |e| switch (e) {
+        error.EnvironmentVariableNotFound => return null,
+        else => return e,
+    };
+    defer testing.allocator.free(v);
+    return try std.fmt.parseInt(usize, v, 10);
+}
+
+test "index: (f) quote-only block regimes, prefixes and suffixes (clz#470)" {
+    const long = try fuzzSources();
+    const sources = long orelse FUZZ_SOURCES;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cov: qb.Coverage = .{};
+    var cases: u64 = 0;
+    var buf: [7 * 64]u8 = undefined;
+    inline for (CLASSIFIERS, 0..) |C, ci| {
+        var prng = std.Random.DefaultPrng.init(0x470);
+        const rng = prng.random();
+        for (0..sources) |i| {
+            const src = qb.generate(rng, &buf, rng.intRangeAtMost(usize, 1, 6));
+            if (ci == 0) {
+                _ = arena.reset(.retain_capacity);
+                const t = try tape.Tape.buildScalar(arena.allocator(), src);
+                cov.add(qb.coverage(src, t));
+            }
+            const cuts = if (long != null) src.len + 1 else 8;
+            for (0..cuts) |j| {
+                const k = if (long != null) j else rng.uintAtMost(usize, src.len);
+                inline for (.{ true, false }) |prefix| {
+                    const cut = if (prefix) src[0..k] else src[k..];
+                    checkReuse(C, &arena, cut) catch |e| {
+                        std.debug.print("(f) seed 0x470 source {d} {s} {d}\n", .{ i, if (prefix) "prefix" else "suffix", k });
+                        return e;
+                    };
+                    cases += 1;
+                }
+            }
+        }
+    }
+    if (long != null) std.debug.print("(f) {d} sources, {d} cases; coverage {any}\n", .{ sources, cases, cov });
+    // The generator keeps reaching every fast-path entry and both exits.
+    if (!cov.complete()) {
+        std.debug.print("(f) coverage {any}\n", .{cov});
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "index: hard token at EOF" {
     const CASES = [_][]const u8{ "-1", "#\"x", "1.5", "##Inf", "\\", "a -1", "x" ** 63 ++ "-1" };
     inline for (CLASSIFIERS) |C| {
@@ -306,7 +371,7 @@ test "index: classifier planes match per-byte class definitions" {
 }
 
 test "index: fallback resume exactly at a block edge after a multi-block jump" {
-    // A regex (hard, scalar-lexed) whose closing `"` sits at byte r-1 for r
+    // A regex whose closing `"` sits at byte r-1 for r
     // at and around each block edge, then a token whose start depends on the
     // carried previous-block planes at bit 0.
     const SUFFIXES = [_][]const u8{ "x", "'a", ":k", "::k", "#{}", "~@x", "1", "-1", "nil" };
@@ -340,6 +405,83 @@ test "index: neon planes equal portable planes for every byte at every lane" {
             const p = ti.Classifier.portable.classify(&block);
             const n = ti.Classifier.neon.classify(&block);
             try testing.expectEqualDeep(p, n);
+        }
+    }
+}
+
+test "index: (c2) seeded number- and dispatch-heavy sources (clz#469)" {
+    // Signs, digits, dots, `#` dispatch bytes and the `readNumber` suffix
+    // letters, dense enough that most atoms are numbers or `#` forms.
+    const ALPHA = "0123456789012345.....----++##########\"\"\"__''??@@/eExXrRNM:abfn \n\\;()";
+    const LENS = [_]usize{ 63, 64, 65, 127, 128, 129 };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    inline for (CLASSIFIERS) |C| {
+        var prng = std.Random.DefaultPrng.init(0x469);
+        const rng = prng.random();
+        var buf: [160]u8 = undefined;
+        for (0..10_000) |i| {
+            const n = if (i % 2 == 0) rng.uintAtMost(usize, 140) else LENS[rng.uintLessThan(usize, LENS.len)];
+            for (buf[0..n]) |*c| c.* = ALPHA[rng.uintLessThan(usize, ALPHA.len)];
+            checkReuse(C, &arena, buf[0..n]) catch |e| {
+                std.debug.print("(c2) seed 0x469 case {d}\n", .{i});
+                return e;
+            };
+        }
+    }
+}
+
+/// Hard zones entered and tokens lexed by the scalar `Lexer` in a
+/// whole-source index build of `src`.
+fn fallbacks(comptime C: type, a: std.mem.Allocator, src: []const u8) !ti.Out.Diag {
+    var out = try ti.Out.initTokens(a, src.len + 2);
+    defer out.deinit(a);
+    const blocks: ti.Blocks = .init(src);
+    _ = try ti.indexRange(C, false, a, &out, &blocks, src, .{}, @intCast(src.len));
+    return out.diag;
+}
+
+test "index: inlined hard kinds never reach the scalar lexer (clz#469)" {
+    // Dispatch forms (on the index, or inline in a hard zone): no lexer token.
+    const INLINE = [_][]const u8{ "#\"re\"", "#\"a\\\"b\"", "#\"open", "##Inf", "##-Inf", "#_(a)", "#_ #_ a b c", "#?(:clj 1)", "#?@(:clj [1])", "#(x)", "#{1}" };
+    // An inline prefix whose symbol the lexer reads: exactly one lexer token.
+    const ONE = [_][]const u8{ "#'a/b", "#'x", "#_x" };
+    // Numbers tagged on the index: no hard zone while inside one block.
+    const MASK = [_][]const u8{ "-1", "+12", "1.5", "-1.5", "12.", "-0.25" };
+    const LEXED = [_][]const u8{ "1/2", "0x1F", "2r101", "1N", "1.5M", "1e5", "-2.5e-3", "1.2.3", "1.e5", "#inst \"x\"", "#:a{}", "''a", ":::a" };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var buf: [128]u8 = undefined;
+    inline for (CLASSIFIERS) |C| {
+        // `fallbacks` runs the classifier: SSSE3 only where the CPU has it.
+        if (runs(C)) {
+            // Every offset from 0 to 70: the form at bits 62, 63 and 0 too.
+            for (0..71) |off| {
+                @memset(buf[0..off], ' ');
+                for (INLINE ++ ONE ++ MASK ++ LEXED, 0..) |form, i| {
+                    @memcpy(buf[off..][0..form.len], form);
+                    @memcpy(buf[off + form.len ..][0..2], " z");
+                    const src = buf[0 .. off + form.len + 2];
+                    _ = arena.reset(.retain_capacity);
+                    try check(C, arena.allocator(), src);
+                    const f = try fallbacks(C, arena.allocator(), src);
+                    const in_block = off + form.len <= 64 or off >= 64;
+                    const ok = if (i < INLINE.len)
+                        f.lexer_fallbacks == 0
+                    else if (i < INLINE.len + ONE.len)
+                        f.lexer_fallbacks == 1
+                    else if (i < INLINE.len + ONE.len + MASK.len)
+                        !in_block or f.hard_zones == 0
+                    else
+                        f.lexer_fallbacks > 0;
+                    if (!ok) {
+                        std.debug.print("{s}: {s} at offset {d}: {d} zones, {d} lexed\n", .{ @typeName(C), form, off, f.hard_zones, f.lexer_fallbacks });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+            // Inside a block, numbers, `##` and regexes are not even hard zones.
+            try testing.expectEqual(ti.Out.Diag{ .hard_zones = 0, .lexer_fallbacks = 0 }, try fallbacks(C, arena.allocator(), "(f -1 +2 3.5 -4.25 6. 0 12 ##Inf ##-Inf #\"a\\\"b\" x)"));
         }
     }
 }

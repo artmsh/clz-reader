@@ -3,24 +3,30 @@
 //! class bit planes instead of one `Lexer.next()` dispatch per token.
 //!
 //! Per block (spec §2): classify into bit planes (bit i = byte i) → resolve
-//! string/regex/char/comment regions over the sparse `"` `\` `;` `\n` events →
+//! string/regex/char/comment regions over the sparse `"` `\` `;` `\n` events
+//! (a prefix xor when a block's only events are `"`, clz#470) →
 //! token start/end bitmaps `S`/`E` and hard-start bitmap `H` → emit starts and
-//! tags (first-byte `TAG_LUT`, +1 for `::`/`~@`, `nil`/`true`/`false` patched
-//! after a prefilter), ends and newlines by bit iteration. Rare hard tokens
-//! (`#…` dispatch, signed/non-plain numbers, `''`, `:::`) go through the
-//! scalar `Lexer` from the lowest `H` bit.
+//! tags (first-byte `TAG_LUT`, +1 for `::`/`~@`/floats; `nil`/`true`/`false`
+//! after a prefilter and `+N`/`-N`/`##…`/`#"…"` patched by `patchTag`), ends
+//! and newlines by bit iteration. Numbers `[+-]?\d+(\.\d*)?` ending inside
+//! their block, `##…` and `#"…"` (its `"` in the block) stay on the index
+//! (clz#469). The rest are hard tokens (other `#…` dispatch, numbers with
+//! `readNumber`'s suffix rules or crossing a block edge, `''`, `:::`): a hard
+//! zone from the lowest `H` bit reads them, the fixed-prefix `#` forms inline
+//! (`inlineToken`) and the rest through the scalar `Lexer`.
 //!
-//! Resume invariant (the fallback's correctness argument): the scalar lexer
-//! runs from a true token start `h` until a token end `r` where
+//! Resume invariant (the fallback's correctness argument): a hard zone reads
+//! from a true token start `h` until a token end `r` where
 //! `!atom(src[r]) or !atom(src[r-1])`. Every mask decision at or after `r`
 //! depends only on bytes `>= r-1`, and at `r` those match a fresh token start,
 //! so the mask path resumes at `r` (dropping starts `< r` and ends `<= r`). If
 //! `r` lies in a later block, the blocks in between contribute newlines only
 //! and the region state resets to none.
 //!
-//! Every token decision has a single owner: the scalar `Lexer` for hard
-//! tokens, and the index rules here (checked exactly against it by
-//! `test/reader_tape_index_test.zig`) for the rest.
+//! Every token decision is the scalar `Lexer`'s: the index rules and
+//! `inlineToken` re-derive a subset of it, and
+//! `test/reader_tape_index_test.zig` checks them exactly against
+//! `Tape.buildScalar`.
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -40,8 +46,12 @@ const BLOCK = 64;
 const M = u64;
 const V = @Vector(BLOCK, u8);
 /// Bytes past a block's end that its processing reads: `bp[64]`/`bp[65]`
-/// (carry-in of the next block) and `kwTag`'s 8-byte load at a start `<= 63`.
+/// (carry-in of the next block), `kwTag`'s 8-byte load at a start `<= 63`
+/// and `patchTag`'s `bp[p+1]`.
 const READ_PAST = 8;
+/// `Out.diag` counts only in tests: two counters per hard zone are measurable
+/// on hard-token-dense input.
+const COUNT_DIAG = builtin.is_test;
 /// Capacity reserved ahead of each emission. `emit`/`emitNewlines` write
 /// whole groups of 8 from the pre-call count `n`: indices `n .. n+63` at
 /// most (up to 7 past the new count, never more than 64 entries); the
@@ -536,7 +546,7 @@ pub fn indexRange(comptime C: type, comptime emit_nl: bool, allocator: Allocator
         var h_bits = blk.hard & above(lo);
         while (h_bits != 0) {
             const h: u32 = @ctz(h_bits);
-            out.emit(bp, base32, s & below(h), e & below(h + 1), blk.plus1, blk.kw_cand);
+            out.emit(bp, base32, s & below(h), e & below(h + 1), blk);
             const r = try hardZone(allocator, out, source, base32 + h);
             try out.reserveTokens(allocator, SLACK);
             // Past a split: the next range resumes at `r`.
@@ -554,7 +564,7 @@ pub fn indexRange(comptime C: type, comptime emit_nl: bool, allocator: Allocator
                     var k = b + 1;
                     while (k < nb and k < nblocks) : (k += 1) {
                         try out.reserveNewlines(allocator, SLACK);
-                        out.emitNewlines(@intCast(k * BLOCK), newlineBits(blocks.ptr(k * BLOCK)));
+                        out.emitNewlines(@intCast(k * BLOCK), byteBits(blocks.ptr(k * BLOCK), '\n'));
                     }
                 }
                 st = .{};
@@ -565,7 +575,7 @@ pub fn indexRange(comptime C: type, comptime emit_nl: bool, allocator: Allocator
                 continue :outer;
             }
         }
-        out.emit(bp, base32, s, e, blk.plus1, blk.kw_cand);
+        out.emit(bp, base32, s, e, blk);
         b += 1;
         lo = 0;
         e_lo = 0;
@@ -664,6 +674,19 @@ const TAG_LUT: [256]u8 = blk: {
 comptime {
     std.debug.assert(tagByte(.keyword) + 1 == tagByte(.auto_keyword));
     std.debug.assert(tagByte(.unquote) + 1 == tagByte(.splice_unquote));
+    std.debug.assert(tagByte(.integer) + 1 == tagByte(.float));
+}
+
+/// Tag of a `patch` start `p` whose first-byte tag is wrong, else null:
+/// `+N`/`-N` → `.integer` (`.float` with `plus1`), `##` → `.float`, `#"` →
+/// `.regex`, and `nil`/`true`/`false` (`kwTag`). Reads `bp[p..p+8]` (within
+/// `READ_PAST`).
+inline fn patchTag(bp: [*]const u8, p: u32, plus1: M) ?TokenTag {
+    return switch (bp[p]) {
+        '+', '-' => @enumFromInt(tagByte(.integer) + @as(u8, @intCast((plus1 >> @intCast(p)) & 1))),
+        '#' => if (bp[p + 1] == '#') .float else .regex,
+        else => kwTag(bp, p),
+    };
 }
 
 const NIL: u64 = std.mem.readInt(u24, "nil", .little);
@@ -693,9 +716,12 @@ pub const RState = struct {
 /// continuation). `comment`: `;` comment bytes (not tokens).
 const Regions = struct { opaque_: M, comment: M };
 
-/// Sequential string/char/comment resolution from bit `p0` over the sparse
-/// events `ev` (`"` | `\` | `;`) and `nl`. O(events) per block.
-inline fn regions(bp: [*]const u8, ev: M, nl: M, p0: u32, st: *RState) Regions {
+/// String/char/comment resolution from bit `p0` over the sparse events `ev`
+/// (`"` | `\` | `;`, of which `quote` are `"`) and `nl`. A block whose
+/// events from `p0` on are all `"`, entered outside a char literal or
+/// comment, resolves branch-free by `quoteRegions` in O(1) (clz#470); any
+/// other block through the sequential event loop in O(events).
+inline fn regions(bp: [*]const u8, ev: M, quote: M, nl: M, p0: u32, st: *RState) Regions {
     var opq: M = 0;
     var cmt: M = 0;
     var p: u32 = p0;
@@ -706,7 +732,10 @@ inline fn regions(bp: [*]const u8, ev: M, nl: M, p0: u32, st: *RState) Regions {
             p = 1;
         }
     }
-    if (st.mode == .none and (ev & above(p)) == 0) return .{ .opaque_ = 0, .comment = 0 };
+    const ev_p = ev & above(p);
+    if ((ev_p & ~quote) == 0 and (st.mode == .none or st.mode == .string)) {
+        return .{ .opaque_ = opq | quoteRegions(ev_p, p, st), .comment = 0 };
+    }
     while (p < 64) {
         switch (st.mode) {
             .none => {
@@ -777,6 +806,27 @@ inline fn regions(bp: [*]const u8, ev: M, nl: M, p0: u32, st: *RState) Regions {
     return .{ .opaque_ = opq, .comment = cmt };
 }
 
+/// String bytes of a block from bit `p` whose only events are the quotes `q`
+/// (all `>= p`), entered in mode `.none` or `.string`; leaves `st.mode` as
+/// the mode after the block. Between consecutive quotes the mode alternates,
+/// so a byte is opaque iff an odd number of quotes precede it in the block
+/// (exclusive prefix xor), flipped by a string open at `p`: the closing `"`
+/// is opaque, the opening one is not. Bits below `p` stay clear, as in the
+/// event loop. O(1): six shift-xor steps and a popcount, no branch.
+inline fn quoteRegions(q: M, p: u32, st: *RState) M {
+    const open: M = @intFromBool(st.mode == .string);
+    st.mode = if ((open ^ @popCount(q)) & 1 != 0) .string else .none;
+    return ((prefixXor(q) << 1) ^ (0 -% open)) & above(p);
+}
+
+/// Bit i of the result is the xor of bits `0..i` of `x` (carry-less
+/// multiply by all-ones). O(1): log2(64) shift-xor steps.
+inline fn prefixXor(x: M) M {
+    var y = x;
+    inline for (.{ 1, 2, 4, 8, 16, 32 }) |k| y ^= y << k;
+    return y;
+}
+
 /// Planes of the previous block carried into the next (bits 62/63 used).
 const Prev = struct {
     sym_colon: M = 0,
@@ -790,9 +840,11 @@ const Prev = struct {
 };
 
 /// One block's index. `starts`/`ends`: the k-th start pairs with the k-th
-/// end. `hard`: starts owned by the scalar lexer. `plus1`: `::`/`~@` starts
-/// (tag + 1). `kw_cand`: `nil`/`true`/`false` prefilter hits.
-const BlockIndex = struct { starts: M, ends: M, hard: M, plus1: M, nl: M, kw_cand: M };
+/// end. `hard`: starts owned by the hard zones. `plus1`: `::`/`~@` and float
+/// starts (tag + 1). `patch`: starts whose first-byte tag may be wrong
+/// (`patchTag`): `nil`/`true`/`false` prefilter hits, signed numbers, `##`,
+/// `#"` (set bits that are no start are never emitted).
+const BlockIndex = struct { starts: M, ends: M, hard: M, plus1: M, nl: M, patch: M };
 
 /// Index of the block at `bp` (`bp[0..64+READ_PAST]` readable), bits below
 /// `valid`'s set bits only: no start, end or hard start at or past a range
@@ -827,51 +879,90 @@ inline fn index(comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RStat
     const n_colon2 = (r.colon >> 2) | flag(n1 == ':', 62) | flag(n2 == ':', 63);
     const n_apos = (r.apos >> 1) | flag(n1 == '\'', 63);
     const n_at = (r.at >> 1) | flag(n1 == '@', 63);
-    // Hard: `#` at an atom start, `+`/`-` before a digit, `''`, `:::`.
-    var hard = (atom_start & (r.hash | (r.plus_minus & n_digit))) | (qs0 & n_apos) | (colon_start & n_colon & n_colon2);
-    const plus1 = (r.tilde & n_at) | (colon_start & n_colon);
+    const hash_start = atom_start & r.hash;
+    var sym_float: M = 0;
+    var regex: M = 0;
+    if (hash_start != 0) {
+        // `##Inf`: the atom is the lexer's token (`##` + symbol chars),
+        // `.float`.
+        sym_float = hash_start & ((r.hash >> 1) | flag(n1 == '#', 63));
+        // `#"` with the `"` in this block and range (so never bit 63: that
+        // `#` stays hard): the `"` opens a string region and continues the
+        // `#`'s token, `.regex`. (Bits of a `#` inside a region or comment
+        // are inert: it is no start, its `"` no token or already a
+        // continuation.)
+        regex = hash_start & (r.quote >> 1) & (valid >> 1);
+    }
+    const sign_num = atom_start & r.plus_minus & n_digit;
+    // Hard: other `#` dispatch at an atom start, `''`, `:::`; numbers below.
+    var hard = (hash_start & ~sym_float & ~regex) | (qs0 & n_apos) | (colon_start & n_colon & n_colon2);
 
     const ev = (r.quote | r.bslash | r.semi) & valid;
-    const rg = regions(bp, ev, r.nl, p0, st);
+    const rg = regions(bp, ev, r.quote, r.nl, p0, st);
     const opq = rg.opaque_ & valid;
     const cmt = rg.comment;
+    const live = ~opq & ~cmt;
 
-    const num = atom_start & r.digit;
+    // Numbers stay on the index as `[+-]?\d+(\.\d*)?` ending inside the
+    // block (`readNumber` without its suffix rules); otherwise the start is
+    // hard. `float` marks the ones with a `.`.
+    const num = atom_start & (r.digit | sign_num);
+    var float: M = 0;
     if (num != 0) {
-        // Digit-start atoms stay on the index only as plain integers that end
-        // inside the block; otherwise their start is hard.
         const t = atom_cont +% (num << 1);
         const num_cont = atom_cont & ~t;
-        var bad = num_cont & ~r.digit;
-        while (bad != 0) {
-            const x: u32 = @ctz(bad);
-            hard |= bit(63 - @as(u32, @clz(num & below(x))));
-            bad &= bad - 1;
+        const bad = num_cont & ~r.digit;
+        if (bad != 0) {
+            // A carry entering at bit p runs up through the digit
+            // continuations and lands on the first non-digit at or after p
+            // (`bad` and `dc` are disjoint): in `bad` iff inside the atom.
+            const dc = num_cont & r.digit;
+            const first = (dc +% (num << 1)) & bad;
+            const dot = first & byteBits(bp, '.');
+            // A number's first non-digit inside the atom is a `.` (a float)
+            // or ends the lexer's token there (hard), as does any non-digit
+            // after that `.`.
+            const second = (dc +% (dot << 1)) & bad;
+            const hard_num = ownerStarts(num_cont, (first & ~dot) | second);
+            hard |= hard_num;
+            float = ownerStarts(num_cont, dot) & ~hard_num;
         }
         if (((num_cont | num) >> 63) & 1 != 0 and isSym(n1)) {
             hard |= bit(63 - @as(u32, @clz(num)));
         }
     }
-    const live = ~opq & ~cmt;
     hard &= live & valid;
+    // `.float` = `.integer` + 1: a float start adds 1 to its start tag.
+    const plus1 = (r.tilde & n_at) | (colon_start & n_colon) | float;
 
     const tok = (~r.ws | opq) & ~cmt & valid;
-    const cont = (cont_out & live) | opq;
+    const cont = (cont_out & live) | opq | (regex << 1);
     const starts = tok & ~cont;
     // Past `valid` no end: the end at `hi` of a token open there is the next
     // range's (at EOF, `finishEof` emits it).
     const ends = ((tok << 1) | last_t.*) & (starts | ~tok) & valid;
     last_t.* = tok >> 63;
     const n1_ira = n1 == 'i' or n1 == 'r' or n1 == 'a';
-    const kw_cand = starts & r.ntf & ((r.ira >> 1) | flag(n1_ira, 63));
-    return .{ .starts = starts, .ends = ends, .hard = hard, .plus1 = plus1, .nl = r.nl, .kw_cand = kw_cand };
+    const kw_cand = r.ntf & ((r.ira >> 1) | flag(n1_ira, 63));
+    return .{ .starts = starts, .ends = ends, .hard = hard, .plus1 = plus1, .nl = r.nl, .patch = kw_cand | sign_num | sym_float | regex };
 }
 
-/// Newline bits of the block at `bp`, for blocks skipped by the fallback.
-fn newlineBits(bp: [*]const u8) M {
+/// The start bit of each number holding a bit of `x` (at most one per number;
+/// `x` within `num_cont`): bit-reversed, a carry from the `x` bit runs through
+/// the continuation bits and lands on the start, the first bit outside them.
+/// O(1).
+inline fn ownerStarts(num_cont: M, x: M) M {
+    const p = @bitReverse(num_cont);
+    return @bitReverse((p +% @bitReverse(x)) & ~p);
+}
+
+/// Bits of the bytes `c` in the block at `bp`: newlines of blocks skipped by
+/// the fallback, and `.` in blocks with a number to check (a plane would cost
+/// every block).
+inline fn byteBits(bp: [*]const u8, comptime c: u8) M {
     const v: V = bp[0..BLOCK].*;
     // lane 0 = LSB (little-endian; asserted at file scope).
-    return @bitCast(v == @as(V, @splat('\n')));
+    return @bitCast(v == @as(V, @splat(c)));
 }
 
 /// Output columns. `toks.len` counts starts/tags; `ne` counts ends (they
@@ -881,6 +972,12 @@ pub const Out = struct {
     ne: usize = 0,
     nls: []u32,
     nn: usize = 0,
+    /// Hard zones entered and tokens they left to the scalar `Lexer`
+    /// (clz#469's fallback count), counted in test builds only
+    /// (`COUNT_DIAG`). Whole-source builds only; per range in `par_tape`.
+    diag: Diag = .{},
+
+    pub const Diag = struct { hard_zones: u32 = 0, lexer_fallbacks: u32 = 0 };
 
     /// Pre-sized like `buildScalar` (one token per two bytes, one newline
     /// per 32) plus the `SLACK` every emission reserves, so a small source
@@ -913,9 +1010,11 @@ pub const Out = struct {
     }
 
     /// Emits starts+tags of `starts` and ends of `ends` (block at `bp`, file
-    /// offset `base`). Writes in groups of 8, up to 7 past the counts, into
-    /// the `SLACK` reserved before each call. O(bits) per call.
-    inline fn emit(self: *Out, bp: [*]const u8, base: u32, starts: M, ends: M, plus1: M, kw_cand: M) void {
+    /// offset `base`; tag masks from `blk`). Writes in groups of 8, up to 7
+    /// past the counts, into the `SLACK` reserved before each call. O(bits)
+    /// per call.
+    inline fn emit(self: *Out, bp: [*]const u8, base: u32, starts: M, ends: M, blk: BlockIndex) void {
+        const plus1 = blk.plus1;
         const ns = self.toks.len;
         const cs: usize = @popCount(starts);
         var s = starts;
@@ -934,10 +1033,10 @@ pub const Out = struct {
             k += 8;
             if (k >= ns + cs) break;
         }
-        var c = starts & kw_cand;
+        var c = starts & blk.patch;
         while (c != 0) : (c &= c - 1) {
             const p: u32 = @ctz(c);
-            if (kwTag(bp, p)) |t| self.toks.tags[ns + @popCount(starts & below(p))] = t;
+            if (patchTag(bp, p, plus1)) |t| self.toks.tags[ns + @popCount(starts & below(p))] = t;
         }
         self.toks.len += cs;
 
@@ -979,38 +1078,72 @@ pub const Out = struct {
     }
 };
 
-/// Emits the tokens from hard start `h` with the scalar `Lexer` until the
-/// resume rule holds (see module doc); returns the resume offset `r`.
-/// `#(`/`#{` are emitted inline (`r = h + 2`).
+/// Emits the tokens from hard start `h` until the resume rule holds (see
+/// module doc); returns the resume offset `r`. Each token is `inlineToken`'s
+/// or, failing that, the scalar `Lexer`'s.
 fn hardZone(allocator: Allocator, out: *Out, source: []const u8, h: u32) Allocator.Error!u32 {
     @branchHint(.unlikely);
-    if (source[h] == '#' and h + 1 < source.len and (source[h + 1] == '(' or source[h + 1] == '{')) {
-        try out.reserveTokens(allocator, 1);
-        out.toks.tags[out.toks.len] = if (source[h + 1] == '(') .hash_fn else .hash_set;
-        out.toks.starts[out.toks.len] = h;
-        out.toks.ends[out.ne] = h + 2;
-        out.toks.len += 1;
-        out.ne += 1;
-        return h + 2;
-    }
+    if (COUNT_DIAG) out.diag.hard_zones += 1;
     var lx = lexer.Lexer.init(source);
-    lx.pos = h;
+    var p = h;
     while (true) {
         try out.reserveTokens(allocator, 1);
-        const start = lx.pos;
-        const tok = lx.next();
-        // `h`, and every later `r` the loop continues from, is a true token
+        // `h`, and every later `p` the loop continues from, is a true token
         // start: no whitespace or comment is skipped.
-        std.debug.assert(lx.tok_start == start);
-        std.debug.assert(tok.tag != .eof);
-        out.toks.tags[out.toks.len] = tok.tag;
-        out.toks.starts[out.toks.len] = lx.tok_start;
-        out.toks.ends[out.ne] = lx.pos;
+        const t = (if (source[p] == '#') inlineToken(&lx, p) else null) orelse lexed: {
+            lx.pos = p;
+            const tok = lx.next();
+            if (COUNT_DIAG) out.diag.lexer_fallbacks += 1;
+            std.debug.assert(lx.tok_start == p);
+            std.debug.assert(tok.tag != .eof);
+            break :lexed Inline{ .tag = tok.tag, .end = lx.pos };
+        };
+        out.toks.tags[out.toks.len] = t.tag;
+        out.toks.starts[out.toks.len] = p;
+        out.toks.ends[out.ne] = t.end;
         out.toks.len += 1;
         out.ne += 1;
-        const r = lx.pos;
-        if (r >= source.len or !isAtom(source[r]) or !isAtom(source[r - 1])) return r;
+        p = t.end;
+        if (p >= source.len or !isAtom(source[p]) or !isAtom(source[p - 1])) return p;
     }
+}
+
+const Inline = struct { tag: TokenTag, end: u32 };
+
+/// The token `Lexer.next` reads at a `#` token start `p`, for the
+/// fixed-prefix dispatch forms (clz#469): `#(` `#{` `#_` `#'` `#?` `#?@` `##…`
+/// `#"…"`.
+/// Null for everything else, which the scalar `Lexer` reads (one copy of
+/// `readNumber`/`readSymbol`). `lx` is the zone's lexer over the source (its
+/// `pos` is scratch). Guarded by the differential against
+/// `Tape.buildScalar`. O(token length).
+fn inlineToken(lx: *lexer.Lexer, p: u32) ?Inline {
+    const source = lx.source;
+    if (p + 1 >= source.len) return null;
+    return switch (source[p + 1]) {
+        '(' => .{ .tag = .hash_fn, .end = p + 2 },
+        '{' => .{ .tag = .hash_set, .end = p + 2 },
+        '_' => .{ .tag = .hash_discard, .end = p + 2 },
+        '\'' => .{ .tag = .var_quote, .end = p + 2 },
+        '?' => if (p + 2 < source.len and source[p + 2] == '@')
+            .{ .tag = .hash_cond_splice, .end = p + 3 }
+        else
+            .{ .tag = .hash_cond, .end = p + 2 },
+        '#' => .{ .tag = .float, .end = symbolEnd(source, p + 2) },
+        '"' => regex: {
+            lx.pos = p + 2;
+            const tok = lx.readStringAs(.regex, p + 1);
+            break :regex .{ .tag = tok.tag, .end = lx.pos };
+        },
+        else => null,
+    };
+}
+
+/// End of the symbol-char run from `i`. O(run length).
+fn symbolEnd(source: []const u8, i: u32) u32 {
+    var e = i;
+    while (e < source.len and isSym(source[e])) e += 1;
+    return e;
 }
 
 /// Block byte pointers with `ptr(base)[0 .. 64 + READ_PAST]` readable without

@@ -9,6 +9,7 @@ const Tape = clz.tape.Tape;
 const pt = clz.par_tape;
 const WorkPool = clz.work_pool.WorkPool;
 const o = @import("reader_grammar_oracle_lib.zig");
+const qb = @import("reader_quote_blocks_lib.zig");
 
 /// A range per ~64 bytes, split at any valid newline (not only `\n(`).
 const SMALL: pt.Tuning = .{ .min_bytes = 0, .min_range = 64, .ranges = 0xFFFF, .prefer_paren = false };
@@ -111,9 +112,13 @@ test "par_tape: every corpus file, small ranges and a split at every newline" {
 const adversarial = [_][]const u8{
     // a docstring with `\n(` lines spanning splits
     "(defn f\n  \"doc\n(not code)\n(still doc\"\n  [x] x)\n(g)\n",
-    // a regex spanning splits: the hard zone runs past them
+    // a regex spanning splits: a string region, resumed like a string
     "(re-find #\"a\n(b\n(c\" s)\n(d)\n",
     "#\"x\n\n\n\"\n(y)\n",
+    // the same with its `#` at bit 63: a hard zone runs past the splits
+    (" " ** 63) ++ "#\"a\n(b\n(c\" s)\n(d)\n",
+    // a range starting at bit 63 with a regex hard zone
+    (" " ** 62) ++ "\n#\"s\n\n\"\n(b)\n",
     // `\` + newline: a character literal (not a split)
     "(a \\\n)\n(b)\n",
     "\\\n(x)\n",
@@ -139,6 +144,8 @@ const adversarial = [_][]const u8{
     "abc\ndef\n:k\n::k\n~@x\n12\n-1\nnil\ntrue\nfalse\n",
     // a hard zone ending right at a newline
     "#{}\n#(x)\n#'v\n##Inf\n",
+    // forms the index reads inline (clz#469), next to splits
+    "#_\n-1\n+2\n1.5\n-3.\n#'a/b\n#?@(:clj\n[1])\n##-Inf\n#_ #_ a b\nc\n",
     // CR LF line ends
     "(a)\r\n\"b\r\n\"\r\n(c)\r\n",
 };
@@ -158,10 +165,14 @@ test "par_tape: adversarial splits inside strings, regexes, chars and hard zones
     defer pool.destroy(testing.allocator);
     var t: Tally = .{};
     for (adversarial) |src| t.add(try check(a, pool, src, EVERY));
-    // Long zones spanning many ranges: a resume cascade (string) and a hard
-    // zone passing through whole ranges (regex).
+    // Long zones spanning many ranges: resume cascades (a string, a regex)
+    // and a hard zone passing through whole ranges (a regex whose `#` is at
+    // bit 63), at both split densities.
     t.add(try check(a, pool, try repeat(a, &.{ "\"", try repeat(a, &.{"(a)\n"}, 3000), "\"\n(b)\n" }, 1), SMALL));
     t.add(try check(a, pool, try repeat(a, &.{ "#\"", try repeat(a, &.{"x\n"}, 3000), "\"\n(z)\n" }, 1), SMALL));
+    const edge_regex = try repeat(a, &.{ " " ** 63 ++ "#\"", try repeat(a, &.{"x\n"}, 3000), "\"\n(z)\n" }, 1);
+    t.add(try check(a, pool, edge_regex, SMALL));
+    t.add(try check(a, pool, edge_regex, EVERY));
     // Dense tokens (1 per byte) overflow the speculative slab: redone.
     t.add(try check(a, pool, try repeat(a, &.{"()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()\n"}, 400), SMALL));
     // Many adversarial sources back to back, at both split densities.
@@ -182,9 +193,15 @@ test "par_tape: after a resumed range, clean splits keep their speculative range
     try testing.expectEqual(@as(u32, 7), s.ranges); // no split after the last newline
     try testing.expectEqual(@as(u32, 1), s.resumed);
     try testing.expectEqual(@as(u32, 0), s.redone);
-    // Same after a regex hard zone spanning two splits: two ranges resumed.
+    // Same after a regex (a string region) spanning two splits: two ranges
+    // resumed.
     const r = try check(testing.allocator, pool, "(a)\n#\"s\n\n\"\n(b)\n(c)\n(d)\n", EVERY);
     try testing.expectEqual(@as(u32, 2), r.resumed);
+    // And after a regex hard zone (`#` at bit 63) running past two splits:
+    // the first resumed range is passed through, the second relexed.
+    const z = try check(testing.allocator, pool, " " ** 63 ++ "#\"s\n\n\"\n(b)\n(c)\n(d)\n", EVERY);
+    try testing.expectEqual(@as(u32, 2), z.resumed);
+    try testing.expectEqual(@as(u32, 0), z.redone);
 }
 
 test "par_tape: seeded random sources, a split at every newline" {
@@ -206,6 +223,36 @@ test "par_tape: seeded random sources, a split at every newline" {
         t.add(try check(a, pool, buf, .{ .min_bytes = 0, .min_range = 1, .ranges = 0xFFFF, .prefer_paren = true }));
     }
     try testing.expect(t.resumed > 100);
+}
+
+test "par_tape: quote-only block regimes, a split at every newline (clz#470)" {
+    // Ranges ending and resuming mid-block, inside and outside strings, over
+    // blocks resolved by the prefix xor. `CLZ_FUZZ_470=N` runs N sources.
+    const long: ?usize = blk: {
+        const v = clz.compat.getenvOwned(testing.allocator, "CLZ_FUZZ_470") catch |e| switch (e) {
+            error.EnvironmentVariableNotFound => break :blk null,
+            else => return e,
+        };
+        defer testing.allocator.free(v);
+        break :blk try std.fmt.parseInt(usize, v, 10);
+    };
+    const n = long orelse 400;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const pool = try WorkPool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    var prng = std.Random.DefaultPrng.init(0x470);
+    const rng = prng.random();
+    var buf: [7 * 64]u8 = undefined;
+    var t: Tally = .{};
+    for (0..n) |_| {
+        _ = arena.reset(.retain_capacity);
+        const src = qb.generate(rng, &buf, rng.intRangeAtMost(usize, 1, 6));
+        t.add(try check(arena.allocator(), pool, src, EVERY));
+        t.add(try check(arena.allocator(), pool, src, SMALL));
+    }
+    if (long != null) std.debug.print("par_tape (clz#470): {d} sources, {d} builds, {d} ranges, {d} resumed, {d} redone\n", .{ n, t.builds, t.ranges, t.resumed, t.redone });
+    try testing.expect(t.resumed > n / 4);
 }
 
 test "par_tape: fallback reasons" {
