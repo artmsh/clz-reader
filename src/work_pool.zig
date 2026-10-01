@@ -124,8 +124,16 @@ pub const WorkPool = struct {
     }
 
     /// Joins all workers and frees the pool. The pool must not be held.
+    ///
+    /// Ordering contract: the owner joins every thread that can `tryAcquire`
+    /// before calling this — `session.destroy` joins socket handlers, async
+    /// threads and future workers first (clz#491). A holder here means that
+    /// contract broke and the holder would use freed memory, so this checks in
+    /// every build mode (a `std.debug.assert` is UB in ReleaseFast/Small; the
+    /// `dist` targets ship ReleaseSmall). It deliberately does not wait for the
+    /// holder: that thread would still outlive the session arena.
     pub fn destroy(self: *WorkPool, allocator: Allocator) void {
-        std.debug.assert(!self.in_use.load(.monotonic));
+        if (self.in_use.load(.acquire)) @panic("WorkPool.destroy: pool is still held by a live thread");
         self.stopAndJoin(self.threads);
         allocator.free(self.threads);
         allocator.destroy(self);
