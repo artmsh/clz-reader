@@ -1,0 +1,367 @@
+//! `form_tracker` (clz#480): bracket status for REPL continuation and
+//! `clz/bracket-state`, top-level boundaries for `(read)` / `read-string`.
+//! The cases of the byte scanners it replaced (`bracket_check`,
+//! `form_boundary`) are kept as expected values; where the token-level answer
+//! differs on purpose, the case says so.
+const std = @import("std");
+const testing = std.testing;
+const clz = @import("clz");
+const ft = clz.form_tracker;
+const Tape = clz.tape.Tape;
+const session = clz.session;
+const helpers = @import("test_helpers.zig");
+const o = @import("reader_grammar_oracle_lib.zig");
+
+const S = ft.Status;
+
+fn status(src: []const u8) !S {
+    return ft.bracketStatus(testing.allocator, src);
+}
+
+fn expectStatus(want: S, src: []const u8) !void {
+    try testing.expectEqual(want, try status(src));
+}
+
+// --- balanced ---
+
+test "balanced" {
+    for ([_][]const u8{
+        "",                            "()",                           "[]",
+        "{}",                          "([{}])",                       "(let [x 1] x)",
+        "\"(hello)\"",                 "(str \"[1 2 3]\")",            "; (this is a comment\n()",
+        "(defn foo\n  [x]\n  x)",      "(println \"say \\\"hi\\\"\")", "(+ 1 2) ; adds",
+        "                    (+ 1 2)", "#{1 #(+ % 1)}",                "(re-find #\"\\(\" s)",
+        "#?(:clj [1] :cljs {})",       "#_ (a) b",                     "(a ; )\n)",
+    }) |s| try expectStatus(.balanced, s);
+}
+
+// --- incomplete: offset of the innermost unclosed opener / string ---
+
+test "incomplete" {
+    try expectStatus(.{ .incomplete = 0 }, "(");
+    try expectStatus(.{ .incomplete = 5 }, "(let [x");
+    try expectStatus(.{ .incomplete = 18 }, "(defn foo\n  [x]\n  (+ x");
+    try expectStatus(.{ .incomplete = 0 }, "{:a 1");
+    try expectStatus(.{ .incomplete = 20 }, "                    (+ 1 2");
+    try expectStatus(.{ .incomplete = 5 }, "(str \"abc");
+    try expectStatus(.{ .incomplete = 3 }, "(a #(b");
+}
+
+// --- invalid: both bracket offsets ---
+
+test "invalid" {
+    try expectStatus(.{ .invalid = .{ .closer = 0, .opener = null } }, ")");
+    try expectStatus(.{ .invalid = .{ .closer = 6, .opener = 0 } }, "(+ 1 2]");
+    try expectStatus(.{ .invalid = .{ .closer = 4, .opener = 0 } }, "[1 2}");
+    try expectStatus(.{ .invalid = .{ .closer = 1, .opener = 0 } }, "(]");
+    try expectStatus(.{ .invalid = .{ .closer = 4, .opener = 1 } }, "[#{1)]");
+    // The first error wins; later closers do not move it.
+    try expectStatus(.{ .invalid = .{ .closer = 3, .opener = null } }, "() ) (]");
+}
+
+// --- intentional changes vs. the byte scanner (clz#480) ---
+
+test "char literals are tokens, not brackets/quotes/comments (was mis-tracked)" {
+    try expectStatus(.balanced, "(\\()");
+    try expectStatus(.balanced, "[\\] \\[ \\{ \\}]");
+    try expectStatus(.balanced, "(str \\\")"); // was incomplete: `"` opened a string
+    try expectStatus(.balanced, "(list \\; 1)"); // was incomplete: `;` opened a comment
+    try expectStatus(.{ .incomplete = 0 }, "(\\)");
+}
+
+test "an unterminated string at depth 0 is incomplete (was balanced)" {
+    try expectStatus(.{ .incomplete = 0 }, "\"abc");
+    try expectStatus(.{ .incomplete = 2 }, "1 #\"(");
+    try expectStatus(.{ .incomplete = 0 }, "\"a\\\"");
+}
+
+test "nesting is unbounded (was invalid past 64)" {
+    const a = testing.allocator;
+    const n = 100_000;
+    const deep = try a.alloc(u8, 2 * n);
+    defer a.free(deep);
+    @memset(deep[0..n], '(');
+    @memset(deep[n..], ')');
+    try testing.expectEqual(S{ .incomplete = n - 1 }, try ft.bracketStatus(a, deep[0..n]));
+    try testing.expectEqual(S.balanced, try ft.bracketStatus(a, deep));
+}
+
+test "not affected: lone `\\` or `#`, and non-ASCII bytes outside strings" {
+    try expectStatus(.balanced, "\\");
+    try expectStatus(.balanced, "#");
+    try expectStatus(.balanced, "(def \xcf\x80 3)");
+}
+
+// --- incremental == one-shot ---
+
+/// Two-chunk feed at every split, byte by byte, and line by line all end in
+/// the one-shot status.
+fn expectIncremental(src: []const u8) !void {
+    const a = testing.allocator;
+    const want = try ft.bracketStatus(a, src);
+    for (0..src.len + 1) |k| {
+        var t: ft.FormTracker = .{};
+        defer t.deinit(a);
+        _ = try t.feed(a, src[0..k]);
+        try testing.expectEqual(want, (try t.feed(a, src)).status);
+    }
+    {
+        var t: ft.FormTracker = .{};
+        defer t.deinit(a);
+        for (1..src.len + 1) |k| {
+            const got = (try t.feed(a, src[0..k])).status;
+            try testing.expectEqual(try ft.bracketStatus(a, src[0..k]), got);
+        }
+    }
+    {
+        var t: ft.FormTracker = .{};
+        defer t.deinit(a);
+        var got: S = (try t.feed(a, src[0..0])).status;
+        var end: usize = 0;
+        while (end < src.len) {
+            end = if (std.mem.indexOfScalarPos(u8, src, end, '\n')) |nl| nl + 1 else src.len;
+            got = (try t.feed(a, src[0..end])).status;
+        }
+        try testing.expectEqual(want, got);
+    }
+}
+
+test "incremental matches one-shot at every split" {
+    for ([_][]const u8{
+        "(defn foo\n  [x]\n  (+ x 1))",
+        "(println \"say \\\"hi\\\" (not a paren)\")",
+        "; (this is a comment\n(+ 1 2) ; trailing\n",
+        "(defn foo\n  [x]\n  (+ x",
+        "(+ 1 2]",
+        ")",
+        // Splits inside `#?@`, `~@`, `1e+5`, `#(`, `\(`, a regex.
+        "[#?@(:clj [1e+5 ~@x]) #(f \\() #\"\\(\"]",
+        // An escape at a line end: `\"` and `\\` then the closing quote.
+        "(str \"a\\\n\" \"b\\\\\n\")",
+        // A comment open at a chunk end.
+        "(a ; ( [ {\n b)",
+    }) |s| try expectIncremental(s);
+}
+
+test "a dangling escape at a feed boundary escapes the next byte" {
+    const a = testing.allocator;
+    var t: ft.FormTracker = .{};
+    defer t.deinit(a);
+    const src = "(\"a\\\")\" b)";
+    try testing.expectEqual(S{ .incomplete = 1 }, (try t.feed(a, src[0..4])).status); // `("a\`
+    try testing.expectEqual(S{ .incomplete = 1 }, (try t.feed(a, src[0..6])).status); // `\"` and `)` in the string
+    try testing.expectEqual(S{ .incomplete = 0 }, (try t.feed(a, src[0..7])).status); // closed
+    try testing.expectEqual(S.balanced, (try t.feed(a, src)).status);
+}
+
+test "invalid is sticky across feeds" {
+    const a = testing.allocator;
+    var t: ft.FormTracker = .{};
+    defer t.deinit(a);
+    const m: S = .{ .invalid = .{ .closer = 1, .opener = 0 } };
+    try testing.expectEqual(m, (try t.feed(a, "(]")).status);
+    try testing.expectEqual(m, (try t.feed(a, "(](+ 1 2)")).status);
+    t.reset();
+    try testing.expectEqual(S.balanced, (try t.feed(a, "()")).status);
+}
+
+// clz#143: a REPL feeding a large form line by line must not rescan it per
+// line. Feeding the tracker the growing buffer is O(new line); recomputing
+// the one-shot status per line is O(form) per line.
+test "incremental feed avoids O(n^2) rescanning on a large multi-line form" {
+    const a = testing.allocator;
+    const line = "some harmless padding content, no brackets or quotes here\n";
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+    try buf.append(a, '(');
+    for (0..3000) |_| try buf.appendSlice(a, line);
+    const full = buf.items;
+
+    const naive_start = clz.compat.nanoTimestamp();
+    var end: usize = 1;
+    while (end < full.len) : (end = @min(end + line.len, full.len)) {
+        _ = try ft.bracketStatus(a, full[0..end]);
+    }
+    const naive_ns = clz.compat.nanoTimestamp() - naive_start;
+
+    const incr_start = clz.compat.nanoTimestamp();
+    var t: ft.FormTracker = .{};
+    defer t.deinit(a);
+    var last: S = .balanced;
+    end = 1;
+    while (end < full.len) : (end = @min(end + line.len, full.len)) {
+        last = (try t.feed(a, full[0..end])).status;
+    }
+    last = (try t.feed(a, full)).status;
+    const incr_ns = clz.compat.nanoTimestamp() - incr_start;
+
+    try testing.expectEqual(S{ .incomplete = 0 }, last);
+    try testing.expect(incr_ns * 5 < naive_ns);
+    try testing.expect(incr_ns < 50 * std.time.ns_per_ms);
+}
+
+// --- derived from the tape + bracket-pair table ---
+
+/// `pairs.build(Tape.build(src)).balanced` iff the tracker saw no bracket
+/// error and left nothing open.
+fn expectPairsAgree(a: std.mem.Allocator, src: []const u8) !void {
+    var tape = try Tape.build(a, src);
+    defer tape.deinit(a);
+    var pt = try clz.pairs.build(a, tape);
+    defer pt.deinit(a);
+    var t: ft.FormTracker = .{};
+    defer t.deinit(a);
+    const st = (try t.feed(a, src)).status;
+    try testing.expectEqual(pt.balanced, st != .invalid and t.open.items.len == 0);
+}
+
+fn pairsCorpusCb(_: void, a: std.mem.Allocator, _: []const u8, src: []const u8) anyerror!void {
+    try expectPairsAgree(a, src);
+}
+
+test "agrees with Tape + PairTable (corpus and seeded random)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try o.walkCorpusWith(a, "src/clj", {}, pairsCorpusCb);
+    var prng = std.Random.DefaultPrng.init(0x480);
+    const r = prng.random();
+    const alpha = "()[]{}\"\\;#?_@'~^`:e+-1a \n,x\xcf";
+    var buf: [32]u8 = undefined;
+    for (0..20_000) |_| {
+        const len = r.uintLessThan(usize, buf.len);
+        for (buf[0..len]) |*c| c.* = alpha[r.uintLessThan(usize, alpha.len)];
+        try expectPairsAgree(a, buf[0..len]);
+    }
+}
+
+// --- boundaries (`(read)` feeds one byte at a time) ---
+
+/// Byte indices at whose arrival `boundary` fired.
+fn hits(a: std.mem.Allocator, src: []const u8) ![]usize {
+    var out: std.ArrayListUnmanaged(usize) = .empty;
+    var t: ft.FormTracker = .{};
+    defer t.deinit(a);
+    for (0..src.len) |i| {
+        if ((try t.feed(a, src[0 .. i + 1])).boundary) try out.append(a, i);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn expectHits(src: []const u8, want: []const usize) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualSlices(usize, want, try hits(arena.allocator(), src));
+}
+
+test "boundary: depth-0 datums" {
+    try expectHits("abc ", &.{3}); // the delimiter after an atom
+    try expectHits("(a b)", &.{4}); // the closer that reaches depth 0
+    try expectHits("\"x)\" ", &.{3}); // the closing quote
+    try expectHits("[\\) ;)\n]", &.{7}); // `\)` and the comment are not brackets
+    try expectHits("x(", &.{1}); // an opener ends the atom
+    try expectHits(":a :b", &.{2}); // `:b` is still open
+    try expectHits(")", &.{0}); // a bracket error
+    try expectHits("[(a]", &.{3}); // nested: at the bad closer
+}
+
+test "boundary: prefixes wait for their form" {
+    try expectHits("'^:m0 ^:m1 x ", &.{ 5, 10, 12 }); // one candidate per atom, not per prefix
+    try expectHits("#_ 1 2 ", &.{ 4, 6 });
+    // Dispatch prefixes and the token after one can be rejected early.
+    try expectHits("#?(:clj 1)", &.{ 2, 9 });
+    try expectHits("#:x @", &.{ 3, 4 });
+}
+
+test "boundary: never inside an atom a parse would take as complete" {
+    // `#_1a` + `b`: `1` became final at `a`, but `a` is still open.
+    try expectHits("#_1ab ", &.{5});
+    // `1e` may still become `1e5`.
+    try expectHits("1e5 ", &.{3});
+    try expectHits("1e+5 ", &.{4});
+}
+
+test "boundary: a non-ASCII run outside a string is one token" {
+    // `€` is three `.err` bytes: no parse attempt inside the sequence.
+    try expectHits("\xe2\x82\xac (+ 1 2)", &.{ 3, 10 });
+    try expectHits("\xf0\x9f\x98\x80 x ", &.{ 4, 6 });
+    try expectHits("a\xe2\x82\xac ", &.{ 1, 4 });
+}
+
+/// `head ++ fill * k ++ tail`.
+fn shape(a: std.mem.Allocator, head: []const u8, fill: []const u8, k: usize, tail: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    try out.appendSlice(a, head);
+    for (0..k) |_| try out.appendSlice(a, fill);
+    try out.appendSlice(a, tail);
+    return out.toOwnedSlice(a);
+}
+
+test "feeding byte by byte scans each byte O(1) times, for every long token shape" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Shape = struct { head: []const u8, fill: []const u8, tail: []const u8 };
+    const shapes = [_]Shape{
+        .{ .head = "", .fill = "a", .tail = " " }, // symbol
+        .{ .head = ":", .fill = "a", .tail = " " }, // keyword
+        .{ .head = "-", .fill = "a", .tail = " " }, // symbol after a sign
+        .{ .head = "\\a", .fill = "b", .tail = " " }, // char literal
+        .{ .head = "#", .fill = "a", .tail = " 1 " }, // tagged literal
+        .{ .head = "#:", .fill = "a", .tail = "{} " }, // namespaced map
+        .{ .head = "#::", .fill = "a", .tail = "{} " },
+        .{ .head = "##", .fill = "a", .tail = " " }, // symbolic value
+        .{ .head = "1", .fill = "2", .tail = " " }, // integer
+        .{ .head = "1.", .fill = "2", .tail = " " }, // float
+        .{ .head = "1/", .fill = "2", .tail = " " }, // ratio
+        .{ .head = "0x", .fill = "f", .tail = " " }, // hex
+        .{ .head = "2r", .fill = "z", .tail = " " }, // radix
+        .{ .head = "1e", .fill = "5", .tail = " " }, // exponent
+        .{ .head = "1", .fill = "e", .tail = " " }, // number + a symbol of `e`s
+        .{ .head = "", .fill = "\xe2\x82\xac", .tail = " " }, // non-ASCII run
+        .{ .head = "\"", .fill = "a", .tail = "\" " }, // string
+        .{ .head = ";", .fill = "a", .tail = "\n" }, // comment
+        .{ .head = "", .fill = "[", .tail = "" }, // nesting
+    };
+    for (shapes) |s| {
+        const src = try shape(a, s.head, s.fill, 20_000, s.tail);
+        var t: ft.FormTracker = .{};
+        defer t.deinit(a);
+        for (0..src.len) |i| _ = try t.feed(a, src[0 .. i + 1]);
+        if (t.scanned > 4 * src.len) {
+            std.debug.print("shape {s}{s}...: scanned {d} bytes for {d}\n", .{ s.head, s.fill, t.scanned, src.len });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "boundary: a long atom, string or comment fires once at its end" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualSlices(usize, &.{100_000}, try hits(a, try shape(a, "", "a", 100_000, " ")));
+    try testing.expectEqualSlices(usize, &.{100_001}, try hits(a, try shape(a, "\"", "a", 100_000, "\" ")));
+    try testing.expectEqualSlices(usize, &.{}, try hits(a, try shape(a, ";", "a", 100_000, "\n")));
+}
+
+// --- Clojure builtin smoke tests ---
+
+fn expectEval(src: []const u8, want: []const u8) !void {
+    const Capture = helpers.Capture(256);
+    var cap: Capture = .{};
+    const s = try session.create(&Capture.writeFn, &cap);
+    defer session.destroy(s);
+    try testing.expectEqual(@as(i32, 0), session.eval(s, src));
+    try testing.expectEqualStrings(want, cap.get());
+}
+
+test "clz/bracket-state builtin" {
+    try expectEval("(clz/bracket-state \"(+ 1 2)\")", "=> :balanced\n");
+    try expectEval("(clz/bracket-state \"(let [x\")", "=> :incomplete\n");
+    try expectEval("(clz/bracket-state \"(]\")", "=> :invalid\n");
+    try expectEval("(clz/bracket-state \"(str \\\\\\\")\")", "=> :balanced\n");
+}
+
+test "clz/parinfer-indent builtin" {
+    try expectEval("(clz/parinfer-indent \"(+ 1 2\")", "=> \"(+ 1 2)\"\n");
+}

@@ -179,7 +179,10 @@ pub const Lexer = struct {
         };
     }
 
-    fn readStringAs(self: *Lexer, tag: TokenTag, start: u32) Token {
+    /// Scans a string or regex body from `pos` (just past the opening quote,
+    /// or any later point outside an escape) to its closing quote; `.err`
+    /// running to the end if there is none. `start` begins the lexeme.
+    pub fn readStringAs(self: *Lexer, tag: TokenTag, start: u32) Token {
         var i: usize = self.pos;
         while (findQuoteOrBackslash(self.source, i)) |j| {
             if (self.source[j] == '"') {

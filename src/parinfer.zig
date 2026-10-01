@@ -1,7 +1,7 @@
 // src/zig/reader/parinfer.zig
 const std = @import("std");
-const bracket_check = @import("bracket_check.zig");
-const ScanState = bracket_check.ScanState;
+
+const ScanState = enum { normal, in_string, escaped, in_comment };
 
 pub const ParenEntry = struct { opener: u8, col: u32 };
 

@@ -26,7 +26,8 @@ pub const PairTable = struct {
     }
 };
 
-inline fn closerFor(tag: TokenTag) ?TokenTag {
+/// The closer tag matching opener `tag`; null for a non-opener.
+pub inline fn closerFor(tag: TokenTag) ?TokenTag {
     return switch (tag) {
         .lparen, .hash_fn => .rparen,
         .lbracket => .rbracket,
