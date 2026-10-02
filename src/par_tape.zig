@@ -20,7 +20,11 @@
 //!               prefix-sum offsets; its newlines scanned straight into place
 //!               (a newline's offset does not depend on lexer state).
 //!   4. EOF    — the fixups of `Tape.build` on the final token (caller).
-//! OOM on the parallel path's scratch falls back to `Tape.build`.
+//! OOM on the parallel path falls back to `Tape.build`.
+//!
+//! Two caller-supplied allocators (ADR 0002): `allocator` for the tape's
+//! arrays, `scratch` for the split points, slabs and relexed ranges, freed
+//! before return. Neither is used off the calling thread.
 //!
 //! Complexity: O(n) work, O(n / P + ranges) span plus relexed ranges.
 const std = @import("std");
@@ -28,6 +32,7 @@ const Allocator = std.mem.Allocator;
 const tape = @import("tape.zig");
 const ti = @import("tape_index.zig");
 const wp = @import("work_pool.zig");
+const unpoisoned = @import("unpoisoned.zig");
 const Tape = tape.Tape;
 const TokenTag = tape.TokenTag;
 const WorkPool = wp.WorkPool;
@@ -58,6 +63,9 @@ pub const Stats = struct {
     resumed: u32 = 0,
     /// Ranges relexed from a clean start after their slab overflowed.
     redone: u32 = 0,
+    /// Ranges a dirty predecessor's string or hard zone covers whole: they
+    /// add no tokens and are not lexed.
+    passed: u32 = 0,
 };
 
 /// Bytes scanned past an ideal split for a `\n` (and a `\n(`).
@@ -66,17 +74,17 @@ const WINDOW: usize = 4096;
 const MAX_RANGES: u32 = 0xFFFF;
 
 /// The tape of `Tape.build`, built in parallel on `pool` when worthwhile.
-/// `allocator` is used only from the calling thread.
-pub fn build(allocator: Allocator, source: []const u8, pool: ?*WorkPool) tape.BuildError!Tape {
+/// The tape lives in `allocator`; transient state in `scratch` (ADR 0002).
+pub fn build(allocator: Allocator, scratch: Allocator, source: []const u8, pool: ?*WorkPool) tape.BuildError!Tape {
     var stats: Stats = undefined;
-    return buildTuned(allocator, source, pool, .{}, &stats);
+    return buildTuned(allocator, scratch, source, pool, .{}, &stats);
 }
 
 /// Same, with tuning and statistics (tests/bench).
-pub fn buildTuned(allocator: Allocator, source: []const u8, pool: ?*WorkPool, tuning: Tuning, stats: *Stats) tape.BuildError!Tape {
+pub fn buildTuned(allocator: Allocator, scratch: Allocator, source: []const u8, pool: ?*WorkPool, tuning: Tuning, stats: *Stats) tape.BuildError!Tape {
     stats.* = .{};
     const par = if (comptime wp.SUPPORTED)
-        parallel(allocator, source, pool, tuning, stats) catch oom: {
+        parallel(allocator, scratch, source, pool, tuning, stats) catch oom: {
             stats.fallback = .oom;
             break :oom null;
         }
@@ -89,7 +97,7 @@ pub fn buildTuned(allocator: Allocator, source: []const u8, pool: ?*WorkPool, tu
 
 /// The parallel build, or null (with `stats.fallback` set) when the source
 /// must be built sequentially. Every allocation it makes is freed on its error.
-fn parallel(allocator: Allocator, source: []const u8, pool_opt: ?*WorkPool, tuning: Tuning, stats: *Stats) Allocator.Error!?Tape {
+fn parallel(allocator: Allocator, scratch: Allocator, source: []const u8, pool_opt: ?*WorkPool, tuning: Tuning, stats: *Stats) Allocator.Error!?Tape {
     const pool = pool_opt orelse {
         stats.fallback = .no_pool;
         return null;
@@ -111,8 +119,8 @@ fn parallel(allocator: Allocator, source: []const u8, pool_opt: ?*WorkPool, tuni
 
     // 1. split points: bounds[0] = 0 < bounds[1] < … < bounds[nr] = len.
     const want = @min(if (tuning.ranges != 0) tuning.ranges else 2 * pool.parallelism(), MAX_RANGES);
-    const bounds = try splitPoints(allocator, source, want, tuning);
-    defer allocator.free(bounds);
+    const bounds = try splitPoints(scratch, source, want, tuning);
+    defer scratch.free(bounds);
     const nr: u32 = @intCast(bounds.len - 1);
     if (nr < 2) {
         stats.fallback = .one_range;
@@ -125,10 +133,10 @@ fn parallel(allocator: Allocator, source: []const u8, pool_opt: ?*WorkPool, tuni
     for (0..nr) |i| total += slabBytes(bounds[i + 1] - bounds[i]);
     // Mostly left unused: no poisoning on alloc or free outside Debug (a
     // full-size memset each in safe builds).
-    const big = try tape.allocUnpoisoned(allocator, u8, total);
-    defer allocator.rawFree(big, .of(u8), @returnAddress());
-    const jobs = try allocator.alloc(RangeJob, nr);
-    defer allocator.free(jobs);
+    const big = try unpoisoned.alloc(scratch, u8, total);
+    defer unpoisoned.free(scratch, u8, big);
+    const jobs = try scratch.alloc(RangeJob, nr);
+    defer scratch.free(jobs);
     var off: usize = 0;
     for (jobs, 0..) |*j, i| {
         const sz = slabBytes(bounds[i + 1] - bounds[i]);
@@ -140,10 +148,10 @@ fn parallel(allocator: Allocator, source: []const u8, pool_opt: ?*WorkPool, tuni
     pool.run(&lex_work);
 
     // 3. stitch: each range's tokens from its slab, or relexed by the caller.
-    const conts = try allocator.alloc(?ti.Out, nr);
+    const conts = try scratch.alloc(?ti.Out, nr);
     defer {
-        for (conts) |*c| if (c.*) |*o| o.deinit(allocator);
-        allocator.free(conts);
+        for (conts) |*c| if (c.*) |*o| o.deinit(scratch);
+        scratch.free(conts);
     }
     @memset(conts, null);
     const blocks: ti.Blocks = .init(source);
@@ -153,17 +161,23 @@ fn parallel(allocator: Allocator, source: []const u8, pool_opt: ?*WorkPool, tuni
             exit = j.exit;
             continue;
         }
+        if (!exit.clean and exit.cursor.pos >= j.hi) {
+            // Passed through: no tokens start here, and `exit` carries over.
+            stats.passed += 1;
+            cont.* = ti.Out.empty;
+            continue;
+        }
         const from: ti.Cursor = if (exit.clean) .{ .pos = j.lo } else exit.cursor;
         if (exit.clean) stats.redone += 1 else stats.resumed += 1;
-        cont.* = try ti.Out.initTokens(allocator, tokenCap(j.hi - j.lo));
+        cont.* = try ti.Out.initTokens(scratch, tokenCap(j.hi - j.lo));
         exit = switch (ti.pick()) {
-            inline else => |c| try ti.indexRange(ti.Picked(c), false, allocator, &cont.*.?, &blocks, source, from, j.hi),
+            inline else => |c| try ti.indexRange(ti.Picked(c), false, scratch, &cont.*.?, &blocks, source, from, j.hi),
         };
     }
 
     // 4. exact final arrays (+1 token for `.eof`), then the parallel copy.
-    const offs = try allocator.alloc(Offsets, nr);
-    defer allocator.free(offs);
+    const offs = try scratch.alloc(Offsets, nr);
+    defer scratch.free(offs);
     var acc: Offsets = .{};
     for (jobs, conts, offs) |*j, *cont, *o| {
         o.* = acc;
@@ -175,8 +189,8 @@ fn parallel(allocator: Allocator, source: []const u8, pool_opt: ?*WorkPool, tuni
     const n = acc.toks + 1;
     var toks: tape.TokenBuf = try .init(allocator, n);
     errdefer toks.deinit(allocator);
-    const nls = try tape.allocUnpoisoned(allocator, u32, acc.nls);
-    errdefer allocator.free(nls);
+    const nls = try unpoisoned.alloc(allocator, u32, acc.nls);
+    errdefer unpoisoned.free(allocator, u32, nls);
     var cp: CopyJob = .{ .source = source, .jobs = jobs, .conts = conts, .offs = offs, .toks = &toks, .nls = nls };
     var copy_work: wp.Work = .{ .run = wp.typed(CopyJob, copyRange), .ctx = &cp, .n = nr };
     pool.run(&copy_work);

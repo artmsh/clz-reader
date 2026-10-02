@@ -16,11 +16,11 @@ const o = @import("reader_grammar_oracle_lib.zig");
 fn checkRanges(a: std.mem.Allocator, src: []const u8) !bool {
     var t = try Tape.build(a, src);
     defer t.deinit(a);
-    var seq = try Parser.initFromTape(a, t, .{});
+    var seq = try Parser.initFromTape(a, a, t, .{});
     defer seq.deinit();
     var tree = seq.parseAllAst() catch return false;
     defer tree.deinit();
-    var bp = try Parser.initFromTape(a, t, .{});
+    var bp = try Parser.initFromTape(a, a, t, .{});
     defer bp.deinit();
     var bounds: std.ArrayListUnmanaged(u32) = .empty;
     defer bounds.deinit(a);
@@ -60,7 +60,7 @@ test "topLevelBoundaries: ascending, starts at 0, ends at eof (core.clj)" {
     defer a.free(src);
     var t = try Tape.build(a, src);
     defer t.deinit(a);
-    var bp = try Parser.initFromTape(a, t, .{});
+    var bp = try Parser.initFromTape(a, a, t, .{});
     defer bp.deinit();
     var bounds: std.ArrayListUnmanaged(u32) = .empty;
     defer bounds.deinit(a);

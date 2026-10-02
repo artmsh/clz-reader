@@ -43,7 +43,7 @@ fn check(a: Allocator, pool: *WorkPool, src: []const u8, tuning: pt.Tuning) !pt.
     var want = try Tape.buildScalar(a, src);
     defer want.deinit(a);
     var stats: pt.Stats = undefined;
-    var got = try pt.buildTuned(a, src, pool, tuning, &stats);
+    var got = try pt.buildTuned(a, a, src, pool, tuning, &stats);
     defer got.deinit(a);
     if (!eqlTape(want, got)) {
         std.debug.print("par tape mismatch ({d} ranges) for src {any}\n", .{ stats.ranges, src[0..@min(src.len, 400)] });
@@ -200,8 +200,38 @@ test "par_tape: after a resumed range, clean splits keep their speculative range
     // And after a regex hard zone (`#` at bit 63) running past two splits:
     // the first resumed range is passed through, the second relexed.
     const z = try check(testing.allocator, pool, " " ** 63 ++ "#\"s\n\n\"\n(b)\n(c)\n(d)\n", EVERY);
-    try testing.expectEqual(@as(u32, 2), z.resumed);
+    try testing.expectEqual(@as(u32, 1), z.resumed);
+    try testing.expectEqual(@as(u32, 1), z.passed);
     try testing.expectEqual(@as(u32, 0), z.redone);
+}
+
+test "par_tape: transient state goes to the scratch, freed whole; a passed range allocates nothing" {
+    const alloc_lib = @import("reader_alloc_lib.zig");
+    const pool = try WorkPool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    const Run = struct { allocs: usize, stats: pt.Stats };
+    const run = struct {
+        fn f(p: *WorkPool, src: []const u8) !Run {
+            var sc: alloc_lib.Counting = .{ .child = testing.allocator };
+            var long: alloc_lib.Counting = .{ .child = testing.allocator };
+            var stats: pt.Stats = undefined;
+            var t = try pt.buildTuned(long.allocator(), sc.allocator(), src, p, EVERY, &stats);
+            // The tape alone stays in `long`: tags, starts, ends, newlines.
+            try testing.expectEqual(@as(usize, 4), long.allocs);
+            t.deinit(long.allocator());
+            try testing.expectEqual(@as(usize, 0), sc.live);
+            try testing.expectEqual(@as(usize, 0), long.live);
+            return .{ .allocs = sc.allocs, .stats = stats };
+        }
+    }.f;
+    // Same ranges; the second's zone covers one more range whole.
+    const one = try run(pool, " " ** 63 ++ "#\"s\n\"\n(b)\n(c)\n(d)\n");
+    const two = try run(pool, " " ** 63 ++ "#\"s\n\n\"\n(b)\n(c)\n(d)\n");
+    try testing.expectEqual(one.stats.passed + 1, two.stats.passed);
+    try testing.expectEqual(one.stats.resumed, two.stats.resumed);
+    // One more range, but no more allocations: passing it lexes nothing.
+    try testing.expectEqual(one.stats.ranges + 1, two.stats.ranges);
+    try testing.expectEqual(one.allocs, two.allocs);
 }
 
 test "par_tape: seeded random sources, a split at every newline" {
@@ -265,7 +295,7 @@ test "par_tape: fallback reasons" {
     defer a.free(one_line);
 
     var stats: pt.Stats = undefined;
-    var no_pool = try pt.buildTuned(a, big, null, .{}, &stats);
+    var no_pool = try pt.buildTuned(a, a, big, null, .{}, &stats);
     no_pool.deinit(a);
     try testing.expectEqual(pt.Fallback.no_pool, stats.fallback);
     try testing.expectEqual(pt.Fallback.below_threshold, (try check(a, pool, "(a)\n(b)\n", .{})).fallback);
@@ -334,7 +364,7 @@ fn sweep(pool: *WorkPool, src: []const u8, tuning: pt.Tuning) !usize {
     while (true) : (i += 1) {
         var fa: OneShotFail = .{ .fail_index = i };
         var stats: pt.Stats = undefined;
-        if (pt.buildTuned(fa.allocator(), src, pool, tuning, &stats)) |got_c| {
+        if (pt.buildTuned(fa.allocator(), fa.allocator(), src, pool, tuning, &stats)) |got_c| {
             var got = got_c;
             defer got.deinit(testing.allocator);
             try testing.expect(eqlTape(want, got));

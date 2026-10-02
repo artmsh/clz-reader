@@ -85,7 +85,7 @@ const SeqResult = struct {
 /// Sequential parse. `diag.lexeme` aliases the source and `diag.msg` is a
 /// static string, so both outlive the parser.
 fn sequential(a: Allocator, t: Tape, opts: Options) Allocator.Error!SeqResult {
-    var p = try Parser.initFromTape(a, t, opts);
+    var p = try Parser.initFromTape(a, a, t, opts);
     defer p.deinit();
     const tree = p.parseAllAst() catch |e| {
         if (e == error.OutOfMemory) return error.OutOfMemory;
@@ -131,7 +131,7 @@ fn checkSource(ctx: *Ctx, a: Allocator, name: []const u8, src: []const u8, opts:
         tuning.parallel_pairs = ppairs;
         var diag: ?Diagnostic = null;
         var fb: pp.Fallback = .none;
-        const par = pp.parseAllAstParTuned(a, t, opts, ctx.pool, tuning, &diag, &fb);
+        const par = pp.parseAllAstParTuned(a, a, t, opts, ctx.pool, tuning, &diag, &fb);
         ctx.runs += 1;
         ctx.fallbacks[@intFromEnum(fb)] += 1;
         if (fb == .none) {
@@ -207,7 +207,7 @@ fn mutate(a: Allocator, rng: std.Random, src: []const u8) ![]const u8 {
     defer t.deinit(a);
     var bounds: std.ArrayListUnmanaged(u32) = .empty;
     defer bounds.deinit(a);
-    var bp = try Parser.initFromTape(a, t, .{});
+    var bp = try Parser.initFromTape(a, a, t, .{});
     defer bp.deinit();
     bp.topLevelBoundaries(&bounds) catch return src;
     if (bounds.items.len < 2) return src;
@@ -492,7 +492,7 @@ fn sweepOnce(args: SweepArgs, fail_index: usize, oom_fallbacks: *usize) !bool {
     const a = fa.allocator();
     var diag: ?Diagnostic = null;
     var fb: pp.Fallback = .none;
-    if (pp.parseAllAstParTuned(a, args.t, .{}, args.pool, args.tuning, &diag, &fb)) |tree_c| {
+    if (pp.parseAllAstParTuned(a, a, args.t, .{}, args.pool, args.tuning, &diag, &fb)) |tree_c| {
         var tree = tree_c;
         defer tree.deinit();
         try testing.expect(args.seq.tree != null);
@@ -529,7 +529,7 @@ fn sweep(src: []const u8, expect_fb: pp.Fallback) !usize {
     // The sweep must exercise the intended path, not a fallback before it.
     var diag: ?Diagnostic = null;
     var fb: pp.Fallback = .none;
-    if (pp.parseAllAstParTuned(a, t, .{}, pool, tuning, &diag, &fb)) |tree_c| {
+    if (pp.parseAllAstParTuned(a, a, t, .{}, pool, tuning, &diag, &fb)) |tree_c| {
         var tree = tree_c;
         tree.deinit();
     } else |_| {}
@@ -567,7 +567,7 @@ fn expectFallback(src: []const u8, pool: ?*WorkPool, tuning: pp.Tuning, want: pp
     defer if (seq.tree) |*tr| tr.deinit();
     var diag: ?Diagnostic = null;
     var fb: pp.Fallback = .none;
-    if (pp.parseAllAstParTuned(a, t, .{}, pool, tuning, &diag, &fb)) |tree_c| {
+    if (pp.parseAllAstParTuned(a, a, t, .{}, pool, tuning, &diag, &fb)) |tree_c| {
         var tree = tree_c;
         defer tree.deinit();
         try testing.expect(seq.tree != null);
@@ -624,12 +624,12 @@ test "par_parse: parseAllAstPar clears diag and reports the sequential diagnosti
     const seq = try sequential(a, t, .{});
     try testing.expect(seq.tree == null);
     var diag: ?Diagnostic = .{ .err = error.OutOfMemory, .lexeme = "stale", .line = 9, .col = 9 };
-    try testing.expectError(seq.err.?, pp.parseAllAstPar(a, t, .{}, pool, &diag));
+    try testing.expectError(seq.err.?, pp.parseAllAstPar(a, a, t, .{}, pool, &diag));
     try testing.expect(diagEql(diag, seq.diag));
 
     var ok_t = try Tape.build(a, "(a) (b)");
     defer ok_t.deinit(a);
-    var tree = try pp.parseAllAstPar(a, ok_t, .{}, pool, &diag);
+    var tree = try pp.parseAllAstPar(a, a, ok_t, .{}, pool, &diag);
     defer tree.deinit();
     try testing.expect(diag == null);
 }
@@ -675,7 +675,7 @@ fn deepSource(a: Allocator, sh: DeepShape, d: usize) ![]u8 {
 fn parsesWithin(a: Allocator, src: []const u8, max_depth: u32) !bool {
     var t = try Tape.build(a, src);
     defer t.deinit(a);
-    var p = try Parser.initFromTape(a, t, .{ .max_depth = max_depth });
+    var p = try Parser.initFromTape(a, a, t, .{ .max_depth = max_depth });
     defer p.deinit();
     var tree = p.parseAllAst() catch |e| {
         try testing.expectEqual(error.UnexpectedToken, e);
@@ -708,7 +708,7 @@ test "parser: max_depth counts every recursive shape once per level" {
         // Unbounded by default.
         var t = try Tape.build(a, s20);
         defer t.deinit(a);
-        var p = try Parser.initFromTape(a, t, .{});
+        var p = try Parser.initFromTape(a, a, t, .{});
         defer p.deinit();
         var tree = try p.parseAllAst();
         tree.deinit();
@@ -771,4 +771,240 @@ test "par_parse: a chunk nested past MAX_CHUNK_DEPTH falls back to the sequentia
         defer a.free(src);
         try expectFallback(src, pool, tuning, .chunk_failed);
     }
+}
+
+// ---------------------------------------------------------------------------
+// (i) two allocators and planned slabs (clz#489, clz#481; ADR 0002)
+
+const alloc_lib = @import("reader_alloc_lib.zig");
+
+/// `src` parsed in parallel with the AST in `long` and transient state in a
+/// counting scratch; returns the fallback. The outcome must equal the
+/// sequential one, and the scratch must be empty on return.
+fn parseTwoAlloc(long: Allocator, src: []const u8, pool: *WorkPool, tuning: pp.Tuning) !pp.Fallback {
+    return parseTwoAllocIn(testing.allocator, long, src, pool, tuning);
+}
+
+/// `parseTwoAlloc` with the tape, the sequential reference and the scratch
+/// in `a`.
+fn parseTwoAllocIn(a: Allocator, long: Allocator, src: []const u8, pool: *WorkPool, tuning: pp.Tuning) !pp.Fallback {
+    var t = try Tape.build(a, src);
+    defer t.deinit(a);
+    var seq = try sequential(a, t, .{});
+    defer if (seq.tree) |*tr| tr.deinit();
+    var sc: alloc_lib.Counting = .{ .child = a };
+    var diag: ?Diagnostic = null;
+    var fb: pp.Fallback = .none;
+    if (pp.parseAllAstParTuned(long, sc.allocator(), t, .{}, pool, tuning, &diag, &fb)) |tree_c| {
+        var tree = tree_c;
+        defer tree.deinit();
+        try testing.expectEqual(@as(u64, 0), diff(&seq.tree.?, &tree));
+    } else |e| {
+        try testing.expectEqual(seq.err.?, e);
+    }
+    try testing.expectEqual(@as(usize, 0), sc.live);
+    try testing.expect(sc.allocs > 0);
+    return fb;
+}
+
+test "parser: initFromTape keeps the tree in its allocator and the stack in the scratch" {
+    const a = testing.allocator;
+    var t = try Tape.build(a, "(a [b {:c #(d %)}]) (e)");
+    defer t.deinit(a);
+    var sc: alloc_lib.Counting = .{ .child = a };
+    var long: alloc_lib.Counting = .{ .child = a };
+    var p = try Parser.initFromTape(long.allocator(), sc.allocator(), t, .{});
+    var tree = try p.parseAllAst();
+    try testing.expect(sc.live > 0);
+    p.deinit();
+    try testing.expectEqual(@as(usize, 0), sc.live);
+    try testing.expect(long.live > 0);
+    tree.deinit();
+    try testing.expectEqual(@as(usize, 0), long.live);
+}
+
+test "par_parse: the corpus fits its planned slabs at the default tuning" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const pool = try WorkPool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    const files = try collectFiles(arena.allocator());
+    const corpus = try corpusOf(arena.allocator(), files);
+    // A slab short of what a chunk appends fails it: `.chunk_failed`.
+    try testing.expectEqual(pp.Fallback.none, try parseTwoAlloc(testing.allocator, corpus, pool, .{}));
+}
+
+test "par_parse: plans cover big numbers, ratios, `#()` and `(Object.)` without falling back" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    // Dense in every table the plan sizes from lexemes, not from tags alone.
+    const item = " [1/2 6/3 -4/2 3N +7N 99999999999999999999 -99999999999999999999 4.5M ##NaN #(+ %1 %8 %&) #(%) (Object.) \"a\\nb\" ::k #\"r\" \\a true]";
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(a);
+    for (0..400) |_| try buf.appendSlice(a, item);
+    for ([_]u32{ 0, 7, 64 }) |nc| {
+        try testing.expectEqual(pp.Fallback.none, try parseTwoAlloc(a, buf.items, pool, .{ .chunks = nc }));
+    }
+    // Up to `MAX_FN_PARAM` (64) a `#(` is planned; past it, or past
+    // `MAX_FN_NEST` (8) open `#(`, the chunk runs sequentially.
+    for ([_]struct { []const u8, pp.Fallback }{
+        .{ "#(+ %1 %64)", .none },
+        .{ "#(+ %1 %65)", .chunk_failed },
+        .{ "#(#(#(#(#(#(#(#(%1))))))))", .none },
+        .{ "#(#(#(#(#(#(#(#(#(%1)))))))))", .chunk_failed },
+    }) |case| {
+        const many = try manyForms(a, case[0], 2000);
+        defer a.free(many);
+        try testing.expectEqual(case[1], try parseTwoAlloc(a, many, pool, .{}));
+    }
+}
+
+/// `form` repeated `n` times at top level, space-separated.
+fn repeatForm(a: Allocator, form: []const u8, n: usize) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(a);
+    for (0..n) |_| {
+        try buf.appendSlice(a, form);
+        try buf.append(a, ' ');
+    }
+    return buf.toOwnedSlice(a);
+}
+
+test "par_parse: plans cover dense top-level forms that add nodes, bytes or roots" {
+    // Unwrapped, so no closing bracket's unused node slot absorbs a shortfall:
+    // each probe pins one term of `planChunk`.
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    const forms = [_][]const u8{
+        // A `#(` adds `%N + 4` nodes past its `#(`/`)` pair and PARAM_BYTES per `%N` name.
+        "#(%7)",    "#(%8)",    "#(%9)",    "#(%20)",    "#(%64)",
+        "#(%5 %&)", "#(%8 %&)", "#(%9 %&)", "#(%20 %&)",
+        "#(vector % %2 %20 %&)", "#(+ #(%9) 1)", // the outer `#(` takes the nested one's `%9`
+        "#inst \"x\"", "#t x", // a tag token yields two nodes
+        "#?@(:clj [a b c])", // one item, several roots
+        "3N", "99999999999999999999", // bigs
+        "4.5M", // big_decimals
+        "(Object.)", // the shim's `clz/sentinel` symbol
+        "200000000000000000000/2", "1/3", // a ratio reducing to a big int; a ratio
+    };
+    // `testing.allocator` records a stack trace per allocation; these inputs
+    // make hundreds of thousands. The scratch is still counted and checked.
+    const fast = std.heap.smp_allocator;
+    for (forms) |form| {
+        // About 32768 tokens: past the parallel threshold, and enough forms per
+        // chunk that a per-form shortfall outgrows `CHUNK_SLACK`.
+        var one = try Tape.build(a, form);
+        const per_form = one.len() - 1;
+        one.deinit(a);
+        const src = try repeatForm(a, form, 32768 / per_form + 1);
+        defer a.free(src);
+        for ([_]u32{ 0, 7 }) |nc| {
+            const fb = try parseTwoAllocIn(fast, fast, src, pool, .{ .chunks = nc });
+            if (fb != .none) std.debug.print("probe {s} (chunks {d}): {s}\n", .{ form, nc, @tagName(fb) });
+            try testing.expectEqual(pp.Fallback.none, fb);
+        }
+    }
+}
+
+test "par_parse: a `%N` past the plan's bound declines before reserving, without overflow" {
+    // Unbounded, `%4000000000` would overflow a u32 node count (a ReleaseSafe
+    // panic) and reserve gigabytes. The plan declines it; the sequential
+    // parse then allocates until the budget runs out, as it does on its own.
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    const src = try manyForms(a, "#(%4000000000)", 2000);
+    defer a.free(src);
+    var t = try Tape.build(a, src);
+    defer t.deinit(a);
+    // The sequential parse makes ~10^5 small allocations before the budget
+    // stops it: no per-allocation stack traces.
+    var long: alloc_lib.Counting = .{ .child = std.heap.smp_allocator, .limit = 16 << 20 };
+    var sc: alloc_lib.Counting = .{ .child = a };
+    var diag: ?Diagnostic = null;
+    var fb: pp.Fallback = .none;
+    try testing.expectError(error.OutOfMemory, pp.parseAllAstParTuned(long.allocator(), sc.allocator(), t, .{}, pool, .{}, &diag, &fb));
+    try testing.expectEqual(pp.Fallback.chunk_failed, fb);
+    try testing.expectEqual(@as(usize, 0), sc.live);
+    try testing.expectEqual(@as(usize, 0), long.live);
+}
+
+test "par_parse: a parallel parse keeps nothing transient in the long-lived allocator" {
+    // Peak == live once the tree is built: the pair table, chunks and plans
+    // went to the scratch, which an arena caller frees for real.
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    const src = try repeatForm(a, "(a [b 1/2 3N] {:c #(d %)} \"s\")", 2000);
+    defer a.free(src);
+    var t = try Tape.build(a, src);
+    defer t.deinit(a);
+    var long: alloc_lib.Counting = .{ .child = a };
+    var sc: alloc_lib.Counting = .{ .child = a };
+    var diag: ?Diagnostic = null;
+    var fb: pp.Fallback = .none;
+    var tree = try pp.parseAllAstParTuned(long.allocator(), sc.allocator(), t, .{}, pool, .{}, &diag, &fb);
+    defer tree.deinit();
+    try testing.expectEqual(pp.Fallback.none, fb);
+    try testing.expect(sc.peak > 0);
+    try testing.expectEqual(@as(usize, 0), sc.live);
+    try testing.expectEqual(long.live, long.peak);
+}
+
+/// Out-of-order frees on the AST's allocator for one parse whose long-lived
+/// allocation `fail_index` fails (none if past them all); `induced` reports
+/// whether it did. Also checks that the scratch and the AST's allocator are
+/// both empty once the tree is freed.
+fn lifoViolations(t: Tape, pool: *WorkPool, tuning: pp.Tuning, fail_index: usize, induced: *bool) !usize {
+    var fa: OneShotFail = .{ .fail_index = fail_index };
+    var lifo: alloc_lib.LifoCheck = .{ .child = fa.allocator() };
+    defer lifo.deinit();
+    var sc: alloc_lib.Counting = .{ .child = testing.allocator };
+    var diag: ?Diagnostic = null;
+    var fb: pp.Fallback = .none;
+    if (pp.parseAllAstParTuned(lifo.allocator(), sc.allocator(), t, .{}, pool, tuning, &diag, &fb)) |tree_c| {
+        var tree = tree_c;
+        tree.deinit();
+    } else |_| {}
+    induced.* = fa.induced;
+    try testing.expectEqual(@as(usize, 0), sc.live);
+    try testing.expectEqual(@as(usize, 0), lifo.blocks.items.len);
+    return lifo.violations;
+}
+
+test "par_parse: a fallback frees the parallel attempt last-in-first-out and the scratch whole" {
+    // An arena reclaims only in-order frees: the parallel attempt must leave
+    // none behind, so a fallback costs no more arena than the sequential parse.
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    var tuning = DIFF_TUNING;
+    tuning.chunks = 7;
+    const seq_only: pp.Tuning = .{ .min_tokens = std.math.maxInt(u32) };
+    const never = std.math.maxInt(usize);
+    var induced = false;
+
+    // chunk_failed: the slab block is the attempt's only long-lived memory.
+    var bad = try Tape.build(a, "(a) (b) {:k} (c) (d) (e) (f) (g)");
+    defer bad.deinit(a);
+    try testing.expectEqual(try lifoViolations(bad, pool, seq_only, never, &induced), try lifoViolations(bad, pool, tuning, never, &induced));
+
+    // OOM at each long-lived allocation of the parallel path (the slab block,
+    // then the final tables), each absorbed by the sequential fallback.
+    const src = try manyForms(a, "[1 2.5 \\c \"s\" :k #\"r\" true 1/2 3N 4M]", 300);
+    defer a.free(src);
+    var t = try Tape.build(a, src);
+    defer t.deinit(a);
+    const seq = try lifoViolations(t, pool, seq_only, never, &induced);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const v = try lifoViolations(t, pool, tuning, i, &induced);
+        // Past the parallel path's allocations nothing fails.
+        if (!induced) break;
+        if (v != seq) std.debug.print("allocation {d}: {d} out-of-order frees (sequential {d})\n", .{ i, v, seq });
+        try testing.expectEqual(seq, v);
+    }
+    try testing.expect(i > 10);
 }

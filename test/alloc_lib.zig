@@ -1,0 +1,103 @@
+//! Allocator probes for the reader's two-allocator contract (ADR 0002 in
+//! src/zig/reader/docs/adr): `Counting` (live and peak bytes) and `LifoCheck`
+//! (frees out of allocation order, which an arena cannot reclaim).
+//! Single-threaded: the reader calls both allocators from the calling thread.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Alignment = std.mem.Alignment;
+
+/// Live and peak bytes through `child`; fails any request that would take
+/// `live` past `limit`.
+pub const Counting = struct {
+    child: Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+    allocs: usize = 0,
+    limit: usize = std.math.maxInt(usize),
+
+    pub fn allocator(self: *Counting) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn grew(self: *Counting, old: usize, new: usize) void {
+        self.live = self.live - old + new;
+        self.peak = @max(self.peak, self.live);
+    }
+    fn over(self: *const Counting, old: usize, new: usize) bool {
+        return new > old and new - old > self.limit - self.live;
+    }
+    fn alloc(ctx: *anyopaque, n: usize, al: Alignment, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (self.over(0, n)) return null;
+        const p = self.child.rawAlloc(n, al, ra) orelse return null;
+        self.allocs += 1;
+        self.grew(0, n);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: Alignment, n: usize, ra: usize) bool {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (self.over(m.len, n)) return false;
+        if (!self.child.rawResize(m, al, n, ra)) return false;
+        self.grew(m.len, n);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (self.over(m.len, n)) return null;
+        const p = self.child.rawRemap(m, al, n, ra) orelse return null;
+        self.grew(m.len, n);
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: Alignment, ra: usize) void {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, al, ra);
+        self.grew(m.len, 0);
+    }
+};
+
+/// Counts frees (and moving remaps) of a block that is not the most recent
+/// live allocation: on an arena those strand their memory until it dies.
+/// The block list lives in `std.testing.allocator`; call `deinit`.
+pub const LifoCheck = struct {
+    child: Allocator,
+    blocks: std.ArrayListUnmanaged([*]u8) = .empty,
+    violations: usize = 0,
+
+    pub fn allocator(self: *LifoCheck) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    pub fn deinit(self: *LifoCheck) void {
+        self.blocks.deinit(std.testing.allocator);
+    }
+    fn release(self: *LifoCheck, p: [*]u8) void {
+        const i = std.mem.indexOfScalar([*]u8, self.blocks.items, p) orelse @panic("LifoCheck: free of an unknown block");
+        if (i + 1 != self.blocks.items.len) self.violations += 1;
+        _ = self.blocks.orderedRemove(i);
+    }
+    fn alloc(ctx: *anyopaque, n: usize, al: Alignment, ra: usize) ?[*]u8 {
+        const self: *LifoCheck = @ptrCast(@alignCast(ctx));
+        self.blocks.ensureUnusedCapacity(std.testing.allocator, 1) catch return null;
+        const p = self.child.rawAlloc(n, al, ra) orelse return null;
+        self.blocks.appendAssumeCapacity(p);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: Alignment, n: usize, ra: usize) bool {
+        const self: *LifoCheck = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(m, al, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *LifoCheck = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(m, al, n, ra) orelse return null;
+        if (p != m.ptr) {
+            // Moved: the old block is freed and the new one is the latest.
+            self.blocks.ensureUnusedCapacity(std.testing.allocator, 1) catch @panic("LifoCheck: OOM");
+            self.release(m.ptr);
+            self.blocks.appendAssumeCapacity(p);
+        }
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: Alignment, ra: usize) void {
+        const self: *LifoCheck = @ptrCast(@alignCast(ctx));
+        self.release(m.ptr);
+        self.child.rawFree(m, al, ra);
+    }
+};

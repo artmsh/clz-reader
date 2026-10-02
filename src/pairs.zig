@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const tape_mod = @import("tape.zig");
 const wp = @import("work_pool.zig");
+const unpoisoned = @import("unpoisoned.zig");
 const Tape = tape_mod.Tape;
 const TokenTag = tape_mod.TokenTag;
 const WorkPool = wp.WorkPool;
@@ -21,7 +22,7 @@ pub const PairTable = struct {
 
     /// O(1).
     pub fn deinit(self: *PairTable, allocator: Allocator) void {
-        allocator.free(self.pairs);
+        unpoisoned.free(allocator, u32, self.pairs);
         self.* = undefined;
     }
 };
@@ -39,10 +40,10 @@ pub inline fn closerFor(tag: TokenTag) ?TokenTag {
 /// Sequential stack. O(tokens) time and space.
 pub fn build(allocator: Allocator, t: Tape) Allocator.Error!PairTable {
     const n = t.len();
-    const pairs = try allocator.alloc(u32, n);
-    errdefer allocator.free(pairs);
-    const stack = try allocator.alloc(u32, n);
-    defer allocator.free(stack);
+    const pairs = try unpoisoned.alloc(allocator, u32, n);
+    errdefer unpoisoned.free(allocator, u32, pairs);
+    const stack = try unpoisoned.alloc(allocator, u32, n);
+    defer unpoisoned.free(allocator, u32, stack);
     var sp: u32 = 0;
     var has_err = false;
     var balanced = true;
@@ -175,12 +176,12 @@ fn stitch(allocator: Allocator, tags: []const TokenTag, pairs: []u32, ranges: []
 pub fn buildRanges(allocator: Allocator, t: Tape, n_ranges: u32, pool: ?*WorkPool) Allocator.Error!PairTable {
     const n = t.len();
     const nr: u32 = @max(1, @min(n_ranges, n, 0xFFFF));
-    const pairs = try allocator.alloc(u32, n);
-    errdefer allocator.free(pairs);
+    const pairs = try unpoisoned.alloc(allocator, u32, n);
+    errdefer unpoisoned.free(allocator, u32, pairs);
     const ranges = try allocator.alloc(PairRange, nr);
     defer allocator.free(ranges);
-    const scratch = try allocator.alloc(u32, 2 * @as(usize, n));
-    defer allocator.free(scratch);
+    const scratch = try unpoisoned.alloc(allocator, u32, 2 * @as(usize, n));
+    defer unpoisoned.free(allocator, u32, scratch);
     for (ranges, 0..) |*r, ri| r.* = .{
         .lo = @intCast(ri * @as(u64, n) / nr),
         .hi = @intCast((ri + 1) * @as(u64, n) / nr),

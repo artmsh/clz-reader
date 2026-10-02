@@ -4,6 +4,7 @@ const ast = @import("ast.zig");
 const lexer_mod = @import("lexer.zig");
 const Token = lexer_mod.Token;
 const tape_mod = @import("tape.zig");
+const unpoisoned = @import("unpoisoned.zig");
 const datum = @import("datum.zig");
 const value_mod = @import("../data/value.zig");
 const CljVal = value_mod.CljVal;
@@ -100,7 +101,11 @@ pub const Parser = struct {
     pos: u32,
     /// Advanced only by `bump`, which consumes tokens in tape order.
     line_cursor: tape_mod.LineCursor,
+    /// The tree's allocator: nodes, side tables and owned atoms, all of which
+    /// outlive the parse in the returned `ast.Ast`.
     allocator: Allocator,
+    /// Transient parse state freed by `deinit` (`child_stack`); see ADR 0002.
+    scratch: Allocator,
     /// Tag of the token at `pos`. Its lexeme and span are materialized only
     /// when `bump` consumes it (or `fail` reports it).
     current: struct { tag: lexer_mod.TokenTag },
@@ -114,58 +119,52 @@ pub const Parser = struct {
     depth: u32 = 0,
 
     /// Build the token tape (stage 1) in `allocator` and position on its first
-    /// token. The parser owns the tape; `deinit` frees it.
+    /// token. The parser owns the tape; `deinit` frees it. One allocator for
+    /// the tree and the scratch: for callers whose allocator dies with the
+    /// parse (an arena freed right after).
     pub fn init(allocator: Allocator, source: []const u8, opts: Options) tape_mod.BuildError!Parser {
         var t = try tape_mod.Tape.build(allocator, source);
         errdefer t.deinit(allocator);
-        var p = try initFromTape(allocator, t, opts);
+        var p = try initFromTape(allocator, allocator, t, opts);
         p.owns_tape = true;
         return p;
     }
 
     /// Parse over a caller-built tape (the stage boundary). Borrows `t`: the
     /// caller keeps it alive for the parser's lifetime and frees it. Reserves
-    /// one AST node, child id and stack slot per token, so parsing never grows
-    /// them (every node but a few `#()` synthetics consumes a token).
-    pub fn initFromTape(allocator: Allocator, t: tape_mod.Tape, opts: Options) Allocator.Error!Parser {
-        var p: Parser = .{
-            .tape = t,
-            .owns_tape = false,
-            .pos = 0,
-            .line_cursor = .{},
-            .allocator = allocator,
-            .current = undefined,
-            .tree = ast.Ast.init(allocator),
-            .child_stack = .empty,
-            .opts = opts,
-        };
-        errdefer p.deinit();
-        try p.tree.nodes.ensureTotalCapacityPrecise(allocator, t.len());
-        try p.tree.child_ids.ensureTotalCapacityPrecise(allocator, t.len());
-        try p.child_stack.ensureTotalCapacityPrecise(allocator, t.len());
-        p.load();
-        return p;
+    /// one AST node and child id (in `allocator`) and stack slot (in
+    /// `scratch`) per token, so parsing never grows them (every node but a
+    /// few `#()` synthetics consumes a token). The reservations are
+    /// unpoisoned: in safe builds the memset cost more than the parse fills
+    /// (clz#489).
+    pub fn initFromTape(allocator: Allocator, scratch: Allocator, t: tape_mod.Tape, opts: Options) Allocator.Error!Parser {
+        return initAt(allocator, scratch, t, opts, 0, .{}, t.len());
     }
 
     /// A parser positioned at tape index `lo` with its line cursor seeded
-    /// there, reserving exactly `cap` nodes / child ids / stack slots. Pair
-    /// with `parseRangeAst(hi)`.
+    /// there, reserving exactly `cap` nodes / child ids / stack slots, all in
+    /// `allocator`. Pair with `parseRangeAst(hi)`.
     pub fn initRange(allocator: Allocator, t: tape_mod.Tape, opts: Options, lo: u32, cap: u32) Allocator.Error!Parser {
+        return initAt(allocator, allocator, t, opts, lo, tape_mod.LineCursor.at(t.newlines, t.starts[lo]), cap);
+    }
+
+    fn initAt(allocator: Allocator, scratch: Allocator, t: tape_mod.Tape, opts: Options, lo: u32, cursor: tape_mod.LineCursor, cap: u32) Allocator.Error!Parser {
         var p: Parser = .{
             .tape = t,
             .owns_tape = false,
             .pos = lo,
-            .line_cursor = tape_mod.LineCursor.at(t.newlines, t.starts[lo]),
+            .line_cursor = cursor,
             .allocator = allocator,
+            .scratch = scratch,
             .current = undefined,
             .tree = ast.Ast.init(allocator),
             .child_stack = .empty,
             .opts = opts,
         };
         errdefer p.deinit();
-        try p.tree.nodes.ensureTotalCapacityPrecise(allocator, cap);
-        try p.tree.child_ids.ensureTotalCapacityPrecise(allocator, cap);
-        try p.child_stack.ensureTotalCapacityPrecise(allocator, cap);
+        try unpoisoned.reserve(allocator, ast.Node, &p.tree.nodes, cap);
+        try unpoisoned.reserve(allocator, ast.NodeId, &p.tree.child_ids, cap);
+        try unpoisoned.reserve(scratch, ast.NodeId, &p.child_stack, cap);
         p.load();
         return p;
     }
@@ -287,9 +286,8 @@ pub const Parser = struct {
             self.owns_tape = false;
         }
         self.tree.deinit();
-        self.child_stack.deinit(self.allocator);
+        unpoisoned.deinitList(self.scratch, ast.NodeId, &self.child_stack);
         self.tree = ast.Ast.init(self.allocator);
-        self.child_stack = .empty;
     }
 
     inline fn bump(self: *Parser) SpannedToken {
@@ -479,9 +477,9 @@ pub const Parser = struct {
     fn appendFormOrSpliceToStack(self: *Parser) ParseError!void {
         if (self.current.tag == .hash_cond_splice) {
             const spliced = try self.parseReaderCondSplice();
-            for (spliced) |c| self.child_stack.append(self.allocator, c) catch return error.OutOfMemory;
+            for (spliced) |c| self.child_stack.append(self.scratch, c) catch return error.OutOfMemory;
         } else if (try self.parseFormAstOpt()) |form| {
-            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+            self.child_stack.append(self.scratch, form) catch return error.OutOfMemory;
         }
     }
 
@@ -823,7 +821,7 @@ pub const Parser = struct {
         while (self.current.tag != .rparen) {
             if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
             const form = try self.parseFormAst();
-            self.child_stack.append(self.allocator, form) catch return error.OutOfMemory;
+            self.child_stack.append(self.scratch, form) catch return error.OutOfMemory;
         }
         const close = self.bump(); // consume ')'
         const span = spanBetween(open.span, close.span);
@@ -851,22 +849,22 @@ pub const Parser = struct {
             else
                 try self.owned(std.fmt.allocPrint(self.allocator, "%{d}", .{pi}) catch return error.OutOfMemory);
             const sym = self.tree.appendSymbol(pname, span) catch return error.OutOfMemory;
-            self.child_stack.append(self.allocator, sym) catch return error.OutOfMemory;
+            self.child_stack.append(self.scratch, sym) catch return error.OutOfMemory;
         }
         if (has_rest) {
             const amp = self.tree.appendSymbol("&", span) catch return error.OutOfMemory;
-            self.child_stack.append(self.allocator, amp) catch return error.OutOfMemory;
+            self.child_stack.append(self.scratch, amp) catch return error.OutOfMemory;
             const rest_sym = self.tree.appendSymbol("%&", span) catch return error.OutOfMemory;
-            self.child_stack.append(self.allocator, rest_sym) catch return error.OutOfMemory;
+            self.child_stack.append(self.scratch, rest_sym) catch return error.OutOfMemory;
         }
         const params_vec = self.tree.appendChildren(.vector, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(scratch_start);
 
         // Build (fn params body) list using the scratch area.
         const fn_sym = self.tree.appendSymbol("fn", span) catch return error.OutOfMemory;
-        self.child_stack.append(self.allocator, fn_sym) catch return error.OutOfMemory;
-        self.child_stack.append(self.allocator, params_vec) catch return error.OutOfMemory;
-        self.child_stack.append(self.allocator, body_list) catch return error.OutOfMemory;
+        self.child_stack.append(self.scratch, fn_sym) catch return error.OutOfMemory;
+        self.child_stack.append(self.scratch, params_vec) catch return error.OutOfMemory;
+        self.child_stack.append(self.scratch, body_list) catch return error.OutOfMemory;
         const fn_list = self.tree.appendChildren(.list, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(scratch_start);
 

@@ -32,6 +32,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const lexer = @import("lexer.zig");
 const tape = @import("tape.zig");
+const unpoisoned = @import("unpoisoned.zig");
 
 const TokenTag = lexer.TokenTag;
 const Tape = tape.Tape;
@@ -985,9 +986,12 @@ pub const Out = struct {
     fn init(allocator: Allocator, n: usize) Allocator.Error!Out {
         var toks: tape.TokenBuf = try .init(allocator, n / 2 + 2 + SLACK);
         errdefer toks.deinit(allocator);
-        const nls = try allocator.alloc(u32, n / 32 + SLACK);
+        const nls = try unpoisoned.alloc(allocator, u32, n / 32 + SLACK);
         return .{ .toks = toks, .nls = nls };
     }
+
+    /// No columns: a range that contributes no tokens (`par_tape`).
+    pub const empty: Out = .{ .toks = .{ .tags = &.{}, .starts = &.{}, .ends = &.{} }, .nls = &.{} };
 
     /// Token columns only (`indexRange` with `emit_nl = false`), `cap` tokens
     /// plus `SLACK`.
@@ -997,7 +1001,7 @@ pub const Out = struct {
 
     pub fn deinit(self: *Out, allocator: Allocator) void {
         self.toks.deinit(allocator);
-        allocator.free(self.nls);
+        unpoisoned.free(allocator, u32, self.nls);
     }
 
     fn reserveTokens(self: *Out, allocator: Allocator, extra: usize) Allocator.Error!void {

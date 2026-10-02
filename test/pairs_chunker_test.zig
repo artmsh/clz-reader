@@ -136,7 +136,7 @@ fn checkSplit(a: std.mem.Allocator, src: []const u8) !bool {
     var p = try pairs_mod.build(a, t);
     defer p.deinit(a);
     if (!p.balanced or p.has_err) return false;
-    var bp = try Parser.initFromTape(a, t, .{});
+    var bp = try Parser.initFromTape(a, a, t, .{});
     defer bp.deinit();
     var bounds: std.ArrayListUnmanaged(u32) = .empty;
     defer bounds.deinit(a);

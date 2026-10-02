@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const lexer_mod = @import("lexer.zig");
 const ast = @import("ast.zig");
 const tape_index = @import("tape_index.zig");
+const unpoisoned = @import("unpoisoned.zig");
 
 pub const TokenTag = lexer_mod.TokenTag;
 pub const BuildError = error{ OutOfMemory, SourceTooLarge };
@@ -144,11 +145,14 @@ pub const Tape = struct {
         return toks.finish(allocator, newlines, source);
     }
 
+    /// Unpoisoned (`unpoisoned.free`): a safe-mode memset here was most of
+    /// the reader's free time (clz#489).
     pub fn deinit(self: *Tape, allocator: Allocator) void {
-        allocator.free(self.tags);
-        allocator.free(self.starts);
-        allocator.free(self.ends);
-        allocator.free(self.newlines);
+        // Reverse allocation order: an arena reclaims a just-built tape.
+        unpoisoned.free(allocator, u32, self.newlines);
+        unpoisoned.free(allocator, u32, self.ends);
+        unpoisoned.free(allocator, u32, self.starts);
+        unpoisoned.free(allocator, TokenTag, self.tags);
         self.* = undefined;
     }
 
@@ -203,22 +207,6 @@ fn scanNewlines(allocator: Allocator, source: []const u8) Allocator.Error![]u32 
     return out.toOwnedSlice(allocator);
 }
 
-/// `allocator.alloc(T, n)` skipping, outside Debug, the `undefined` poisoning
-/// `alloc` does in safe builds — a memset of every byte, which for stage 1's
-/// upper-bound reservations costs more than the build (clz#478). For buffers
-/// written before they are read. Freed with `allocator.free`.
-pub fn allocUnpoisoned(allocator: Allocator, comptime T: type, n: usize) Allocator.Error![]T {
-    // As `alloc`: no allocator call for nothing (an arena asserts len > 0).
-    if (n == 0 or @sizeOf(T) == 0) return &.{};
-    const bytes = std.math.mul(usize, @sizeOf(T), n) catch return error.OutOfMemory;
-    const p = allocator.rawAlloc(bytes, .of(T), @returnAddress()) orelse return error.OutOfMemory;
-    // Safety: `rawAlloc` returned `bytes` bytes aligned for `T`.
-    const tp: [*]T = @ptrCast(@alignCast(p));
-    // Debug keeps the poison: tests still catch reads before writes.
-    if (builtin.mode == .Debug) @memset(tp[0..n], undefined);
-    return tp[0..n];
-}
-
 /// Stage-1 token columns written by index (`buildScalar`, `tape_index.build`,
 /// `par_tape`). Arrays grow in lockstep; `finish` shrinks them to `len` (an
 /// in-place remap on an arena) and hands ownership to the `Tape`.
@@ -230,18 +218,18 @@ pub const TokenBuf = struct {
 
     /// Columns of `cap` entries, unpoisoned (written before read).
     pub fn init(allocator: Allocator, cap: usize) Allocator.Error!TokenBuf {
-        const tags = try allocUnpoisoned(allocator, TokenTag, cap);
-        errdefer allocator.free(tags);
-        const starts = try allocUnpoisoned(allocator, u32, cap);
-        errdefer allocator.free(starts);
-        const ends = try allocUnpoisoned(allocator, u32, cap);
+        const tags = try unpoisoned.alloc(allocator, TokenTag, cap);
+        errdefer unpoisoned.free(allocator, TokenTag, tags);
+        const starts = try unpoisoned.alloc(allocator, u32, cap);
+        errdefer unpoisoned.free(allocator, u32, starts);
+        const ends = try unpoisoned.alloc(allocator, u32, cap);
         return .{ .tags = tags, .starts = starts, .ends = ends };
     }
 
     pub fn deinit(self: *TokenBuf, allocator: Allocator) void {
-        allocator.free(self.tags);
-        allocator.free(self.starts);
-        allocator.free(self.ends);
+        unpoisoned.free(allocator, u32, self.ends);
+        unpoisoned.free(allocator, u32, self.starts);
+        unpoisoned.free(allocator, TokenTag, self.tags);
     }
 
     pub fn grow(self: *TokenBuf, allocator: Allocator) Allocator.Error!void {

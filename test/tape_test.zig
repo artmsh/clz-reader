@@ -447,14 +447,14 @@ test "tape: buildScalar is the reference build and matches build" {
     }
 }
 
-test "tape: allocUnpoisoned of zero items allocates nothing (an arena asserts len > 0)" {
+test "unpoisoned: alloc of zero items allocates nothing (an arena asserts len > 0)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const empty = try clz.tape.allocUnpoisoned(a, u32, 0);
+    const empty = try clz.unpoisoned.alloc(a, u32, 0);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
     a.free(empty);
-    const some = try clz.tape.allocUnpoisoned(a, u32, 3);
+    const some = try clz.unpoisoned.alloc(a, u32, 3);
     try std.testing.expectEqual(@as(usize, 3), some.len);
     a.free(some);
 }
@@ -468,10 +468,10 @@ test "tape: parallel parse into an arena with empty AST tables" {
     for (0..3000) |_| try src.appendSlice(a, "(x y)\n");
     const pool = try clz.work_pool.WorkPool.create(std.testing.allocator, 3);
     defer pool.destroy(std.testing.allocator);
-    const t = try clz.par_tape.build(a, src.items, pool);
+    const t = try clz.par_tape.build(a, a, src.items, pool);
     var diag: ?clz.parser.Diagnostic = null;
     var fb: clz.par_parse.Fallback = undefined;
-    const tree = try clz.par_parse.parseAllAstParTuned(a, t, .{}, pool, .{}, &diag, &fb);
+    const tree = try clz.par_parse.parseAllAstParTuned(a, a, t, .{}, pool, .{}, &diag, &fb);
     try std.testing.expectEqual(clz.par_parse.Fallback.none, fb);
     try std.testing.expectEqual(@as(usize, 3000), tree.roots().len);
 }

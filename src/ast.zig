@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const value_mod = @import("../data/value.zig");
+const unpoisoned = @import("unpoisoned.zig");
 
 pub const NodeId = u32;
 pub const no_payload: u32 = std.math.maxInt(u32);
@@ -132,27 +133,29 @@ pub const Ast = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Frees the side tables and every `owned` slice.
+    /// Frees the side tables and every `owned` slice, unpoisoned: `owned`
+    /// holds a parallel parse's whole slab, and a safe-mode memset on free
+    /// faulted in every page of it (clz#489).
     pub fn deinit(self: *Ast) void {
-        const allocator = self.allocator;
-        for (self.owned.items) |value| allocator.free(value);
-        self.owned.deinit(allocator);
-        self.nodes.deinit(allocator);
-        self.root_ids.deinit(allocator);
-        self.integers.deinit(allocator);
-        self.floats.deinit(allocator);
-        self.characters.deinit(allocator);
-        self.booleans.deinit(allocator);
-        self.strings.deinit(allocator);
-        self.regexes.deinit(allocator);
-        self.ratios.deinit(allocator);
-        self.big_ints.deinit(allocator);
-        self.big_decimals.deinit(allocator);
-        self.symbols.deinit(allocator);
-        self.keywords.deinit(allocator);
-        self.ranges.deinit(allocator);
-        self.child_ids.deinit(allocator);
-        self.* = init(allocator);
+        const a = self.allocator;
+        for (self.owned.items) |value| unpoisoned.free(a, u8, value);
+        unpoisoned.deinitList(a, []const u8, &self.owned);
+        unpoisoned.deinitList(a, Node, &self.nodes);
+        unpoisoned.deinitList(a, NodeId, &self.root_ids);
+        unpoisoned.deinitList(a, i64, &self.integers);
+        unpoisoned.deinitList(a, f64, &self.floats);
+        unpoisoned.deinitList(a, u21, &self.characters);
+        unpoisoned.deinitList(a, bool, &self.booleans);
+        unpoisoned.deinitList(a, []const u8, &self.strings);
+        unpoisoned.deinitList(a, []const u8, &self.regexes);
+        unpoisoned.deinitList(a, value_mod.Ratio, &self.ratios);
+        unpoisoned.deinitList(a, []const u8, &self.big_ints);
+        unpoisoned.deinitList(a, []const u8, &self.big_decimals);
+        unpoisoned.deinitList(a, []const u8, &self.symbols);
+        unpoisoned.deinitList(a, []const u8, &self.keywords);
+        unpoisoned.deinitList(a, ChildRange, &self.ranges);
+        unpoisoned.deinitList(a, NodeId, &self.child_ids);
+        self.* = init(a);
     }
 
     /// Takes ownership of `slice` (allocated with this AST's allocator); on
