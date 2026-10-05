@@ -472,16 +472,98 @@ fn cpuidEcx1() u32 {
     return ecx;
 }
 
+/// Blocks whose index a build keeps on the stack: `STACK_SMALL` covers value
+/// reads and small sources in a 3 KiB frame, `STACK_LARGE` (a 96 KiB frame,
+/// its own `noinline` function) every source up to 128 KiB, boot `core.clj`
+/// included. Larger sources take the block indexes from `scratch`. A source
+/// of one block is not counted at all (`buildOneBlock`).
+pub const STACK_SMALL = 64;
+pub const STACK_LARGE = 2048;
+
 /// Builds the tape of `Tape.buildScalar` for `source`, classifying blocks with
-/// `C` (a `Classifier`). O(n) time; O(tokens + lines) space.
+/// `C` (a `Classifier`); `allocator` is also the scratch (`buildScratch`).
+/// O(n) time; O(tokens + lines) space.
 pub fn build(comptime C: type, allocator: Allocator, source: []const u8) tape.BuildError!Tape {
+    return buildScratch(C, allocator, allocator, source);
+}
+
+/// `build` with the tape in `allocator` and transient state in `scratch`
+/// (ADR 0002). Two passes, so the columns are allocated once at their final
+/// size (clz#567): the first indexes every block, counts tokens and
+/// newlines and keeps the block indexes (48 B per 64 source bytes; on the
+/// stack up to `STACK_LARGE` blocks, else in `scratch`); the second emits
+/// from the kept indexes. Only hard zones are read twice. A source of one
+/// block takes one pass instead (`buildOneBlock`). With
+/// `scratch == allocator` a source past `STACK_LARGE` blocks leaves its
+/// block indexes behind in an arena. O(n) time; O(tokens + lines) space in
+/// `allocator`, O(n) in `scratch`.
+pub fn buildScratch(comptime C: type, allocator: Allocator, scratch: Allocator, source: []const u8) tape.BuildError!Tape {
     // Same guard as `buildScalar`: the token count (<= len + 1) must fit u32.
     if (source.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
+    const nblocks = (source.len + BLOCK - 1) / BLOCK;
+    if (nblocks <= 1) return buildOneBlock(C, allocator, source);
+    if (nblocks <= STACK_SMALL) return buildOnStack(C, STACK_SMALL, allocator, source);
+    if (nblocks <= STACK_LARGE) return buildOnStack(C, STACK_LARGE, allocator, source);
+    const recs = try unpoisoned.alloc(scratch, BlockIndex, nblocks);
+    defer unpoisoned.free(scratch, BlockIndex, recs);
+    return buildRecorded(C, allocator, source, recs);
+}
+
+/// `buildScratch` for a source of at most one block (a value read), in one
+/// pass: counting cannot pay there. The columns take the worst case instead,
+/// a token and a newline per byte: at most 64 * 13 B over the exact size, less
+/// than the `SLACK` every build reserves on top of its counts (72 * 13 B),
+/// where the second pass added a tenth to the instructions of such a build.
+/// O(1).
+fn buildOneBlock(comptime C: type, allocator: Allocator, source: []const u8) Allocator.Error!Tape {
     const len32: u32 = @intCast(source.len);
-    var out: Out = try .init(allocator, source.len);
-    errdefer out.deinit(allocator);
     const blocks: Blocks = .init(source);
-    const exit = try indexRange(C, true, allocator, &out, &blocks, source, .{}, len32);
+    // `+ 1`: the `.eof` of `finishEof`.
+    var out: Out = try .initSized(allocator, source.len + 1, source.len);
+    errdefer out.deinit(allocator);
+    const exit = try indexRangeTo(C, true, Out, allocator, &out, &blocks, source, .{}, len32);
+    try out.reserveTokens(allocator, 2);
+    finishEof(&out.toks, &out.ne, exit.cursor.st.mode == .string, len32);
+    return out.finish(allocator, source);
+}
+
+/// `buildRecorded` with `N` block indexes in this frame.
+noinline fn buildOnStack(comptime C: type, comptime N: usize, allocator: Allocator, source: []const u8) Allocator.Error!Tape {
+    // A safe build fills an `undefined` local with 0xAA: 96 KiB written, and
+    // every stack page under it faulted in, per build (+33% on `boot.tape`).
+    // Pass 1 writes each slot before pass 2 reads it; nothing else is here to
+    // check.
+    @setRuntimeSafety(false);
+    var recs: [N]BlockIndex = undefined;
+    return buildRecorded(C, allocator, source, &recs);
+}
+
+/// The two passes of `buildScratch` over `recs` (one slot per source block).
+///
+/// Sizing invariant: pass 2 emits exactly what pass 1 counted. Both run
+/// `indexRangeTo` over the same block indexes (`Replay.block` returns what
+/// `Counter.block` stored) and the same `hardZone`, a function of `source`
+/// and its start only, so every branch and every emitted mask is the same.
+/// `Out.initSized` adds `SLACK` to each count, so each `reserveTokens` /
+/// `reserveNewlines` ahead of an emission finds its capacity and nothing
+/// regrows; the reserve calls stay, and are what keeps `emit`'s group-of-8
+/// writes in bounds even if the counts were ever wrong.
+fn buildRecorded(comptime C: type, allocator: Allocator, source: []const u8, recs: []BlockIndex) Allocator.Error!Tape {
+    const len32: u32 = @intCast(source.len);
+    const blocks: Blocks = .init(source);
+    var counter: Counter = .{ .recs = recs };
+    // Only its cursor is used: `Counter` does not count ends, so `clean` is not
+    // meaningful (nor needed: the range is the whole source).
+    const exit = try indexRangeTo(C, true, Counter, allocator, &counter, &blocks, source, .{}, len32);
+
+    // `+ 1`: the `.eof` of `finishEof`.
+    var out: Out = try .initSized(allocator, counter.nt + 1, counter.nn);
+    errdefer out.deinit(allocator);
+    var replay: Replay = .{ .out = &out, .recs = recs[0..counter.nrec] };
+    // Its exit is not the build's: pass 2 never updates the region state.
+    _ = try indexRangeTo(C, true, Replay, allocator, &replay, &blocks, source, .{}, len32);
+    std.debug.assert(replay.next == counter.nrec);
+    std.debug.assert(out.toks.len == counter.nt and out.nn == counter.nn);
     try out.reserveTokens(allocator, 2);
     finishEof(&out.toks, &out.ne, exit.cursor.st.mode == .string, len32);
     return out.finish(allocator, source);
@@ -517,13 +599,20 @@ pub const Exit = struct {
 /// classifies exactly the blocks the whole-source build does.
 /// O(hi - cur.pos) time.
 pub fn indexRange(comptime C: type, comptime emit_nl: bool, allocator: Allocator, out: *Out, blocks: *const Blocks, source: []const u8, cur: Cursor, hi: u32) Allocator.Error!Exit {
+    return indexRangeTo(C, emit_nl, Out, allocator, out, blocks, source, cur, hi);
+}
+
+/// `indexRange` into a sink `S`: `Out` (index and emit), or the two passes
+/// of `buildScratch`, `Counter` (index, count, keep the block indexes) and
+/// `Replay` (emit from the kept indexes).
+fn indexRangeTo(comptime C: type, comptime emit_nl: bool, comptime S: type, allocator: Allocator, out: *S, blocks: *const Blocks, source: []const u8, cur: Cursor, hi: u32) Allocator.Error!Exit {
     // Passed through: a hard zone from an earlier range covers this one.
     if (cur.pos >= hi) return .{ .cursor = cur, .clean = false };
     // Every token open here or started since has ended iff the ends emitted
     // since equal the starts since, plus one for a string open at `cur.pos`
     // (its start was emitted before).
-    const ne0 = out.ne + @intFromBool(cur.st.mode == .string);
-    const nt0 = out.toks.len;
+    const ne0 = out.endCount() + @intFromBool(cur.st.mode == .string);
+    const nt0 = out.tokenCount();
     var st: RState = cur.st;
     var last_t: M = cur.last_t;
     var b: usize = cur.pos / BLOCK;
@@ -539,7 +628,7 @@ pub fn indexRange(comptime C: type, comptime emit_nl: bool, allocator: Allocator
         const base32: u32 = @intCast(base);
         const bp = blocks.ptr(base);
         const valid: M = if (hi - base >= BLOCK) ~@as(M, 0) else below(@intCast(hi - base));
-        const blk = index(C, bp, valid, lo, &st, &last_t, &prev);
+        const blk = out.block(C, bp, valid, lo, &st, &last_t, &prev);
         try out.reserveTokens(allocator, SLACK);
         if (emit_nl) {
             try out.reserveNewlines(allocator, SLACK);
@@ -551,7 +640,7 @@ pub fn indexRange(comptime C: type, comptime emit_nl: bool, allocator: Allocator
         while (h_bits != 0) {
             const h: u32 = @ctz(h_bits);
             out.emit(bp, base32, s & below(h), e & below(h + 1), blk);
-            const r = try hardZone(allocator, out, source, base32 + h);
+            const r = try hardZone(S, allocator, out, source, base32 + h);
             try out.reserveTokens(allocator, SLACK);
             // Past a split: the next range resumes at `r`.
             if (r >= hi and hi < source.len) return .{ .cursor = .{ .pos = r, .end_emitted = true }, .clean = false };
@@ -586,7 +675,7 @@ pub fn indexRange(comptime C: type, comptime emit_nl: bool, allocator: Allocator
     }
     return .{
         .cursor = .{ .pos = hi, .st = st, .last_t = last_t },
-        .clean = st.mode == .none and !st.skip0 and out.ne + nt0 == out.toks.len + ne0,
+        .clean = st.mode == .none and !st.skip0 and out.endCount() + nt0 == out.tokenCount() + ne0,
     };
 }
 
@@ -988,13 +1077,15 @@ pub const Out = struct {
 
     pub const Diag = struct { hard_zones: u32 = 0, lexer_fallbacks: u32 = 0 };
 
-    /// Pre-sized like `buildScalar` (one token per two bytes, one newline
-    /// per 32) plus the `SLACK` every emission reserves, so a small source
-    /// never regrows.
-    fn init(allocator: Allocator, n: usize) Allocator.Error!Out {
-        var toks: tape.TokenBuf = try .init(allocator, n / 2 + 2 + SLACK);
+    /// Columns for `nt` tokens and `nn` newlines, each plus the `SLACK` every
+    /// emission reserves, so a build that emits no more never regrows
+    /// (`buildRecorded`: the exact counts; `buildOneBlock`: the worst case).
+    /// An arena gets one node the size of the whole tape (`tape.presize`).
+    fn initSized(allocator: Allocator, nt: usize, nn: usize) Allocator.Error!Out {
+        try tape.presize(allocator, nt + SLACK, nn + SLACK);
+        var toks: tape.TokenBuf = try .init(allocator, nt + SLACK);
         errdefer toks.deinit(allocator);
-        const nls = try unpoisoned.alloc(allocator, u32, n / 32 + SLACK);
+        const nls = try unpoisoned.alloc(allocator, u32, nn + SLACK);
         return .{ .toks = toks, .nls = nls };
     }
 
@@ -1013,23 +1104,30 @@ pub const Out = struct {
     }
 
     fn reserveTokens(self: *Out, allocator: Allocator, extra: usize) Allocator.Error!void {
-        while (@max(self.toks.len, self.ne) + extra > self.toks.tags.len) try self.toks.grow(allocator);
+        while (@max(self.toks.len, self.ne) + extra > self.toks.tags.len) {
+            @branchHint(.cold);
+            try self.toks.grow(allocator);
+        }
     }
 
     fn reserveNewlines(self: *Out, allocator: Allocator, extra: usize) Allocator.Error!void {
-        if (self.nn + extra <= self.nls.len) return;
-        self.nls = try allocator.realloc(self.nls, @max(self.nls.len * 2, self.nn + extra));
+        if (self.nn + extra > self.nls.len) {
+            @branchHint(.cold);
+            self.nls = try allocator.realloc(self.nls, @max(self.nls.len * 2, self.nn + extra));
+        }
     }
 
     /// Emits starts+tags of `starts` and ends of `ends` (block at `bp`, file
-    /// offset `base`; tag masks from `blk`). Writes in groups of 8, up to 7
-    /// past the counts, into the `SLACK` reserved before each call. O(bits)
-    /// per call.
+    /// offset `base`; tag masks from `blk`). One loop writes both in groups
+    /// of 8, the larger count rounded up, into the `SLACK` reserved before
+    /// each call (the counts are close: a token starts and ends in the same
+    /// call unless it crosses its edge, so one loop exit serves both).
+    /// O(bits) per call.
     ///
     /// Stores go through raw column pointers, with no per-element bounds
     /// check. Bound: a call writes starts/tags at `toks.len ..< toks.len +
     /// 64` and ends at `ne ..< ne + 64` at most (a mask has <= 64 bits, the
-    /// groups of 8 round a count up to at most 64), so it needs
+    /// groups of 8 round the larger count up to at most 64), so it needs
     /// `max(toks.len, ne) + BLOCK` entries in each of the three columns.
     /// Every call site runs `reserveTokens(SLACK)` first (`SLACK >= BLOCK`),
     /// and `TokenBuf` keeps the columns the same length; both are asserted
@@ -1045,8 +1143,11 @@ pub const Out = struct {
         const tags = self.toks.tags.ptr;
         const sp = self.toks.starts.ptr;
         const ep = self.toks.ends.ptr;
+        const ce: usize = @popCount(ends);
+        const ne = self.ne;
         var s = starts;
-        var k = ns;
+        var e = ends;
+        var g: usize = 0;
         while (true) {
             inline for (0..8) |j| {
                 const p: u32 = @ctz(s);
@@ -1054,13 +1155,15 @@ pub const Out = struct {
                 // `+%`: `base + 64` wraps for a source within 64 bytes of
                 // 2^32; only such slack values can wrap.
                 const pp: u6 = @truncate(p);
-                sp[k + j] = base +% p;
+                sp[ns + g + j] = base +% p;
                 const hi: u9 = @as(u9, @as(u1, @truncate(plus1 >> pp))) << 8;
-                tags[k + j] = TAG_LUT[hi | bp[pp]];
+                tags[ns + g + j] = TAG_LUT[hi | bp[pp]];
                 s &= s -% 1;
+                ep[ne + g + j] = base +% @ctz(e); // `+%`: see starts.
+                e &= e -% 1;
             }
-            k += 8;
-            if (k >= ns + cs) break;
+            g += 8;
+            if (g >= @max(cs, ce)) break;
         }
         var c = starts & blk.patch;
         while (c != 0) : (c &= c - 1) {
@@ -1069,18 +1172,7 @@ pub const Out = struct {
         }
         self.toks.len += cs;
 
-        const ce: usize = @popCount(ends);
-        var e = ends;
-        k = self.ne;
-        while (true) {
-            inline for (0..8) |j| {
-                ep[k + j] = base +% @ctz(e); // `+%`: see starts.
-                e &= e -% 1;
-            }
-            k += 8;
-            if (k >= self.ne + ce) break;
-        }
-        self.ne += ce;
+        self.ne = ne + ce;
     }
 
     /// Emits the newline offsets of `nl`, like `emit` (groups of 8 into
@@ -1109,12 +1201,122 @@ pub const Out = struct {
         self.nls = try allocator.realloc(self.nls, self.nn);
         return self.toks.finish(allocator, self.nls, source);
     }
+
+    // The rest of the sink interface of `indexRangeTo`.
+
+    inline fn block(_: *Out, comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RState, last_t: *M, prev: *Prev) BlockIndex {
+        return index(C, bp, valid, p0, st, last_t, prev);
+    }
+
+    /// One hard-zone token; capacity from `reserveTokens(1)`.
+    inline fn hardToken(self: *Out, tag: TokenTag, start: u32, end: u32) void {
+        self.toks.tags[self.toks.len] = tag;
+        self.toks.starts[self.toks.len] = start;
+        self.toks.ends[self.ne] = end;
+        self.toks.len += 1;
+        self.ne += 1;
+    }
+
+    inline fn tokenCount(self: *const Out) usize {
+        return self.toks.len;
+    }
+
+    inline fn endCount(self: *const Out) usize {
+        return self.ne;
+    }
+};
+
+/// Pass 1 of `buildScratch`: the sink that counts the tokens and newlines
+/// `Out` would emit and keeps each block's index in `recs`, in the order
+/// `indexRangeTo` asks for them (at most one per source block: its block
+/// number only grows). Ends are not counted: every token has one.
+const Counter = struct {
+    recs: []BlockIndex,
+    nrec: usize = 0,
+    nt: usize = 0,
+    nn: usize = 0,
+    diag: Out.Diag = .{},
+
+    inline fn block(self: *Counter, comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RState, last_t: *M, prev: *Prev) BlockIndex {
+        const blk = index(C, bp, valid, p0, st, last_t, prev);
+        self.recs[self.nrec] = blk;
+        self.nrec += 1;
+        return blk;
+    }
+
+    inline fn reserveTokens(_: *Counter, _: Allocator, _: usize) Allocator.Error!void {}
+
+    inline fn reserveNewlines(_: *Counter, _: Allocator, _: usize) Allocator.Error!void {}
+
+    inline fn emit(self: *Counter, _: [*]const u8, _: u32, starts: M, _: M, _: BlockIndex) void {
+        self.nt += @popCount(starts);
+    }
+
+    inline fn emitNewlines(self: *Counter, _: u32, nl: M) void {
+        self.nn += @popCount(nl);
+    }
+
+    inline fn hardToken(self: *Counter, _: TokenTag, _: u32, _: u32) void {
+        self.nt += 1;
+    }
+
+    inline fn tokenCount(self: *const Counter) usize {
+        return self.nt;
+    }
+
+    inline fn endCount(_: *const Counter) usize {
+        return 0;
+    }
+};
+
+/// Pass 2 of `buildScratch`: `Out`, with each block's index taken from
+/// `recs` instead of computed (the region state of `indexRangeTo` goes
+/// unused).
+const Replay = struct {
+    out: *Out,
+    recs: []const BlockIndex,
+    next: usize = 0,
+    diag: Out.Diag = .{},
+
+    inline fn block(self: *Replay, comptime _: type, _: [*]const u8, _: M, _: u32, _: *RState, _: *M, _: *Prev) BlockIndex {
+        const blk = self.recs[self.next];
+        self.next += 1;
+        return blk;
+    }
+
+    inline fn reserveTokens(self: *Replay, allocator: Allocator, extra: usize) Allocator.Error!void {
+        return self.out.reserveTokens(allocator, extra);
+    }
+
+    inline fn reserveNewlines(self: *Replay, allocator: Allocator, extra: usize) Allocator.Error!void {
+        return self.out.reserveNewlines(allocator, extra);
+    }
+
+    inline fn emit(self: *Replay, bp: [*]const u8, base: u32, starts: M, ends: M, blk: BlockIndex) void {
+        self.out.emit(bp, base, starts, ends, blk);
+    }
+
+    inline fn emitNewlines(self: *Replay, base: u32, nl: M) void {
+        self.out.emitNewlines(base, nl);
+    }
+
+    inline fn hardToken(self: *Replay, tag: TokenTag, start: u32, end: u32) void {
+        self.out.hardToken(tag, start, end);
+    }
+
+    inline fn tokenCount(self: *const Replay) usize {
+        return self.out.toks.len;
+    }
+
+    inline fn endCount(self: *const Replay) usize {
+        return self.out.ne;
+    }
 };
 
 /// Emits the tokens from hard start `h` until the resume rule holds (see
 /// module doc); returns the resume offset `r`. Each token is `inlineToken`'s
 /// or, failing that, the scalar `Lexer`'s.
-fn hardZone(allocator: Allocator, out: *Out, source: []const u8, h: u32) Allocator.Error!u32 {
+fn hardZone(comptime S: type, allocator: Allocator, out: *S, source: []const u8, h: u32) Allocator.Error!u32 {
     @branchHint(.unlikely);
     if (COUNT_DIAG) out.diag.hard_zones += 1;
     var lx = lexer.Lexer.init(source);
@@ -1131,11 +1333,7 @@ fn hardZone(allocator: Allocator, out: *Out, source: []const u8, h: u32) Allocat
             std.debug.assert(tok.tag != .eof);
             break :lexed Inline{ .tag = tok.tag, .end = lx.pos };
         };
-        out.toks.tags[out.toks.len] = t.tag;
-        out.toks.starts[out.toks.len] = p;
-        out.toks.ends[out.ne] = t.end;
-        out.toks.len += 1;
-        out.ne += 1;
+        out.hardToken(t.tag, p, t.end);
         p = t.end;
         if (p >= source.len or !isAtom(source[p]) or !isAtom(source[p - 1])) return p;
     }

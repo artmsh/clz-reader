@@ -105,12 +105,22 @@ pub const Tape = struct {
     source: []const u8,
 
     /// The tape builder used by the reader: the indexed stage 1
-    /// (`tape_index.zig`), exactly equal to `buildScalar`. O(n) time;
-    /// O(tokens + lines) space.
+    /// (`tape_index.zig`), exactly equal to `buildScalar`. Single-allocator
+    /// convenience for `buildScratch`, for callers whose whole allocation
+    /// dies with the call. O(n) time; O(tokens + lines) space.
     pub fn build(allocator: Allocator, source: []const u8) BuildError!Tape {
+        return buildScratch(allocator, allocator, source);
+    }
+
+    /// `build` with the tape in `allocator` and transient state in `scratch`
+    /// (ADR 0002). The columns are allocated once, at their final size, so an
+    /// arena keeps nothing but the tape (clz#567); `scratch` is used only by
+    /// sources past `tape_index.STACK_LARGE` blocks (128 KiB). O(n) time;
+    /// O(tokens + lines) space in `allocator`.
+    pub fn buildScratch(allocator: Allocator, scratch: Allocator, source: []const u8) BuildError!Tape {
         // Classifier picked once per build (CPUID cached), never per block.
         return switch (tape_index.pick()) {
-            inline else => |c| tape_index.build(tape_index.Picked(c), allocator, source),
+            inline else => |c| tape_index.buildScratch(tape_index.Picked(c), allocator, scratch, source),
         };
     }
 
@@ -205,6 +215,23 @@ fn scanNewlines(allocator: Allocator, source: []const u8) Allocator.Error![]u32 
         if (c == '\n') out.appendAssumeCapacity(@intCast(i));
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// Makes room in an arena for a tape of `nt` tokens and `nn` newlines before
+/// its columns are allocated. `std.heap.ArenaAllocator` sizes a new node at
+/// 1.5x (the node before it + the request), so the four columns asked for
+/// one by one from a fresh arena end in three nodes of 2.4x their bytes
+/// (clz#567). One request of 2/3 of the tape, freed at once, leaves a node
+/// the size of the whole tape instead, and the columns then fill it. Any
+/// other allocator sees a paired alloc and free. Not used by `par_tape`:
+/// there one node cost `read.tape` 4-6% (workers first-touch its pages
+/// together). O(1).
+pub fn presize(allocator: Allocator, nt: usize, nn: usize) Allocator.Error!void {
+    // Columns as `TokenBuf.init` and the newline alloc lay them out, plus the
+    // padding between the byte column and the first u32 one.
+    const total = nt * (@sizeOf(TokenTag) + 2 * @sizeOf(u32)) + nn * @sizeOf(u32) + @alignOf(u32);
+    const room = try unpoisoned.alloc(allocator, u32, (total / 3 * 2 + @sizeOf(u32) - 1) / @sizeOf(u32) + 1);
+    unpoisoned.free(allocator, u32, room);
 }
 
 /// Stage-1 token columns written by index (`buildScalar`, `tape_index.build`,

@@ -92,7 +92,7 @@ pub fn buildTuned(allocator: Allocator, scratch: Allocator, source: []const u8, 
         stats.fallback = .no_pool;
         break :no_pool null;
     };
-    return par orelse Tape.build(allocator, source);
+    return par orelse Tape.buildScratch(allocator, scratch, source);
 }
 
 /// The parallel build, or null (with `stats.fallback` set) when the source
