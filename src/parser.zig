@@ -6,6 +6,7 @@ const Token = lexer_mod.Token;
 const tape_mod = @import("tape.zig");
 const unpoisoned = @import("unpoisoned.zig");
 const datum = @import("datum.zig");
+const dup_keys = @import("dup_keys.zig");
 const value_mod = @import("../data/value.zig");
 const CljVal = value_mod.CljVal;
 
@@ -20,6 +21,29 @@ const ACTIVE_FEATURES = std.StaticStringMap(void).initComptime(.{
 
 pub fn isActiveFeature(keyword_name: []const u8) bool {
     return ACTIVE_FEATURES.has(keyword_name);
+}
+
+/// Largest `%N` a `#(...)` literal may name (clz#583). The reader synthesizes
+/// one parameter per index up to N, so N must be bounded before that; 20 is
+/// the most fixed parameters a JVM `fn*` compiles. `par_parse` plans to the
+/// same bound.
+pub const MAX_FN_ARG: u32 = 20;
+const FN_ARG_TOO_LARGE = std.fmt.comptimePrint("arg literal exceeds %{d}", .{MAX_FN_ARG});
+/// `Diagnostic.msg` of a number token with no value (`08`, `37r1`, `3/0`),
+/// the JVM reader's wording.
+pub const INVALID_NUMBER = "Invalid number";
+
+/// N of a `%N` symbol (`%` followed by decimal digits only), saturated at
+/// `MAX_FN_ARG + 1` so that any digit count is safe; null for every other
+/// symbol (`%`, `%&`, `%x`, `%+1`). O(name).
+pub fn fnArgIndex(name: []const u8) ?u32 {
+    if (name.len < 2 or name[0] != '%') return null;
+    var n: u32 = 0;
+    for (name[1..]) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        n = @min(n * 10 + (c - '0'), MAX_FN_ARG + 1);
+    }
+    return n;
 }
 
 // Grammar: src/zig/reader/grammar.edn is the grammar of record (executable EDN,
@@ -61,11 +85,27 @@ pub const Options = struct {
     borrow_source: bool = false,
     /// Most `parseFormAstOpt` frames that may nest (every recursion passes
     /// through it). A form nested deeper fails with "Nesting too deep".
-    /// Unbounded by default; `par_parse` caps chunk parsers so they fit a
-    /// `WorkPool` worker's stack, and a capped chunk falls back to the
+    /// `MAX_DEPTH` by default; `par_parse` caps chunk parsers lower so they
+    /// fit a `WorkPool` worker's stack, and a capped chunk falls back to the
     /// sequential parse.
-    max_depth: u32 = std.math.maxInt(u32),
+    max_depth: u32 = MAX_DEPTH,
 };
+
+/// Deepest nesting any read accepts (clz#540): source files, `require`,
+/// `read-string`, `clojure.edn/read-string` and `(read)` all parse with it,
+/// so input nested deeper is a syntax error instead of a stack overflow.
+/// One level is one `parseFormAstOpt` frame: a collection, a prefix (`'x`,
+/// `@x`, `#_x`, `#tag x`) or each `^m` of a metadata chain.
+///
+/// Sized for the smallest stack a read runs on, the 8 MiB main thread
+/// (futures and `thread` get 16 MiB), in a Debug build, whose frames are the
+/// largest. Every consumer of a value this deep must fit as well: lowering
+/// (`datum.lower`), printing, `=`, and compiling the form. Measured there
+/// (2026-10): the data consumers still run at twice this depth; the
+/// compiler does for plain forms, but overflows between 1.5x and 2x under
+/// `when` or syntax-quote and between 1x and 1.25x under `for`.
+/// `src/zig/reader/CONTEXT.md` has the numbers.
+pub const MAX_DEPTH: u32 = 512;
 
 /// First parse error encountered, with the offending token's lexeme and 1-based
 /// source location. `lexeme` aliases the source buffer, so it is only valid while
@@ -527,7 +567,7 @@ pub const Parser = struct {
             .big_int => |raw| self.tree.appendBigInt(try self.atom(raw), tok.span),
             .big_int_mag => |m| self.tree.appendBigInt(try self.owned(m.format(self.allocator) catch return error.OutOfMemory), tok.span),
             .ratio => |r| self.tree.appendRatio(r, tok.span),
-            .invalid => return self.failSpanned(error.UnexpectedToken, tok),
+            .invalid => return self.failMsgAt(tok.span, INVALID_NUMBER),
         };
         return id catch return error.OutOfMemory;
     }
@@ -537,7 +577,7 @@ pub const Parser = struct {
         const id = switch (decodeFloat(tok.token.lexeme)) {
             .float => |v| self.tree.appendFloat(v, tok.span),
             .big_decimal => |raw| self.tree.appendBigDecimal(try self.atom(raw), tok.span),
-            .invalid => return self.failSpanned(error.UnexpectedToken, tok),
+            .invalid => return self.failMsgAt(tok.span, INVALID_NUMBER),
         };
         return id catch return error.OutOfMemory;
     }
@@ -654,6 +694,7 @@ pub const Parser = struct {
         const close = self.bump(); // consume '}'
         const count = self.child_stack.items.len - child_start;
         if (count % 2 != 0) return self.failSpanned(error.UnexpectedToken, close); // odd number of forms
+        try self.rejectDuplicateKey(self.child_stack.items[child_start..], 2);
         const id = self.tree.appendChildren(.map, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;
@@ -668,9 +709,17 @@ pub const Parser = struct {
             try self.appendFormOrSpliceToStack();
         }
         const close = self.bump(); // consume '}'
+        try self.rejectDuplicateKey(self.child_stack.items[child_start..], 1);
         const id = self.tree.appendChildren(.set, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;
+    }
+
+    /// Fails at the first key of a `{}` / `#{}` literal that repeats an
+    /// earlier one (`dup_keys`); every `stride`-th of `items` is a key.
+    fn rejectDuplicateKey(self: *Parser, items: []const ast.NodeId, stride: usize) ParseError!void {
+        const dup = (dup_keys.firstDuplicate(&self.tree, items, stride, self.scratch) catch return error.OutOfMemory) orelse return;
+        return self.failMsgAt(self.tree.node(dup).span, dup_keys.MESSAGE);
     }
 
     fn parseWrapperAst(self: *Parser, tag: ast.NodeTag) ParseError!ast.NodeId {
@@ -732,11 +781,12 @@ pub const Parser = struct {
         const body_list = self.tree.appendChildren(.list, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(scratch_start);
 
-        // Walk the body list to collect param info.
+        // Walk the body list to collect param info. `max_n` <= MAX_FN_ARG:
+        // a larger `%N` fails here, before any parameter is synthesized.
         var max_n: u32 = 0;
         var has_percent: bool = false; // bare `%`
         var has_rest: bool = false;
-        self.collectFnLiteralArgs(body_list, &max_n, &has_percent, &has_rest);
+        try self.collectFnLiteralArgs(body_list, &max_n, &has_percent, &has_rest);
 
         // If bare `%` was seen, it counts as position 1.
         if (has_percent and max_n < 1) max_n = 1;
@@ -773,7 +823,7 @@ pub const Parser = struct {
         return fn_list;
     }
 
-    fn collectFnLiteralArgs(self: *const Parser, node_id: ast.NodeId, max_n: *u32, has_percent: *bool, has_rest: *bool) void {
+    fn collectFnLiteralArgs(self: *Parser, node_id: ast.NodeId, max_n: *u32, has_percent: *bool, has_rest: *bool) ParseError!void {
         const n = self.tree.node(node_id);
         switch (n.tag) {
             .symbol => {
@@ -782,15 +832,14 @@ pub const Parser = struct {
                     has_percent.* = true;
                 } else if (std.mem.eql(u8, name, "%&")) {
                     has_rest.* = true;
-                } else if (name.len > 1 and name[0] == '%') {
-                    if (std.fmt.parseInt(u32, name[1..], 10)) |n_val| {
-                        if (n_val > max_n.*) max_n.* = n_val;
-                    } else |_| {}
+                } else if (fnArgIndex(name)) |n_val| {
+                    if (n_val > MAX_FN_ARG) return self.failMsgAt(n.span, FN_ARG_TOO_LARGE);
+                    if (n_val > max_n.*) max_n.* = n_val;
                 }
             },
             .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta => {
                 for (self.tree.children(node_id)) |child_id| {
-                    self.collectFnLiteralArgs(child_id, max_n, has_percent, has_rest);
+                    try self.collectFnLiteralArgs(child_id, max_n, has_percent, has_rest);
                 }
             },
             else => {},
@@ -927,8 +976,13 @@ pub const BigMag = struct {
 };
 
 /// Decodes an `.integer` lexeme: hex (`0x10`, `-0xFF`), radix (`2r101`),
-/// ratio (`3/4`, reduced; integral → integer), `N` big ints, decimal (an
-/// i64 overflow becomes a big int). O(lexeme).
+/// ratio (`3/4`, reduced; integral → integer), octal (`017` is 15), `N` big
+/// ints, decimal (an i64 overflow becomes a big int). O(lexeme).
+///
+/// A leading zero is the JVM reader's (`LispReader.intPattern`): more digits
+/// after it are octal, so `08` and `018` are invalid, and a radix prefix has
+/// none (`08r17`). A ratio's two sides, floats and `M` decimals stay decimal
+/// (`08/2` is 4, `08.5` is 8.5).
 pub fn decodeInteger(lex: []const u8) IntLiteral {
     hex: {
         // 0x10 / -0xFF (the lexer only emits an x marker after a signed zero)
@@ -942,7 +996,9 @@ pub fn decodeInteger(lex: []const u8) IntLiteral {
     if (std.mem.indexOfAny(u8, lex, "rR")) |radix_marker| {
         const negate = lex.len > 0 and lex[0] == '-';
         const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
-        const radix = std.fmt.parseInt(u8, lex[sign_off..radix_marker], 10) catch return .invalid;
+        const prefix = lex[sign_off..radix_marker];
+        if (prefix.len == 0 or prefix[0] == '0') return .invalid;
+        const radix = std.fmt.parseInt(u8, prefix, 10) catch return .invalid;
         if (radix < 2 or radix > 36) return .invalid;
         const digits = lex[radix_marker + 1 ..];
         if (digits.len == 0) return .invalid;
@@ -988,7 +1044,14 @@ pub fn decodeInteger(lex: []const u8) IntLiteral {
             -@as(i128, @intCast(rmag));
         return .{ .ratio = .{ .numerator = rn, .denominator = rd } };
     }
-    if (std.mem.endsWith(u8, lex, "N")) {
+    const big = std.mem.endsWith(u8, lex, "N");
+    {
+        const negate = lex.len > 0 and lex[0] == '-';
+        const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
+        const digits = lex[sign_off .. lex.len - @intFromBool(big)];
+        if (digits.len > 1 and digits[0] == '0') return decodeOctal(digits[1..], negate, big);
+    }
+    if (big) {
         var raw = lex[0 .. lex.len - 1];
         if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
         return .{ .big_int = raw };
@@ -999,6 +1062,24 @@ pub fn decodeInteger(lex: []const u8) IntLiteral {
         error.Overflow => return .{ .big_int = lex },
         else => return .invalid,
     }
+}
+
+/// The octal digits after a literal's leading zero. Up to 128 bits (42
+/// digits; the JVM has no bound): a longer literal is invalid. O(digits).
+fn decodeOctal(digits: []const u8, negate: bool, big: bool) IntLiteral {
+    var mag: u128 = 0;
+    for (digits) |c| {
+        if (c < '0' or c > '7') return .invalid;
+        if (mag >> 125 != 0) return .invalid;
+        mag = mag << 3 | (c - '0');
+    }
+    // -2^63 has no positive i64, so the sign is applied in i128.
+    const I64_MIN_MAG: u128 = 1 << 63;
+    if (!big and mag <= I64_MIN_MAG) {
+        const signed: i128 = if (negate) -@as(i128, @intCast(mag)) else @intCast(mag);
+        if (std.math.cast(i64, signed)) |v| return .{ .integer = v };
+    }
+    return .{ .big_int_mag = .{ .negative = negate and mag != 0, .mag = mag } };
 }
 
 /// A `.float` token's value.

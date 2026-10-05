@@ -30,6 +30,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lexer_mod = @import("lexer.zig");
 const pairs = @import("pairs.zig");
+const parser = @import("parser.zig");
 
 const Lexer = lexer_mod.Lexer;
 const TokenTag = lexer_mod.TokenTag;
@@ -69,7 +70,8 @@ pub const Feed = struct {
     /// - a dispatch prefix that starts a top-level form (`#?`, `#?@`, `#:ns`,
     ///   `#tag`) or the token after it became final: the parser can reject
     ///   those before their form arrives;
-    /// - a bracket error or a depth-0 `.err` token appeared.
+    /// - a bracket error or a depth-0 `.err` token appeared;
+    /// - the input went past the parser's nesting limit (`tooDeep`).
     /// Never misses a form end. It may fire early, since `#?(...)` counts as
     /// a form although it may read as nothing — the parser decides.
     boundary: bool,
@@ -102,13 +104,70 @@ pub const FormTracker = struct {
     tail: ?Grow = null,
     /// The last final token was a depth-0 dispatch prefix (`commit`).
     after_dispatch: bool = false,
+    /// Parser frames of the prefixes just before here, inside a bracket
+    /// (`prefixes` holds the depth-0 ones): a lower bound, kept across the
+    /// metadata form of a `^` and dropped at any other form.
+    inner: u32 = 0,
+    /// What the last final token was, where the next one counts differently.
+    last: Last = .other,
+    /// Open brackets that are no parser frame (`Open.frame`).
+    unframed: u32 = 0,
+    /// `tooDeep` has reported this input.
+    deep: bool = false,
+    /// Set in counting mode (`counting`), where `open` and `prefixes` stay
+    /// empty and `counts` stands for them.
+    counts: ?Counts = null,
+    /// Where the last `feed` saw a top-level form end with no prefix left
+    /// waiting (the end of its last token), if it did. Tokens after it may
+    /// have been applied in the same `feed` (`1[`: the number, then `[`).
+    form_end: ?u32 = null,
     /// Input length at the previous `feed` (inputs only grow).
     fed: u32 = 0,
     /// Bytes scanned so far (lexer, string and comment scans): the measure
     /// the linear-work tests bound.
     scanned: u64 = 0,
 
-    const Open = struct { start: u32, closer: TokenTag };
+    const Open = struct {
+        start: u32,
+        closer: TokenTag,
+        /// False for the `(` of `#?@(`: the parser reads its branches in the
+        /// frame of the collection around it.
+        frame: bool = true,
+        /// `inner` once this bracket closes: it is the metadata form of a
+        /// `^` under a bracket, and the chain it is part of goes on.
+        chain: u32 = 0,
+    };
+
+    /// The nesting of a form in O(1), for finding where it ends and nothing
+    /// else: bracket kinds are not kept (any closer closes), there is no
+    /// boundary before the form's end and no nesting limit. Entered with
+    /// the form already begun (`counting`).
+    const Counts = struct {
+        /// Open brackets.
+        depth: u64,
+        /// Depth-0 prefixes that end the walk of `formEnd` when a form
+        /// reaches them: `^` (it then waits for its target) and `#_`. The
+        /// other prefixes complete with the form after them, so they need
+        /// no count, and a form ends the top-level one once no stop is left.
+        stops: u64,
+        /// The outermost prefix is a `#_`: its form ends the top-level form.
+        bottom_discard: bool,
+
+        /// A form ended at depth 0; true iff the top-level form did.
+        fn formEnd(self: *Counts) bool {
+            if (self.stops == 0) return true;
+            self.stops -= 1;
+            return self.stops == 0 and self.bottom_discard;
+        }
+    };
+
+    const Last = enum {
+        other,
+        /// `#?@`: its `(` is no frame.
+        splice,
+        /// A `^` under a bracket: its metadata form comes next.
+        inner_meta,
+    };
 
     /// What a depth-0 prefix still needs, as `Parser` reads it.
     const Prefix = enum(u8) {
@@ -118,6 +177,9 @@ pub const FormTracker = struct {
         wrap,
         /// `^`: the metadata form, then the target.
         meta,
+        /// `#?`, `#?@`, `#:ns`: as `wrap`, but one parser frame together
+        /// with the bracket that must follow.
+        fused,
         /// `#_`: one form, and nothing is left of either.
         discard,
     };
@@ -147,6 +209,42 @@ pub const FormTracker = struct {
         self.* = .{ .open = self.open, .prefixes = self.prefixes };
     }
 
+    /// A tracker in counting mode (`Counts`) that has seen this one's final
+    /// tokens and no input after them (`input[0..Feed.end]` of the last
+    /// `feed`), with offsets restarting at 0: its next `feed` takes the
+    /// input from `Feed.end` on. It owns no memory and never allocates.
+    pub fn counting(self: *const FormTracker) FormTracker {
+        var stops: u64 = 0;
+        for (self.prefixes.items) |p| stops += @intFromBool(p == .meta or p == .discard);
+        return .{ .counts = .{
+            .depth = self.open.items.len,
+            .stops = stops,
+            .bottom_discard = self.prefixes.items.len > 0 and self.prefixes.items[0] == .discard,
+        } };
+    }
+
+    /// Forgets the input no later `feed` reads again and returns its length
+    /// k: the caller drops `input[0..k]` and feeds what is left, growing.
+    /// What stays is the token open at the end; of a string or comment
+    /// left open, nothing (its scan resumes at the next byte). For counting
+    /// mode, which keeps no offsets.
+    pub fn dropFinal(self: *FormTracker) u32 {
+        const k = switch (self.pending) {
+            .none => self.pos,
+            .string => |s| @min(s.scan, self.fed),
+            .comment => |from| @min(from, self.fed),
+        };
+        switch (self.pending) {
+            .none => {},
+            .string => |*s| s.* = .{ .start = 0, .tag = s.tag, .scan = s.scan - k },
+            .comment => |*from| from.* -= k,
+        }
+        self.pos = 0;
+        self.fed -= k;
+        self.form_end = null;
+        return k;
+    }
+
     pub fn status(self: *const FormTracker) Status {
         if (self.bad) |m| return .{ .invalid = m };
         if (self.pending == .string) return .{ .incomplete = self.pending.string.start };
@@ -163,6 +261,7 @@ pub const FormTracker = struct {
         std.debug.assert(n >= self.fed);
         const prev = self.fed;
         self.fed = n;
+        self.form_end = null;
         if (self.bad) |m| return .{ .status = .{ .invalid = m }, .boundary = false, .end = self.pos };
         // The open token only grew: nothing became final. Keeps a long token
         // fed byte by byte O(1) per byte instead of a re-lex of the token.
@@ -258,17 +357,59 @@ pub const FormTracker = struct {
         return .{ .status = self.status(), .boundary = fired, .end = self.pos };
     }
 
+    /// `commit` in counting mode: true iff the top-level form ended or a
+    /// closer came with nothing open.
+    fn count(self: *FormTracker, c: *Counts, t: Tok) bool {
+        // The form ended earlier in this feed (`1[`: at the number): what
+        // follows is the next form's.
+        if (self.form_end != null) return false;
+        const ended = switch (t.tag) {
+            .lparen, .hash_fn, .lbracket, .lbrace, .hash_set => {
+                c.depth += 1;
+                return false;
+            },
+            .rparen, .rbracket, .rbrace => blk: {
+                if (c.depth == 0) {
+                    self.bad = .{ .closer = t.start, .opener = null };
+                    return true;
+                }
+                c.depth -= 1;
+                break :blk c.depth == 0 and c.formEnd();
+            },
+            .integer, .float, .character, .string, .regex, .symbol, .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false => c.depth == 0 and c.formEnd(),
+            .meta, .hash_discard => {
+                if (c.depth == 0) c.stops += 1;
+                return false;
+            },
+            .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote, .hash_cond, .hash_cond_splice, .namespaced_map, .tagged_literal, .err, .eof => false,
+        };
+        if (ended) self.form_end = t.end;
+        return ended;
+    }
+
     /// Applies a final token; returns whether it is a candidate boundary.
     fn commit(self: *FormTracker, allocator: Allocator, t: Tok) Allocator.Error!bool {
+        if (self.counts) |*c| return self.count(c, t);
         const top_level = self.open.items.len == 0;
         // The token after a dispatch prefix that starts a top-level form is
         // where the parser rejects a bad one (`#:x @{}`, `#?[]`).
         const after_dispatch = self.after_dispatch;
         self.after_dispatch = false;
+        const inner = self.inner;
+        self.inner = 0;
+        const last = self.last;
+        self.last = .other;
         switch (t.tag) {
             .lparen, .hash_fn, .lbracket, .lbrace, .hash_set => {
-                try self.open.append(allocator, .{ .start = t.start, .closer = pairs.closerFor(t.tag).? });
-                return after_dispatch;
+                const frame = last != .splice;
+                try self.open.append(allocator, .{
+                    .start = t.start,
+                    .closer = pairs.closerFor(t.tag).?,
+                    .frame = frame,
+                    .chain = if (last == .inner_meta) inner else 0,
+                });
+                if (!frame) self.unframed += 1;
+                return after_dispatch or self.tooDeep();
             },
             .rparen, .rbracket, .rbrace => {
                 const top = self.open.getLastOrNull() orelse {
@@ -280,11 +421,16 @@ pub const FormTracker = struct {
                     return true;
                 }
                 _ = self.open.pop();
-                return self.open.items.len == 0 and self.formEnd();
+                if (!top.frame) self.unframed -= 1;
+                self.inner = top.chain;
+                return self.open.items.len == 0 and self.formEnd(t.end);
             },
             .integer, .float, .character, .string, .regex, .symbol, .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false => {
-                if (!top_level) return false;
-                return self.formEnd() or after_dispatch;
+                if (!top_level) {
+                    if (last == .inner_meta) self.inner = inner;
+                    return false;
+                }
+                return self.formEnd(t.end) or after_dispatch;
             },
             // The parser fails here whatever the prefixes before it wait for.
             .err => return top_level,
@@ -294,27 +440,56 @@ pub const FormTracker = struct {
             // top-level form is tried that early: inside a chain (`#a #b #c
             // x`) every link would cost a parse of the whole chain.
             .hash_cond, .hash_cond_splice, .namespaced_map, .tagged_literal => {
-                if (!top_level) return false;
+                // Only `#tag` is a frame of its own (`Prefix.fused`).
+                const fused = t.tag != .tagged_literal;
+                if (t.tag == .hash_cond_splice) self.last = .splice;
+                if (!top_level) {
+                    self.inner = inner + @intFromBool(!fused);
+                    return self.tooDeep();
+                }
                 const starts_form = self.prefixes.items.len == 0;
-                try self.prefixes.append(allocator, .wrap);
+                try self.prefixes.append(allocator, if (fused) .fused else .wrap);
                 self.after_dispatch = starts_form;
-                return starts_form or after_dispatch;
+                return starts_form or after_dispatch or self.tooDeep();
             },
             // The datum a prefix applies to ends later.
             .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote => {
-                if (top_level) try self.prefixes.append(allocator, .wrap);
-                return after_dispatch;
+                if (top_level) try self.prefixes.append(allocator, .wrap) else self.inner = inner + 1;
+                return after_dispatch or self.tooDeep();
             },
             .meta => {
-                if (top_level) try self.prefixes.append(allocator, .meta);
-                return after_dispatch;
+                if (top_level) try self.prefixes.append(allocator, .meta) else {
+                    self.inner = inner + 1;
+                    self.last = .inner_meta;
+                }
+                return after_dispatch or self.tooDeep();
             },
             .hash_discard => {
-                if (top_level) try self.prefixes.append(allocator, .discard);
-                return after_dispatch;
+                if (top_level) try self.prefixes.append(allocator, .discard) else self.inner = inner + 1;
+                return after_dispatch or self.tooDeep();
             },
             .eof => return after_dispatch,
         }
+    }
+
+    /// True iff the token just applied took the input one past the nesting
+    /// `Parser` reads (`parser.MAX_DEPTH`). Counted are the `parseFormAstOpt`
+    /// frames open at this token: a bracket, a prefix waiting for its form,
+    /// `#?(` and `#:ns{` as one each, the `(` of `#?@(` as none. The count
+    /// is a lower bound, never more than the parser's (a prefix under a
+    /// bracket counts until the next form that is not its metadata; a
+    /// metadata form that is itself a prefix ends the count), so the
+    /// parser rejects the input at or before this token. Reporting a boundary here
+    /// lets a reader of an endless `(((…` or `'''…` stream fail after
+    /// O(MAX_DEPTH) bytes instead of buffering it all. True once per input
+    /// (`deep`): the parse it asks for fails, and no later one can differ.
+    fn tooDeep(self: *FormTracker) bool {
+        if (self.deep) return false;
+        const fused = self.prefixes.getLastOrNull() == .fused;
+        const frames = self.open.items.len - self.unframed + self.prefixes.items.len - @intFromBool(fused) + self.inner;
+        if (frames <= parser.MAX_DEPTH) return false;
+        self.deep = true;
+        return true;
     }
 
     /// A form ended at depth 0: gives it to the prefixes waiting for one,
@@ -322,17 +497,21 @@ pub const FormTracker = struct {
     /// prefix around it waiting; `^` takes two). True iff none is left
     /// waiting: a top-level form ended, or a top-level `#_` dropped one.
     /// A loop, not recursion: O(prefixes completed), each popped once.
-    fn formEnd(self: *FormTracker) bool {
+    fn formEnd(self: *FormTracker, end: u32) bool {
         while (self.prefixes.pop()) |p| switch (p) {
             // Completed: the prefix is itself the form its parent waits for.
-            .wrap => {},
+            .wrap, .fused => {},
             .meta => {
                 // Its slot was just freed: no allocation.
                 self.prefixes.appendAssumeCapacity(.wrap);
                 return false;
             },
-            .discard => return self.prefixes.items.len == 0,
+            .discard => {
+                if (self.prefixes.items.len != 0) return false;
+                break;
+            },
         };
+        self.form_end = end;
         return true;
     }
 };

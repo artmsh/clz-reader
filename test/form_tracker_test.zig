@@ -321,7 +321,9 @@ test "boundary: a prefix chain of any length is O(1) candidates, on an explicit 
             }
         }
         errdefer std.debug.print("chain of {s}: {d} candidates, last at {d} of {d}\n", .{ c.link, n, last, src.len });
-        try testing.expect(n >= 1 and n <= c.max_hits);
+        // One more where the chain goes past the parser's nesting limit: its
+        // reader fails there instead of buffering the rest (clz#540).
+        try testing.expect(n >= 1 and n <= c.max_hits + 1);
         try testing.expectEqual(src.len - 1, last);
         try testing.expectEqual(@as(usize, 0), t.prefixes.items.len);
         try testing.expect(t.scanned <= 4 * src.len);
@@ -426,6 +428,86 @@ test "boundary: a long atom, string or comment fires once at its end" {
     try testing.expectEqualSlices(usize, &.{100_000}, try hits(a, try shape(a, "", "a", 100_000, " ")));
     try testing.expectEqualSlices(usize, &.{100_001}, try hits(a, try shape(a, "\"", "a", 100_000, "\" ")));
     try testing.expectEqualSlices(usize, &.{}, try hits(a, try shape(a, ";", "a", 100_000, "\n")));
+}
+
+// --- the nesting-limit candidate (clz#540) ---
+
+/// Feeds `src` a byte at a time; the end of the final tokens (`Feed.end`) at
+/// the feed that set `deep`, or null if none did.
+fn deepAt(a: std.mem.Allocator, src: []const u8) !?u32 {
+    var t: ft.FormTracker = .{};
+    defer t.deinit(a);
+    for (0..src.len) |i| {
+        const fed = try t.feed(a, src[0 .. i + 1]);
+        if (t.deep) {
+            try testing.expect(fed.boundary);
+            return fed.end;
+        }
+    }
+    return null;
+}
+
+/// The parse a reader makes at the candidate fails, and not for want of
+/// input: it throws there instead of waiting for more.
+fn expectRejected(a: std.mem.Allocator, src: []const u8) !void {
+    var p = try clz.parser.Parser.init(a, src, .{});
+    if (p.parseAllAst()) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expect(!p.failedAtEnd());
+}
+
+test "boundary: every nesting shape reaches the limit candidate, where the parser rejects the input" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Shape = struct { head: []const u8 = "", unit: []const u8 };
+    for ([_]Shape{
+        .{ .unit = "(" },                       .{ .unit = "[" },                       .{ .unit = "{:k " },
+        .{ .unit = "#{" },                      .{ .unit = "#(" },                      .{ .unit = "'" },
+        .{ .unit = "`" },                       .{ .unit = "~" },                       .{ .unit = "~@" },
+        .{ .unit = "@" },                       .{ .unit = "#'" },                      .{ .unit = "^:a " },
+        .{ .unit = "^{:a 1} " },                .{ .unit = "#_" },                      .{ .unit = "#t " },
+        .{ .unit = "'(" },                      .{ .unit = "#?(:clj " },                .{ .unit = "#:a{:k " },
+        .{ .unit = "#::{:k " },                 .{ .head = "[", .unit = "#?@(:clj [" }, .{ .head = "(", .unit = "'" },
+        .{ .head = "(", .unit = "#_" },         .{ .head = "(", .unit = "#t " },        .{ .head = "(", .unit = "^:a " },
+        .{ .head = "(", .unit = "^{:a 1} " },   .{ .head = "[", .unit = "^[a] " },      .{ .head = "[", .unit = "#?(:clj " },
+        .{ .head = "{:k ", .unit = "#:a{:k " },
+    }) |s| {
+        errdefer std.debug.print("shape {s}{s}...\n", .{ s.head, s.unit });
+        const src = try shape(a, s.head, s.unit, 2 * clz.parser.MAX_DEPTH, "");
+        const end = try deepAt(a, src) orelse return error.TestUnexpectedResult;
+        try expectRejected(a, src[0..end]);
+    }
+}
+
+test "boundary: the limit candidate never comes while the parser still accepts (random nesting)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nest = [_][]const u8{
+        "(",                "[",         "{:k ",       "#{",   "#(",       "'",  "`",   "~",        "~@",         "@",       "#'",
+        "^:a ",             "^{:a 1} ",  "^[a] ",      "^'a ", "^^:b :a ", "#_", "#t ", "#?(:clj ", "#?@(:clj [", "#:a{:k ", "#::{:k ",
+        "#?(:cljs 1 :clj ", "'#?(:clj ", "#t #:a{:k ",
+    };
+    const flat = [_][]const u8{ "x ", "(a) ", "\"s\" ", "#_x ", "^:m y ", "1 ", "[[]] ", "#?(:clj 1) ", "\\( " };
+    var prng = std.Random.DefaultPrng.init(0x540);
+    const rnd = prng.random();
+    var fired: usize = 0;
+    for (0..200) |_| {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        if (rnd.boolean()) try src.appendSlice(a, "[");
+        // A few shapes per input, so that runs of one shape get deep.
+        var pick: [3]usize = undefined;
+        for (&pick) |*p| p.* = rnd.uintLessThan(usize, nest.len);
+        for (0..1200) |_| {
+            if (rnd.uintLessThan(u8, 8) == 0) try src.appendSlice(a, flat[rnd.uintLessThan(usize, flat.len)]);
+            try src.appendSlice(a, nest[pick[rnd.uintLessThan(usize, pick.len)]]);
+        }
+        errdefer std.debug.print("input {s}...\n", .{src.items[0..@min(src.items.len, 200)]});
+        const end = try deepAt(a, src.items) orelse continue;
+        fired += 1;
+        try expectRejected(a, src.items[0..end]);
+    }
+    try testing.expect(fired > 50);
 }
 
 // --- Clojure builtin smoke tests ---

@@ -112,10 +112,19 @@
 
   ;; ---- numbers (as lexer.zig readNumber + parser.zig parse{Integer,Float}Ast) ----
   :number [[:integer] [:float] [:ratio] [:big_int] [:big_decimal]]
-  :integer [[:sign? :digits]
+  ;; A leading zero is the JVM's (LispReader intPattern): the digits after it
+  ;; are octal (`017` is 15; `08` is no number) and a radix prefix has none.
+  ;; Ratios, floats and M decimals read their digits as decimal.
+  :integer [[:sign? :dec]
+            [:sign? "0" :oct+]
             [:sign? "0" :x :hex+]
-            [:sign? :digits :r :sym-char :sym-chars]]
-  :big_int [[:sign? :digits "N"]]
+            [:sign? :radix :r :sym-char :sym-chars]]
+  :big_int [[:sign? :dec "N"] [:sign? "0" :oct+ "N"]]
+  :dec [["0"] [:nonzero :digits*]]
+  :radix [[:nonzero] [:nonzero :digit]]
+  :nonzero [[[:range \1 \9]]]
+  :oct+ [[:oct] [:oct+ :oct]]
+  :oct [[[:range \0 \7]]]
   :ratio [[:sign? :digits "/" :digits]]
   :float [[:sign? :digits "." :digits*]
           [:sign? :digits "." :digits* :exp]

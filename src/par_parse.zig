@@ -48,6 +48,7 @@ const tape_mod = @import("tape.zig");
 const parser_mod = @import("parser.zig");
 const pairs_mod = @import("pairs.zig");
 const chunker = @import("chunker.zig");
+const dup_keys = @import("dup_keys.zig");
 const wp = @import("work_pool.zig");
 const unpoisoned = @import("unpoisoned.zig");
 const Tape = tape_mod.Tape;
@@ -332,9 +333,10 @@ const IS_ATOM = blk: {
     break :blk lut;
 };
 
-/// Largest `%N` a plan covers in one `#(`; a chunk with a larger one runs
-/// sequentially. Bounds the plan's arithmetic and its reservations.
-const MAX_FN_PARAM: u32 = 64;
+/// Largest `%N` a plan covers in one `#(`: the reader's bound. A chunk with
+/// a larger one runs sequentially, where the parser rejects it (clz#583).
+/// Bounds the plan's arithmetic and its reservations.
+const MAX_FN_PARAM: u32 = parser_mod.MAX_FN_ARG;
 /// `#(` literals open at once that a plan tracks (clz reads a nested `#(`;
 /// the outer literal's parameters include the inner one's).
 const MAX_FN_NEST = 8;
@@ -354,11 +356,11 @@ fn narrow(n: u64, fits: *bool) u32 {
 }
 
 /// The parameter count `Parser.parseFnLiteralAst` derives from symbol `lx`
-/// inside a `#(`: `%` is 1, `%N` is N, anything else (`%&` included) 0.
+/// inside a `#(`: `%` is 1, `%N` is N (`MAX_FN_PARAM + 1` for any N past the
+/// bound), anything else (`%&` included) 0.
 fn fnParam(lx: []const u8) u32 {
-    if (lx.len == 0 or lx[0] != '%') return 0;
-    if (lx.len == 1) return 1;
-    return std.fmt.parseInt(u32, lx[1..], 10) catch 0;
+    if (lx.len == 1 and lx[0] == '%') return 1;
+    return parser_mod.fnArgIndex(lx) orelse 0;
 }
 
 /// Bytes an FBA needs for `n` `T`s, alignment padding included.
@@ -394,10 +396,16 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     var depth: usize = 0;
     var params: u64 = 0; // Σ over `#(` of its synthesized `%N` count
     var fits = true;
+    // Most tokens inside one `{}` / `#{}`: at least its key count, which
+    // sizes the duplicate check's sort array (`dup_keys`). One literal's array is
+    // live at a time and is the slab's last allocation, so the largest covers all.
+    var max_keys: usize = 0;
     for (c.lo..c.hi) |i| {
         const tag = t.tags[i];
         counts[@intFromEnum(tag)] += 1;
-        if (tag == .hash_fn) {
+        if (tag == .lbrace or tag == .hash_set) {
+            max_keys = @max(max_keys, job.pairs[i] - i - 1);
+        } else if (tag == .hash_fn) {
             if (depth == MAX_FN_NEST) {
                 fits = false;
             } else {
@@ -468,6 +476,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     bytes += reservation(ast.Node, pl.cap) + 2 * reservation(ast.NodeId, pl.cap);
     inline for (TABLE_FIELDS) |name| bytes += reservation(Elem(name), pl.tables[@intFromEnum(@field(PayloadTable, name))]);
     bytes += reservation([]const u8, pl.owned) + reservation(ast.NodeId, pl.roots);
+    bytes += dup_keys.scratchBytes(max_keys) + dup_keys.SCRATCH_ALIGN - 1;
     pl.slab = std.mem.alignForward(usize, bytes, 16);
     job.states[ci] = .{ .plan = pl, .slab = &.{}, .out = undefined, .ok = false, .base = .{} };
 }

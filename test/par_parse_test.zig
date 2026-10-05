@@ -634,6 +634,31 @@ test "par_parse: parseAllAstPar clears diag and reports the sequential diagnosti
     try testing.expect(diag == null);
 }
 
+test "par_parse: a repeated key or an invalid number in any chunk is the sequential diagnostic (clz#560)" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    for ([_]struct { bad: []const u8, msg: []const u8, lexeme: []const u8 }{
+        .{ .bad = "(when x {:a 1 :a 2})", .msg = "Duplicate key", .lexeme = ":a" },
+        .{ .bad = "#_#{1 2 3 4 5 6 7 8 9 10 [k] 12 [k]}", .msg = "Duplicate key", .lexeme = "[k]" },
+        .{ .bad = "[1 08]", .msg = "Invalid number", .lexeme = "08" },
+    }) |c| {
+        const head = try manyForms(a, "(a) {:k 1 :j 2} #{1 2 3 4 5 6 7 8 9 10} 017", 1500);
+        defer a.free(head);
+        const src = try std.mem.concat(a, u8, &.{ head, " ", c.bad, " ", head });
+        defer a.free(src);
+        var t = try Tape.build(a, src);
+        defer t.deinit(a);
+        const seq = try sequential(a, t, .{});
+        try testing.expect(seq.tree == null);
+        try testing.expectEqualStrings(c.msg, seq.diag.?.msg.?);
+        try testing.expectEqualStrings(c.lexeme, seq.diag.?.lexeme);
+        var diag: ?Diagnostic = null;
+        try testing.expectError(error.UnexpectedToken, pp.parseAllAstPar(a, a, t, .{}, pool, &diag));
+        try testing.expect(diagEql(diag, seq.diag));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // (h) nesting depth (clz#476)
 
@@ -705,13 +730,72 @@ test "parser: max_depth counts every recursive shape once per level" {
         // >= 1 frame per level, and a failing limit is below the need.
         try testing.expect(k20 - k10 >= 10);
         try testing.expect(!try parsesWithin(a, s20, k20 - 1));
-        // Unbounded by default.
+        // The default is the reader's limit, far above real nesting.
         var t = try Tape.build(a, s20);
         defer t.deinit(a);
         var p = try Parser.initFromTape(a, a, t, .{});
         defer p.deinit();
+        try testing.expectEqual(clz.parser.MAX_DEPTH, p.opts.max_depth);
         var tree = try p.parseAllAst();
         tree.deinit();
+    }
+}
+
+/// The default parse of `src` fails with "Nesting too deep", away from the
+/// end of input (so a value read reports it instead of waiting for more).
+fn expectTooDeep(a: Allocator, src: []const u8) !void {
+    var t = try Tape.build(a, src);
+    defer t.deinit(a);
+    var p = try Parser.initFromTape(a, a, t, .{});
+    defer p.deinit();
+    try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    try testing.expectEqualStrings("Nesting too deep", p.diag.?.msg.?);
+    try testing.expect(!p.failedAtEnd());
+}
+
+test "parser: input nested 100k and 1M deep is a syntax error, not a stack overflow (clz#540)" {
+    // Every recursion of the parser, closed and left open (as `read-string`
+    // sees `(((`...). No testing.allocator: it records a stack trace per
+    // allocation, and the 1M-token tapes are the point here, not leaks.
+    const a = std.heap.smp_allocator;
+    for (deep_shapes) |sh| {
+        for ([_]usize{ 100_000, 1_000_000 }) |d| {
+            const src = try deepSource(a, sh, d);
+            defer a.free(src);
+            try expectTooDeep(a, src);
+            // Openers only: the limit, not "unterminated", is the error.
+            try expectTooDeep(a, src[0 .. sh.pre.len + d * sh.open.len]);
+        }
+    }
+}
+
+test "parser: a form nested exactly MAX_DEPTH parses, lowers, prints, compares and hashes (clz#540)" {
+    // The limit is only as good as the stack every consumer of a value that
+    // deep needs: this runs each of them at the limit on the test thread.
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const CljVal = clz.value.CljVal;
+    // `x` innermost; `#foo` has no reader, `#_` and `#?@` yield no value of
+    // that depth, `#(` nests fn literals (their own bound applies).
+    for ([_]DeepShape{ deep_shapes[0], deep_shapes[1], deep_shapes[2], deep_shapes[3], deep_shapes[5], deep_shapes[6], deep_shapes[7], deep_shapes[8], deep_shapes[9], deep_shapes[10], deep_shapes[11], deep_shapes[14], deep_shapes[16] }) |sh| {
+        const src = try deepForms(a, sh, clz.parser.MAX_DEPTH, 1);
+        var vals: [2]CljVal = undefined;
+        for (&vals) |*v| {
+            var p = try Parser.init(a, src, .{});
+            v.* = try p.parseForm();
+        }
+        var w: std.Io.Writer.Allocating = .init(a);
+        try vals[0].prValue(.{ .alloc = a }, null, &w.writer);
+        // Metadata chains and `#?` print as their innermost form.
+        try testing.expect(w.written().len >= 1);
+        try testing.expect(vals[0].eql(vals[1]));
+        // `put` hashes the key; `get` hashes and compares it.
+        const m = try clz.value.PersistentHashMap.empty.put(a, vals[0], .nil);
+        try testing.expect(m.get(vals[1]) != null);
+        // One level more is rejected.
+        const over = try deepForms(a, sh, clz.parser.MAX_DEPTH + 1, 1);
+        try expectTooDeep(a, over);
     }
 }
 
@@ -846,11 +930,10 @@ test "par_parse: plans cover big numbers, ratios, `#()` and `(Object.)` without 
     for ([_]u32{ 0, 7, 64 }) |nc| {
         try testing.expectEqual(pp.Fallback.none, try parseTwoAlloc(a, buf.items, pool, .{ .chunks = nc }));
     }
-    // Up to `MAX_FN_PARAM` (64) a `#(` is planned; past it, or past
-    // `MAX_FN_NEST` (8) open `#(`, the chunk runs sequentially.
+    // Up to the reader's `%N` bound (`parser.MAX_FN_ARG`, 20) a `#(` is
+    // planned; past `MAX_FN_NEST` (8) open `#(` the chunk runs sequentially.
     for ([_]struct { []const u8, pp.Fallback }{
-        .{ "#(+ %1 %64)", .none },
-        .{ "#(+ %1 %65)", .chunk_failed },
+        .{ "#(+ %1 %20)", .none },
         .{ "#(#(#(#(#(#(#(#(%1))))))))", .none },
         .{ "#(#(#(#(#(#(#(#(#(%1)))))))))", .chunk_failed },
     }) |case| {
@@ -871,6 +954,14 @@ fn repeatForm(a: Allocator, form: []const u8, n: usize) ![]u8 {
     return buf.toOwnedSlice(a);
 }
 
+/// "1 2 ... 400": 400 distinct set keys, or the 200 keys and 200 values of a map.
+const NUMBERS_400 = blk: {
+    @setEvalBranchQuota(100_000);
+    var s: []const u8 = "1";
+    for (2..401) |n| s = s ++ std.fmt.comptimePrint(" {d}", .{n});
+    break :blk s;
+};
+
 test "par_parse: plans cover dense top-level forms that add nodes, bytes or roots" {
     // Unwrapped, so no closing bracket's unused node slot absorbs a shortfall:
     // each probe pins one term of `planChunk`.
@@ -879,7 +970,7 @@ test "par_parse: plans cover dense top-level forms that add nodes, bytes or root
     defer pool.destroy(a);
     const forms = [_][]const u8{
         // A `#(` adds `%N + 4` nodes past its `#(`/`)` pair and PARAM_BYTES per `%N` name.
-        "#(%7)",    "#(%8)",    "#(%9)",    "#(%20)",    "#(%64)",
+        "#(%7)",    "#(%8)",    "#(%9)",    "#(%19)",    "#(%20)",
         "#(%5 %&)", "#(%8 %&)", "#(%9 %&)", "#(%20 %&)",
         "#(vector % %2 %20 %&)", "#(+ #(%9) 1)", // the outer `#(` takes the nested one's `%9`
         "#inst \"x\"", "#t x", // a tag token yields two nodes
@@ -888,6 +979,12 @@ test "par_parse: plans cover dense top-level forms that add nodes, bytes or root
         "4.5M", // big_decimals
         "(Object.)", // the shim's `clz/sentinel` symbol
         "200000000000000000000/2", "1/3", // a ratio reducing to a big int; a ratio
+        "010N",                                  "01000000000000000000000",         "0777", // octal: two bigs the reader formats, an i64
+        // Past 128 keys a literal's duplicate check takes its sort array from the slab (`dup_keys`).
+        "#{" ++ NUMBERS_400 ++ "}",              "{" ++ NUMBERS_400 ++ "}",         "[#{" ++ NUMBERS_400 ++ " [#{" ++ NUMBERS_400 ++ "}]}]",
+        // "1 2 ... 100": the sort array on the stack. 9 keys: no sort.
+        "#{" ++ NUMBERS_400[0..291] ++ "}",      "{" ++ NUMBERS_400[0..291] ++ "}", "#{1 2 3 4 5 6 7 8 9}",
+        "{1 0 2 0 3 0 4 0 5 0 6 0 7 0 8 0 9 0}",
     };
     // `testing.allocator` records a stack trace per allocation; these inputs
     // make hundreds of thousands. The scratch is still counted and checked.
@@ -908,27 +1005,30 @@ test "par_parse: plans cover dense top-level forms that add nodes, bytes or root
     }
 }
 
-test "par_parse: a `%N` past the plan's bound declines before reserving, without overflow" {
+test "par_parse: a `%N` past the reader's bound declines the plan; the sequential parse rejects it (clz#583)" {
     // Unbounded, `%4000000000` would overflow a u32 node count (a ReleaseSafe
-    // panic) and reserve gigabytes. The plan declines it; the sequential
-    // parse then allocates until the budget runs out, as it does on its own.
+    // panic) and reserve gigabytes. The plan declines every `%N` the reader
+    // rejects, and the sequential parse reports it without synthesizing a
+    // parameter: the budget below is a fraction of 4e9 symbols.
     const a = testing.allocator;
     const pool = try WorkPool.create(a, 3);
     defer pool.destroy(a);
-    const src = try manyForms(a, "#(%4000000000)", 2000);
-    defer a.free(src);
-    var t = try Tape.build(a, src);
-    defer t.deinit(a);
-    // The sequential parse makes ~10^5 small allocations before the budget
-    // stops it: no per-allocation stack traces.
-    var long: alloc_lib.Counting = .{ .child = std.heap.smp_allocator, .limit = 16 << 20 };
-    var sc: alloc_lib.Counting = .{ .child = a };
-    var diag: ?Diagnostic = null;
-    var fb: pp.Fallback = .none;
-    try testing.expectError(error.OutOfMemory, pp.parseAllAstParTuned(long.allocator(), sc.allocator(), t, .{}, pool, .{}, &diag, &fb));
-    try testing.expectEqual(pp.Fallback.chunk_failed, fb);
-    try testing.expectEqual(@as(usize, 0), sc.live);
-    try testing.expectEqual(@as(usize, 0), long.live);
+    for ([_][]const u8{ "#(%21)", "#(%4000000000)", "#(%99999999999999999999)", "#(a #(%21))" }) |head| {
+        const src = try manyForms(a, head, 2000);
+        defer a.free(src);
+        var t = try Tape.build(a, src);
+        defer t.deinit(a);
+        var long: alloc_lib.Counting = .{ .child = std.heap.smp_allocator, .limit = 16 << 20 };
+        var sc: alloc_lib.Counting = .{ .child = a };
+        var diag: ?Diagnostic = null;
+        var fb: pp.Fallback = .none;
+        try testing.expectError(error.UnexpectedToken, pp.parseAllAstParTuned(long.allocator(), sc.allocator(), t, .{}, pool, .{}, &diag, &fb));
+        try testing.expectEqual(pp.Fallback.chunk_failed, fb);
+        try testing.expectEqualStrings("arg literal exceeds %20", diag.?.msg.?);
+        try testing.expectEqual(@as(u32, 1), diag.?.line);
+        try testing.expectEqual(@as(usize, 0), sc.live);
+        try testing.expectEqual(@as(usize, 0), long.live);
+    }
 }
 
 test "par_parse: a parallel parse keeps nothing transient in the long-lived allocator" {
