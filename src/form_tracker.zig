@@ -12,8 +12,11 @@
 //!
 //! Depth-0 prefixes (`'x`, `^m x`, `#tag x`, `#_x`) are counted the way the
 //! parser consumes them (`prefixes`): a boundary waits until a prefix chain
-//! has the forms it needs, so a chain of k links costs its reader one parse,
-//! not k (clz#552). The count is an explicit stack, never recursion.
+//! has the forms it needs, so a chain of k links costs its reader one parse
+//! of the chain, not k (clz#552). The count is an explicit stack, never
+//! recursion. What the parser can reject before the chain is whole is still
+//! found at once: every depth-0 token is in a `probe` span, a few tokens the
+//! reader parses on their own (each byte in O(1) spans).
 //!
 //! Incremental: `feed` takes the whole input so far (each call extends the
 //! previous one) and lexes only from the first byte not covered by a final
@@ -61,25 +64,45 @@ pub const Status = union(enum) {
 
 pub const Feed = struct {
     status: Status,
-    /// A candidate end of a top-level form, for a caller that feeds one byte
-    /// at a time and parses the input at each candidate. It fires when:
+    /// The end of a top-level form, for a caller that feeds one byte at a
+    /// time and parses `input[0..end]` at each. It fires when:
     /// - a depth-0 datum (atom, string, closer) became final and no depth-0
     ///   prefix still waits for a form: a top-level form ended, or a
     ///   top-level `#_` dropped its form (the parse then reads nothing, and
     ///   the caller can drop that input);
-    /// - a dispatch prefix that starts a top-level form (`#?`, `#?@`, `#:ns`,
-    ///   `#tag`) or the token after it became final: the parser can reject
-    ///   those before their form arrives;
     /// - a bracket error or a depth-0 `.err` token appeared;
     /// - the input went past the parser's nesting limit (`tooDeep`).
-    /// Never misses a form end. It may fire early, since `#?(...)` counts as
-    /// a form although it may read as nothing — the parser decides.
-    boundary: bool,
+    /// Never misses a form end. It may be a false candidate (a `#?(...)` the
+    /// caller did not resolve counts as a form) — the parser decides.
+    boundary: bool = false,
     /// The input up to here is final tokens: parse `input[0..end]` at a
     /// boundary, never the token left open after it. A parse would take an
     /// open atom as complete (`#_1a` before `b`), and waiting for it to end
     /// would read past a form that already has (`1` in `1xyz`).
     end: u32,
+    /// Depth-0 tokens became final without ending a top-level form:
+    /// `input[probe..end]` holds them, cut so that the parser rejects the
+    /// input so far iff it rejects this span on its own — a prefix token
+    /// alone (`'` in EDN), a dispatch prefix with the token after it (`#:x
+    /// @`, `#?[`, `#=x`), a form with the prefixes before it (`^08`). The
+    /// caller parses the span and, if that fails, the whole input for the
+    /// error. Spans of form ends do not overlap, the others are O(1)
+    /// tokens: a chain of k links is O(its bytes) to probe.
+    probe: ?u32 = null,
+    /// The prefixes waiting for a form where the `probe` span starts: the
+    /// parser frames the span is read under, so its parse starts at this
+    /// depth and fails at the nesting limit where the whole input would.
+    probe_depth: u32 = 0,
+    /// A depth-0 `#?(...)` closed and starts here. Whether it reads as a
+    /// form or as nothing (no branch matches) is the parser's to say: the
+    /// caller parses `input[cond..end]` and calls `resolveCond`. Unresolved,
+    /// it counts as a form at the next `feed`.
+    cond: ?u32 = null,
+    /// `probe_depth` for the `cond` span.
+    cond_depth: u32 = 0,
+    /// `feedOne` stopped at `end` with input left to lex: handle this
+    /// result, then call it again with the same input.
+    more: bool = false,
 };
 
 /// Bracket status of `input`. O(n) time, O(depth) space.
@@ -102,8 +125,23 @@ pub const FormTracker = struct {
     /// What extends the token left open at the input end (it starts at
     /// `pos`) without re-lexing it; null when unknown.
     tail: ?Grow = null,
-    /// The last final token was a depth-0 dispatch prefix (`commit`).
-    after_dispatch: bool = false,
+    /// The last final token was a depth-0 dispatch prefix (`commit`),
+    /// starting at `dispatch_start`.
+    after: After = .other,
+    dispatch_start: u32 = 0,
+    /// End of the last depth-0 form: the next form's probe starts here.
+    checked: u32 = 0,
+    /// The prefixes left waiting there.
+    checked_frames: u32 = 0,
+    /// Start of the probe span of the current `feed` (`Feed.probe`), and
+    /// the prefixes waiting where it starts (`Feed.probe_depth`).
+    probe: ?u32 = null,
+    probe_frames: u32 = 0,
+    /// A depth-0 `#?(` is open or just closed (`Feed.cond`); it starts
+    /// here, with `cond_frames` prefixes waiting before it.
+    cond_start: u32 = 0,
+    cond_frames: u32 = 0,
+    cond_closed: bool = false,
     /// Parser frames of the prefixes just before here, inside a bracket
     /// (`prefixes` holds the depth-0 ones): a lower bound, kept across the
     /// metadata form of a `^` and dropped at any other form.
@@ -130,6 +168,8 @@ pub const FormTracker = struct {
     const Open = struct {
         start: u32,
         closer: TokenTag,
+        /// The list of a depth-0 `#?`.
+        cond: bool = false,
         /// False for the `(` of `#?@(`: the parser reads its branches in the
         /// frame of the collection around it.
         frame: bool = true,
@@ -137,6 +177,11 @@ pub const FormTracker = struct {
         /// `^` under a bracket, and the chain it is part of goes on.
         chain: u32 = 0,
     };
+
+    /// The depth-0 prefix the last final token was: `#tag`; one that only
+    /// an opener may follow (`#:ns`, `#?@`); `#?`, the same, and its `(...)`
+    /// is `Feed.cond`.
+    const After = enum { other, tag, opener, cond };
 
     /// The nesting of a form in O(1), for finding where it ends and nothing
     /// else: bracket kinds are not kept (any closer closes), there is no
@@ -256,21 +301,36 @@ pub const FormTracker = struct {
     /// input of the previous call. O(new bytes + the open token at the end)
     /// time; a string or comment left open is not rescanned.
     pub fn feed(self: *FormTracker, allocator: Allocator, input: []const u8) Error!Feed {
+        return self.feedUpTo(allocator, input, false);
+    }
+
+    /// `feed`, but it stops after the first token that sets `boundary`,
+    /// `probe` or `cond` (`Feed.more`), so `end` is that token's end and the
+    /// caller judges it before any token after it: an error there leaves
+    /// what follows unread (`[7]` after `#=x[`, where `[` ends `x`).
+    pub fn feedOne(self: *FormTracker, allocator: Allocator, input: []const u8) Error!Feed {
+        return self.feedUpTo(allocator, input, true);
+    }
+
+    fn feedUpTo(self: *FormTracker, allocator: Allocator, input: []const u8, one: bool) Error!Feed {
         if (input.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
         const n: u32 = @intCast(input.len);
         std.debug.assert(n >= self.fed);
         const prev = self.fed;
         self.fed = n;
+        self.probe = null;
         self.form_end = null;
-        if (self.bad) |m| return .{ .status = .{ .invalid = m }, .boundary = false, .end = self.pos };
+        // A `#?(...)` the caller did not resolve counts as a form.
+        const carried = self.cond_closed and self.resolveCond(true);
+        if (self.bad) |m| return .{ .status = .{ .invalid = m }, .boundary = carried, .end = self.pos };
         // The open token only grew: nothing became final. Keeps a long token
         // fed byte by byte O(1) per byte instead of a re-lex of the token.
         if (self.tail) |g| if (grows(g, input[prev..])) {
             self.scanned += n - prev;
-            return .{ .status = self.status(), .boundary = false, .end = self.pos };
+            return .{ .status = self.status(), .boundary = carried, .end = self.pos };
         };
         self.tail = null;
-        var fired = false;
+        var fired = carried;
 
         switch (self.pending) {
             .none => {},
@@ -278,7 +338,7 @@ pub const FormTracker = struct {
                 const nl = std.mem.indexOfScalarPos(u8, input, from, '\n') orelse {
                     self.scanned += n - from;
                     self.pending = .{ .comment = n };
-                    return .{ .status = self.status(), .boundary = false, .end = self.pos };
+                    return .{ .status = self.status(), .boundary = carried, .end = self.pos };
                 };
                 self.scanned += nl + 1 - from;
                 self.pending = .none;
@@ -286,13 +346,13 @@ pub const FormTracker = struct {
             },
             .string => |s| {
                 // A dangling `\` (scan = old end + 1) escapes the first new byte.
-                if (s.scan > n) return .{ .status = self.status(), .boundary = false, .end = self.pos };
+                if (s.scan > n) return .{ .status = self.status(), .boundary = carried, .end = self.pos };
                 var lx: Lexer = .{ .source = input, .pos = s.scan, .tok_start = s.start };
                 const str_tag = lx.readStringAs(s.tag, s.start).tag;
                 self.scanned += lx.pos - s.scan;
                 if (str_tag == .err) {
                     self.pending.string.scan = scanResume(input, s.scan);
-                    return .{ .status = self.status(), .boundary = false, .end = self.pos };
+                    return .{ .status = self.status(), .boundary = carried, .end = self.pos };
                 }
                 self.pending = .none;
                 self.pos = lx.pos;
@@ -301,7 +361,12 @@ pub const FormTracker = struct {
         }
 
         var held: ?Tok = null;
+        var more = false;
         while (self.bad == null) {
+            if (one and (fired or self.probe != null or self.cond_closed)) {
+                more = true;
+                break;
+            }
             var lx: Lexer = .{ .source = input, .pos = self.pos, .tok_start = self.pos };
             const tag = lx.next().tag;
             var t: Tok = .{ .tag = tag, .start = lx.tok_start, .end = lx.pos };
@@ -313,7 +378,14 @@ pub const FormTracker = struct {
             }
             self.scanned += t.end - self.pos;
             if (tag == .eof) {
-                if (held) |h| fired = try self.commit(allocator, h) or fired;
+                if (held) |h| {
+                    fired = try self.commit(allocator, h) or fired;
+                    // `pos` is the number's end: the rest is lexed next call.
+                    if (one and (fired or self.probe != null)) {
+                        more = true;
+                        break;
+                    }
+                }
                 // [pos, n) is whitespace and comments; the last may be open.
                 // An open one is not final: `pos` (and so `Feed.end`) stays
                 // at its `;`, or a caller dropping `input[0..end]` would
@@ -331,7 +403,11 @@ pub const FormTracker = struct {
                 self.pos = t.start;
                 break;
             }
-            const open_at_end = t.end == n and !finalAtEnd(tag);
+            // `~` where only an opener may stand is the error whether or not
+            // `@` follows: it is final now, and an `@` after it is the next
+            // read's (as on the JVM, and as before clz#552).
+            const decided = tag == .unquote and (self.after == .opener or self.after == .cond);
+            const open_at_end = t.end == n and !finalAtEnd(tag) and !decided;
             if (held) |h| {
                 // `1e` + `5`: the number's exponent lookahead (`e`, an
                 // optional sign, a digit) ran past the input end.
@@ -341,6 +417,12 @@ pub const FormTracker = struct {
                 }
                 held = null;
                 fired = try self.commit(allocator, h) or fired;
+                if (one and (fired or self.probe != null)) {
+                    // `t` is lexed again by the next call.
+                    self.pos = h.end;
+                    more = true;
+                    break;
+                }
             }
             if (open_at_end) {
                 self.pos = t.start;
@@ -354,7 +436,57 @@ pub const FormTracker = struct {
             }
             fired = try self.commit(allocator, t) or fired;
         }
-        return .{ .status = self.status(), .boundary = fired, .end = self.pos };
+        return .{
+            .status = self.status(),
+            .boundary = fired,
+            .end = self.pos,
+            .probe = self.probe,
+            .probe_depth = self.probe_frames,
+            .cond = if (self.cond_closed) self.cond_start else null,
+            .cond_depth = self.cond_frames,
+            .more = more,
+        };
+    }
+
+    /// Answers `Feed.cond`: the `#?(...)` that just closed read as a form
+    /// (`yields`) or as nothing. Returns `Feed.boundary` for it: nothing
+    /// waits for a form any more. A `#?` that reads as nothing leaves the
+    /// prefixes around it waiting, as `#_x` does.
+    pub fn resolveCond(self: *FormTracker, yields: bool) bool {
+        std.debug.assert(self.cond_closed);
+        self.cond_closed = false;
+        // The `#?` itself.
+        _ = self.prefixes.pop();
+        // `checked` is the end of its `)`.
+        const done = if (yields) self.popPrefixes(self.checked) else self.prefixes.items.len == 0;
+        self.checked_frames = @intCast(self.prefixes.items.len);
+        return done;
+    }
+
+    /// Adds `[from, the end of this feed's final tokens)` to the probe
+    /// span; `frames` prefixes wait for a form at `from`.
+    fn probeFrom(self: *FormTracker, from: u32, frames: u32) void {
+        if (self.probe) |p| if (p <= from) return;
+        self.probe = from;
+        self.probe_frames = frames;
+    }
+
+    /// The read of this input failed at the nesting limit (`tooDeep` said
+    /// so, or the parser did: `noteDeep`) with the rejected form still going
+    /// on: brackets are open or prefixes wait for a form after the last
+    /// final token. The caller then skips the rest of the form from this
+    /// state (`counting`), so the skip ends where the form does. With
+    /// nothing pending the form ended at the failing token and there is
+    /// nothing to skip; after a bracket error there is no form end to find.
+    pub fn rejectedInside(self: *const FormTracker) bool {
+        return self.deep and self.bad == null and (self.open.items.len != 0 or self.prefixes.items.len != 0);
+    }
+
+    /// The parser rejected the input so far at the nesting limit. `tooDeep`
+    /// is a lower bound (an atom or the inside of a bracket may be the frame
+    /// too many), so the parser can be first to say.
+    pub fn noteDeep(self: *FormTracker) void {
+        self.deep = true;
     }
 
     /// `commit` in counting mode: true iff the top-level form ended or a
@@ -387,29 +519,45 @@ pub const FormTracker = struct {
         return ended;
     }
 
-    /// Applies a final token; returns whether it is a candidate boundary.
+    /// Applies a final token; returns whether it is a boundary.
     fn commit(self: *FormTracker, allocator: Allocator, t: Tok) Allocator.Error!bool {
         if (self.counts) |*c| return self.count(c, t);
+        // A `#?(...)` the caller did not resolve counts as a form.
+        const carried = self.cond_closed and self.resolveCond(true);
+        return try self.commitToken(allocator, t) or carried;
+    }
+
+    fn commitToken(self: *FormTracker, allocator: Allocator, t: Tok) Allocator.Error!bool {
         const top_level = self.open.items.len == 0;
-        // The token after a dispatch prefix that starts a top-level form is
-        // where the parser rejects a bad one (`#:x @{}`, `#?[]`).
-        const after_dispatch = self.after_dispatch;
-        self.after_dispatch = false;
+        // The token after a depth-0 dispatch prefix is where the parser
+        // rejects a bad one (`#:x @{}`, `#?[]`): probed together with it.
+        const after = self.after;
+        self.after = .other;
+        const alone = if (after == .other) t.start else self.dispatch_start;
+        // The prefixes waiting at `alone` (meaningful at depth 0).
+        const before: u32 = @intCast(self.prefixes.items.len - @intFromBool(after != .other));
         const inner = self.inner;
         self.inner = 0;
         const last = self.last;
         self.last = .other;
         switch (t.tag) {
             .lparen, .hash_fn, .lbracket, .lbrace, .hash_set => {
+                // `#(` is rejected in EDN where it opens.
+                if (top_level) self.probeFrom(alone, before);
+                if (after == .cond) {
+                    self.cond_start = self.dispatch_start;
+                    self.cond_frames = before;
+                }
                 const frame = last != .splice;
                 try self.open.append(allocator, .{
                     .start = t.start,
                     .closer = pairs.closerFor(t.tag).?,
+                    .cond = after == .cond,
                     .frame = frame,
                     .chain = if (last == .inner_meta) inner else 0,
                 });
                 if (!frame) self.unframed += 1;
-                return after_dispatch or self.tooDeep();
+                return self.tooDeep();
             },
             .rparen, .rbracket, .rbrace => {
                 const top = self.open.getLastOrNull() orelse {
@@ -423,22 +571,27 @@ pub const FormTracker = struct {
                 _ = self.open.pop();
                 if (!top.frame) self.unframed -= 1;
                 self.inner = top.chain;
-                return self.open.items.len == 0 and self.formEnd(t.end);
+                if (self.open.items.len != 0) return false;
+                if (top.cond) {
+                    // A form or nothing: the caller's to say (`Feed.cond`).
+                    self.cond_closed = true;
+                    self.checked = t.end;
+                    return false;
+                }
+                return self.formEnd(t);
             },
             .integer, .float, .character, .string, .regex, .symbol, .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false => {
                 if (!top_level) {
                     if (last == .inner_meta) self.inner = inner;
                     return false;
                 }
-                return self.formEnd(t.end) or after_dispatch;
+                return self.formEnd(t);
             },
             // The parser fails here whatever the prefixes before it wait for.
             .err => return top_level,
             // Dispatch prefixes the parser can reject before their form
             // arrives: `#?` without `:read-cond :allow`, a top-level `#?@`,
-            // `#::{}` without a namespace, `#=x`. Only one that starts a
-            // top-level form is tried that early: inside a chain (`#a #b #c
-            // x`) every link would cost a parse of the whole chain.
+            // `#=x`; or at the token after them.
             .hash_cond, .hash_cond_splice, .namespaced_map, .tagged_literal => {
                 // Only `#tag` is a frame of its own (`Prefix.fused`).
                 const fused = t.tag != .tagged_literal;
@@ -447,29 +600,48 @@ pub const FormTracker = struct {
                     self.inner = inner + @intFromBool(!fused);
                     return self.tooDeep();
                 }
-                const starts_form = self.prefixes.items.len == 0;
                 try self.prefixes.append(allocator, if (fused) .fused else .wrap);
-                self.after_dispatch = starts_form;
-                return starts_form or after_dispatch or self.tooDeep();
+                self.probeFrom(alone, before);
+                self.after = switch (t.tag) {
+                    .hash_cond => .cond,
+                    .tagged_literal => .tag,
+                    else => .opener,
+                };
+                self.dispatch_start = t.start;
+                return self.tooDeep();
             },
-            // The datum a prefix applies to ends later.
-            .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote => {
-                if (top_level) try self.prefixes.append(allocator, .wrap) else self.inner = inner + 1;
-                return after_dispatch or self.tooDeep();
-            },
-            .meta => {
-                if (top_level) try self.prefixes.append(allocator, .meta) else {
+            // The datum a prefix applies to ends later; EDN rejects these
+            // where they stand.
+            .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote, .meta, .hash_discard => {
+                if (!top_level) {
                     self.inner = inner + 1;
-                    self.last = .inner_meta;
+                    if (t.tag == .meta) self.last = .inner_meta;
+                    return self.tooDeep();
                 }
-                return after_dispatch or self.tooDeep();
+                try self.prefixes.append(allocator, switch (t.tag) {
+                    .meta => .meta,
+                    .hash_discard => .discard,
+                    else => .wrap,
+                });
+                self.probeFrom(alone, before);
+                return self.tooDeep();
             },
-            .hash_discard => {
-                if (top_level) try self.prefixes.append(allocator, .discard) else self.inner = inner + 1;
-                return after_dispatch or self.tooDeep();
-            },
-            .eof => return after_dispatch,
+            .eof => return false,
         }
+    }
+
+    /// The depth-0 form ending with token `t`: `popPrefixes`, and while
+    /// prefixes still wait, a probe of the form with what came since the
+    /// previous one.
+    fn formEnd(self: *FormTracker, t: Tok) bool {
+        const from = self.checked;
+        const frames = self.checked_frames;
+        const done = self.popPrefixes(t.end);
+        self.checked = t.end;
+        self.checked_frames = @intCast(self.prefixes.items.len);
+        if (done) return true;
+        self.probeFrom(from, frames);
+        return false;
     }
 
     /// True iff the token just applied took the input one past the nesting
@@ -492,12 +664,12 @@ pub const FormTracker = struct {
         return true;
     }
 
-    /// A form ended at depth 0: gives it to the prefixes waiting for one,
-    /// innermost first, as `Parser` does (`#_` drops its form and leaves the
-    /// prefix around it waiting; `^` takes two). True iff none is left
-    /// waiting: a top-level form ended, or a top-level `#_` dropped one.
+    /// A form ended at depth 0, at `end`: gives it to the prefixes waiting
+    /// for one, innermost first, as `Parser` does (`#_` drops its form and
+    /// leaves the prefix around it waiting; `^` takes two). True iff none is
+    /// left waiting: a top-level form ended, or a top-level `#_` dropped one.
     /// A loop, not recursion: O(prefixes completed), each popped once.
-    fn formEnd(self: *FormTracker, end: u32) bool {
+    fn popPrefixes(self: *FormTracker, end: u32) bool {
         while (self.prefixes.pop()) |p| switch (p) {
             // Completed: the prefix is itself the form its parent waits for.
             .wrap, .fused => {},

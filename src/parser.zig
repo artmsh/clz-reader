@@ -33,6 +33,10 @@ const FN_ARG_TOO_LARGE = std.fmt.comptimePrint("arg literal exceeds %{d}", .{MAX
 /// the JVM reader's wording.
 pub const INVALID_NUMBER = "Invalid number";
 
+/// `Diagnostic.msg` of a form nested past `Options.max_depth`. Callers tell
+/// this failure from the others by the slice's identity (`msg.ptr`).
+pub const TOO_DEEP = "Nesting too deep";
+
 /// N of a `%N` symbol (`%` followed by decimal digits only), saturated at
 /// `MAX_FN_ARG + 1` so that any digit count is safe; null for every other
 /// symbol (`%`, `%&`, `%x`, `%+1`). O(name).
@@ -386,7 +390,7 @@ pub const Parser = struct {
     /// Callers that require a concrete form (wrapper reads after ' ~ ~@ ^,
     /// map values, etc.) should call `parseFormAst` instead.
     pub fn parseFormAstOpt(self: *Parser) ParseError!?ast.NodeId {
-        if (self.depth >= self.opts.max_depth) return self.failMsg("Nesting too deep");
+        if (self.depth >= self.opts.max_depth) return self.failMsg(TOO_DEEP);
         self.depth += 1;
         defer self.depth -= 1;
         if (self.opts.dialect == .edn) switch (self.current.tag) {

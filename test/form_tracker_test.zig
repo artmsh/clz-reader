@@ -278,14 +278,113 @@ test "boundary: prefixes wait for their form" {
     try expectHits("' #_ a b ", &.{8});
     try expectHits("^ #_ x :a y ", &.{11});
     try expectHits("#_ ^:a x y ", &.{ 8, 10 });
-    // Dispatch prefixes and the token after one can be rejected early, when
-    // they start a top-level form; deeper in a chain they wait like the rest.
-    try expectHits("#?(:clj 1)", &.{ 2, 9 });
-    try expectHits("#:x @", &.{ 3, 4 });
-    try expectHits("#a #b #c x ", &.{ 2, 5, 10 });
+    // Dispatch prefixes wait like the rest (what the parser rejects early
+    // is found by the probes below).
+    try expectHits("#:x @", &.{});
+    try expectHits("#a #b #c x ", &.{10});
     try expectHits("'#a #b x ", &.{8});
+    // A `#?(...)` nobody resolves counts as a form at the next feed.
+    try expectHits("#?(:clj 1)", &.{});
+    try expectHits("#?(:clj 1) ", &.{10});
+    try expectHits("'#?(:cljs a) x ", &.{ 12, 14 });
     // A depth-0 `.err` token is a candidate whatever waits for a form.
     try expectHits("^ \x80 ", &.{3});
+}
+
+/// `{index, Feed.probe}` for every feed that reports a probe span.
+fn expectProbes(src: []const u8, want: []const [2]usize) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayListUnmanaged([2]usize) = .empty;
+    var t: ft.FormTracker = .{};
+    defer t.deinit(a);
+    for (0..src.len) |i| {
+        const fed = try t.feed(a, src[0 .. i + 1]);
+        if (fed.probe) |from| try out.append(a, .{ i, from });
+    }
+    try testing.expectEqualSlices([2]usize, want, out.items);
+}
+
+// clz#552 review: what the parser rejects inside a prefix chain must throw
+// at that token, as on 9f75da99, not when the chain's last form ends (which
+// blocked a stream and took the next form with it). Every depth-0 token that
+// ends no top-level form is in a probe span the reader parses on its own.
+test "probe: every depth-0 token inside a chain, in a span the parser can judge alone" {
+    // A prefix token alone (EDN rejects `'` where it stands).
+    try expectProbes("''x ", &.{ .{ 0, 0 }, .{ 1, 1 } });
+    // A dispatch prefix alone (`#=x`, `#?` without :allow), then with the
+    // token after it (`#:x @`, `#?[`).
+    try expectProbes("'#=x ", &.{ .{ 0, 0 }, .{ 4, 1 } });
+    try expectProbes("#:x @", &.{ .{ 3, 0 }, .{ 4, 0 } });
+    try expectProbes("^ #?[", &.{ .{ 0, 0 }, .{ 4, 2 } });
+    try expectProbes("#a #b x ", &.{ .{ 2, 0 }, .{ 5, 0 } });
+    // A form that ends no chain, with what came since the previous form.
+    try expectProbes("^:a ^08 x ", &.{ .{ 0, 0 }, .{ 3, 0 }, .{ 4, 4 }, .{ 7, 3 } });
+    try expectProbes("^ [a] x ", &.{ .{ 0, 0 }, .{ 2, 2 }, .{ 4, 0 } });
+    // An opener (`#(` in EDN); nothing inside brackets.
+    try expectProbes("' #(a 'b #=c) ", &.{ .{ 0, 0 }, .{ 3, 2 } });
+    // No probe where a boundary parses the whole input anyway.
+    try expectProbes("x (a) :k ", &.{.{ 2, 2 }});
+}
+
+// `#?~@ 1`: the error is `~`, and `@ 1` is left for the next read. Waiting for
+// `@` would take it into the bad token.
+test "feed: ~ after a prefix that needs an opener is final at once" {
+    const a = testing.allocator;
+    for ([_]struct { []const u8, u32 }{
+        .{ "#?~", 3 },
+        .{ "#:n~", 4 },
+        .{ "' #?@~", 6 },
+        // Anywhere else it may still be `~@`.
+        .{ "#t ~", 3 },
+        .{ "'~", 1 },
+        .{ "(#?~", 3 },
+    }) |c| {
+        var t: ft.FormTracker = .{};
+        defer t.deinit(a);
+        var end: u32 = 0;
+        for (0..c[0].len) |i| end = (try t.feed(a, c[0][0 .. i + 1])).end;
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try testing.expectEqual(c[1], end);
+    }
+}
+
+test "cond: a depth-0 #?(...) is the caller's to resolve as a form or as nothing" {
+    const a = testing.allocator;
+    // `at_close`: the boundary `resolveCond` reports for the first `#?`.
+    const Case = struct { src: []const u8, yields: bool, at_close: bool, hits: []const usize };
+    for ([_]Case{
+        // Top level: a form ends there; nothing ends there too (the reader drops it).
+        .{ .src = "#?(:clj 1) x ", .yields = true, .at_close = true, .hits = &.{ 9, 12 } },
+        .{ .src = "#?(:cljs 1) x ", .yields = false, .at_close = true, .hits = &.{ 10, 13 } },
+        // Under a prefix: as a form it ends the chain; as nothing the prefix still waits.
+        .{ .src = "'#?(:clj 1) x ", .yields = true, .at_close = true, .hits = &.{ 10, 13 } },
+        .{ .src = "'#?(:cljs 1) x ", .yields = false, .at_close = false, .hits = &.{14} },
+        // `^` takes it as its metadata; a second one (read as nothing) changes nothing.
+        .{ .src = "^#?(:clj m) #?(:cljs 1) x ", .yields = true, .at_close = false, .hits = &.{25} },
+    }) |c| {
+        var t: ft.FormTracker = .{};
+        defer t.deinit(a);
+        var conds: usize = 0;
+        var hit_list: std.ArrayListUnmanaged(usize) = .empty;
+        defer hit_list.deinit(a);
+        for (0..c.src.len) |i| {
+            const fed = try t.feed(a, c.src[0 .. i + 1]);
+            var boundary = fed.boundary;
+            if (fed.cond) |from| {
+                try testing.expectEqualStrings("#?(", c.src[from .. from + 3]);
+                conds += 1;
+                const at_close = t.resolveCond(conds == 1 and c.yields);
+                if (conds == 1) try testing.expectEqual(c.at_close, at_close);
+                boundary = boundary or at_close;
+            }
+            if (boundary) try hit_list.append(a, i);
+        }
+        errdefer std.debug.print("{s}: hits {any}\n", .{ c.src, hit_list.items });
+        try testing.expect(conds >= 1);
+        try testing.expectEqualSlices(usize, c.hits, hit_list.items);
+    }
 }
 
 // clz#552: every link of a depth-0 prefix chain was a candidate, so its reader
@@ -299,7 +398,7 @@ test "boundary: a prefix chain of any length is O(1) candidates, on an explicit 
     for ([_]Chain{
         .{ .link = "^:a ", .tail = "x ", .max_hits = 1 },
         .{ .link = "^{:a 1} ", .tail = "x ", .max_hits = 1 },
-        .{ .link = "#t ", .tail = "x ", .max_hits = 3 },
+        .{ .link = "#t ", .tail = "x ", .max_hits = 1 },
         .{ .link = "'", .tail = "x ", .max_hits = 1 },
         .{ .link = "`", .tail = "x ", .max_hits = 1 },
         .{ .link = "~", .tail = "x ", .max_hits = 1 },
