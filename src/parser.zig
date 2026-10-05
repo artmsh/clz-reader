@@ -522,133 +522,36 @@ pub const Parser = struct {
 
     fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        hex: {
-            // 0x10 / -0xFF (the lexer only emits an x marker after a signed zero)
-            const lex = tok.token.lexeme;
-            const negate = lex.len > 0 and lex[0] == '-';
-            const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
-            if (lex.len < sign_off + 3 or lex[sign_off] != '0') break :hex;
-            if (lex[sign_off + 1] != 'x' and lex[sign_off + 1] != 'X') break :hex;
-            const mag = std.fmt.parseInt(i64, lex[sign_off + 2 ..], 16) catch return self.failSpanned(error.UnexpectedToken, tok);
-            const val = if (negate) -mag else mag;
-            return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
-        }
-        if (std.mem.indexOfAny(u8, tok.token.lexeme, "rR")) |radix_marker| {
-            const negate = tok.token.lexeme.len > 0 and tok.token.lexeme[0] == '-';
-            const sign_off: usize = if (negate or (tok.token.lexeme.len > 0 and tok.token.lexeme[0] == '+')) 1 else 0;
-            const radix = std.fmt.parseInt(u8, tok.token.lexeme[sign_off..radix_marker], 10) catch return self.failSpanned(error.UnexpectedToken, tok);
-            if (radix < 2 or radix > 36) return self.failSpanned(error.UnexpectedToken, tok);
-            const digits = tok.token.lexeme[radix_marker + 1 ..];
-            if (digits.len == 0) return self.failSpanned(error.UnexpectedToken, tok);
-            const mag = std.fmt.parseInt(i64, digits, radix) catch return self.failSpanned(error.UnexpectedToken, tok);
-            const val = if (negate) -mag else mag;
-            return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
-        }
-        if (std.mem.indexOfScalar(u8, tok.token.lexeme, '/')) |slash| {
-            const lhs = tok.token.lexeme[0..slash];
-            const rhs = tok.token.lexeme[slash + 1 ..];
-            if (lhs.len == 0 or rhs.len == 0) return self.failSpanned(error.UnexpectedToken, tok);
-            const n = std.fmt.parseInt(i128, lhs, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
-            const d = std.fmt.parseInt(u128, rhs, 10) catch return self.failSpanned(error.UnexpectedToken, tok);
-            if (d == 0) return self.failSpanned(error.UnexpectedToken, tok);
-            // n == 0 short-circuits before gcd: gcd(0, d) == d, and d can be up to
-            // maxInt(u128) (e.g. 2^127), which does not fit i128 — never feed it to
-            // an unchecked cast.
-            if (n == 0) return self.tree.appendInteger(0, tok.span) catch return error.OutOfMemory;
-            const negate = n < 0;
-            // Magnitude math stays in u128 throughout; sign is reapplied only at the
-            // end, with a checked path for the i128-min edge case (2^127 has no
-            // positive i128 representation but *is* -minInt(i128)).
-            const mag: u128 = @abs(n);
-            const g: u128 = std.math.gcd(mag, d);
-            const rmag: u128 = mag / g;
-            const rd: u128 = d / g;
-            const i128_min_mag: u128 = @as(u128, 1) << 127;
-            if (rd == 1) {
-                if (!negate) {
-                    if (std.math.cast(i64, rmag)) |iv| return self.tree.appendInteger(iv, tok.span) catch return error.OutOfMemory;
-                    const big = try self.owned(std.fmt.allocPrint(self.allocator, "{d}", .{rmag}) catch return error.OutOfMemory);
-                    return self.tree.appendBigInt(big, tok.span) catch return error.OutOfMemory;
-                }
-                if (rmag <= @as(u128, std.math.maxInt(i64))) {
-                    const iv: i64 = -@as(i64, @intCast(rmag));
-                    return self.tree.appendInteger(iv, tok.span) catch return error.OutOfMemory;
-                }
-                const big = try self.owned(std.fmt.allocPrint(self.allocator, "-{d}", .{rmag}) catch return error.OutOfMemory);
-                return self.tree.appendBigInt(big, tok.span) catch return error.OutOfMemory;
-            }
-            // rmag <= mag <= maxInt(i128) (mag came from an i128 in the first place),
-            // so the only value that cannot go through a plain @intCast to i128 is a
-            // negated 2^127 — which is exactly minInt(i128).
-            const rn: i128 = if (!negate)
-                @intCast(rmag)
-            else if (rmag == i128_min_mag)
-                std.math.minInt(i128)
-            else
-                -@as(i128, @intCast(rmag));
-            return self.tree.appendRatio(.{ .numerator = rn, .denominator = rd }, tok.span) catch return error.OutOfMemory;
-        }
-        if (std.mem.endsWith(u8, tok.token.lexeme, "N")) {
-            var raw = tok.token.lexeme[0 .. tok.token.lexeme.len - 1];
-            if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
-            const val = try self.atom(raw);
-            return self.tree.appendBigInt(val, tok.span) catch return error.OutOfMemory;
-        }
-        if (std.fmt.parseInt(i64, tok.token.lexeme, 10)) |val| {
-            return self.tree.appendInteger(val, tok.span) catch return error.OutOfMemory;
-        } else |err| switch (err) {
-            error.Overflow => {
-                const raw = try self.atom(tok.token.lexeme);
-                return self.tree.appendBigInt(raw, tok.span) catch return error.OutOfMemory;
-            },
-            else => return self.failSpanned(error.UnexpectedToken, tok),
-        }
+        const id = switch (decodeInteger(tok.token.lexeme)) {
+            .integer => |v| self.tree.appendInteger(v, tok.span),
+            .big_int => |raw| self.tree.appendBigInt(try self.atom(raw), tok.span),
+            .big_int_mag => |m| self.tree.appendBigInt(try self.owned(m.format(self.allocator) catch return error.OutOfMemory), tok.span),
+            .ratio => |r| self.tree.appendRatio(r, tok.span),
+            .invalid => return self.failSpanned(error.UnexpectedToken, tok),
+        };
+        return id catch return error.OutOfMemory;
     }
 
     fn parseFloatAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        if (std.mem.eql(u8, tok.token.lexeme, "##NaN")) return self.tree.appendFloat(std.math.nan(f64), tok.span) catch return error.OutOfMemory;
-        if (std.mem.eql(u8, tok.token.lexeme, "##Inf")) return self.tree.appendFloat(std.math.inf(f64), tok.span) catch return error.OutOfMemory;
-        if (std.mem.eql(u8, tok.token.lexeme, "##-Inf")) return self.tree.appendFloat(-std.math.inf(f64), tok.span) catch return error.OutOfMemory;
-        if (std.mem.endsWith(u8, tok.token.lexeme, "M")) {
-            var raw = tok.token.lexeme[0 .. tok.token.lexeme.len - 1];
-            if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
-            const val = try self.atom(raw);
-            return self.tree.appendBigDecimal(val, tok.span) catch return error.OutOfMemory;
-        }
-        const val = std.fmt.parseFloat(f64, tok.token.lexeme) catch return self.failSpanned(error.UnexpectedToken, tok);
-        return self.tree.appendFloat(val, tok.span) catch return error.OutOfMemory;
+        const id = switch (decodeFloat(tok.token.lexeme)) {
+            .float => |v| self.tree.appendFloat(v, tok.span),
+            .big_decimal => |raw| self.tree.appendBigDecimal(try self.atom(raw), tok.span),
+            .invalid => return self.failSpanned(error.UnexpectedToken, tok),
+        };
+        return id catch return error.OutOfMemory;
     }
 
     fn parseCharacterAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        const name = tok.token.lexeme[1..];
-        if (name.len == 0) return self.failSpanned(error.UnexpectedToken, tok);
-        const ch: u21 = if (std.mem.eql(u8, name, "newline"))
-            '\n'
-        else if (std.mem.eql(u8, name, "space"))
-            ' '
-        else if (std.mem.eql(u8, name, "tab"))
-            '\t'
-        else if (std.mem.eql(u8, name, "return"))
-            '\r'
-        else if (std.mem.eql(u8, name, "backspace"))
-            0x08
-        else if (std.mem.eql(u8, name, "formfeed"))
-            0x0c
-        else if (name.len == 5 and name[0] == 'u')
-            hex4(name, 1) orelse return self.failSpanned(error.UnexpectedToken, tok)
-        else if (name.len == 1)
-            name[0]
-        else
-            return self.failSpanned(error.UnexpectedToken, tok);
+        const ch = decodeCharacter(tok.token.lexeme) orelse return self.failSpanned(error.UnexpectedToken, tok);
         return self.tree.appendCharacter(ch, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseStringAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
         // Strip quotes and unescape once into the AST string side table.
-        const raw = tok.token.lexeme[1 .. tok.token.lexeme.len - 1];
+        const raw = stringBody(tok.token.lexeme);
         const value = if (std.mem.indexOfScalar(u8, raw, '\\') == null)
             try self.atom(raw)
         else
@@ -663,8 +566,7 @@ pub const Parser = struct {
         const tok = self.bump();
         // Regex literal content is RAW: backslashes (\d, \(, \r?\n) are part of the
         // pattern, not string escapes. Keep the source verbatim — no unescape.
-        const raw = tok.token.lexeme[1 .. tok.token.lexeme.len - 1];
-        const pattern = try self.atom(raw);
+        const pattern = try self.atom(stringBody(tok.token.lexeme));
         return self.tree.appendRegex(pattern, tok.span) catch return error.OutOfMemory;
     }
 
@@ -945,7 +847,10 @@ pub const Parser = struct {
         return std.fmt.parseInt(u16, digits, 16) catch null;
     }
 
-    fn unescape(allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
+    /// Decodes a string literal's body (`stringBody`): `\\n`-style escapes and
+    /// `\\uXXXX` (surrogate pairs joined; a lone half is `BadEscape`); an
+    /// unknown escape is kept verbatim. Shared with `direct.zig` (clz#466).
+    pub fn unescape(allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer buf.deinit(allocator);
         // The result is never longer than `raw`.
@@ -992,3 +897,149 @@ pub const Parser = struct {
         return buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
     }
 };
+
+// --- Atom decoders (clz#466) ------------------------------------------------
+// Token lexeme → literal value, shared by the AST parser above and the direct
+// value reader (`direct.zig`), so both read every atom identically. Pure: no
+// allocation; a big-number payload is a slice of the lexeme (or, for a ratio
+// that reduced to an integer outside i64, a magnitude the caller formats).
+
+/// An `.integer` token's value.
+pub const IntLiteral = union(enum) {
+    integer: i64,
+    /// Decimal digits as written (`123N` without the `N` and a leading `+`;
+    /// an i64-overflowing literal verbatim).
+    big_int: []const u8,
+    /// A ratio that reduced to an integer outside i64.
+    big_int_mag: BigMag,
+    ratio: value_mod.Ratio,
+    invalid,
+};
+
+pub const BigMag = struct {
+    negative: bool,
+    mag: u128,
+
+    /// Decimal text in `allocator`.
+    pub fn format(self: BigMag, allocator: Allocator) Allocator.Error![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}{d}", .{ if (self.negative) "-" else "", self.mag });
+    }
+};
+
+/// Decodes an `.integer` lexeme: hex (`0x10`, `-0xFF`), radix (`2r101`),
+/// ratio (`3/4`, reduced; integral → integer), `N` big ints, decimal (an
+/// i64 overflow becomes a big int). O(lexeme).
+pub fn decodeInteger(lex: []const u8) IntLiteral {
+    hex: {
+        // 0x10 / -0xFF (the lexer only emits an x marker after a signed zero)
+        const negate = lex.len > 0 and lex[0] == '-';
+        const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
+        if (lex.len < sign_off + 3 or lex[sign_off] != '0') break :hex;
+        if (lex[sign_off + 1] != 'x' and lex[sign_off + 1] != 'X') break :hex;
+        const mag = std.fmt.parseInt(i64, lex[sign_off + 2 ..], 16) catch return .invalid;
+        return .{ .integer = if (negate) -mag else mag };
+    }
+    if (std.mem.indexOfAny(u8, lex, "rR")) |radix_marker| {
+        const negate = lex.len > 0 and lex[0] == '-';
+        const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
+        const radix = std.fmt.parseInt(u8, lex[sign_off..radix_marker], 10) catch return .invalid;
+        if (radix < 2 or radix > 36) return .invalid;
+        const digits = lex[radix_marker + 1 ..];
+        if (digits.len == 0) return .invalid;
+        const mag = std.fmt.parseInt(i64, digits, radix) catch return .invalid;
+        return .{ .integer = if (negate) -mag else mag };
+    }
+    if (std.mem.indexOfScalar(u8, lex, '/')) |slash| {
+        const lhs = lex[0..slash];
+        const rhs = lex[slash + 1 ..];
+        if (lhs.len == 0 or rhs.len == 0) return .invalid;
+        const n = std.fmt.parseInt(i128, lhs, 10) catch return .invalid;
+        const d = std.fmt.parseInt(u128, rhs, 10) catch return .invalid;
+        if (d == 0) return .invalid;
+        // n == 0 short-circuits before gcd: gcd(0, d) == d, and d can be up to
+        // maxInt(u128) (e.g. 2^127), which does not fit i128 — never feed it to
+        // an unchecked cast.
+        if (n == 0) return .{ .integer = 0 };
+        const negate = n < 0;
+        // Magnitude math stays in u128 throughout; sign is reapplied only at the
+        // end, with a checked path for the i128-min edge case (2^127 has no
+        // positive i128 representation but *is* -minInt(i128)).
+        const mag: u128 = @abs(n);
+        const g: u128 = std.math.gcd(mag, d);
+        const rmag: u128 = mag / g;
+        const rd: u128 = d / g;
+        const i128_min_mag: u128 = @as(u128, 1) << 127;
+        if (rd == 1) {
+            if (!negate) {
+                if (std.math.cast(i64, rmag)) |iv| return .{ .integer = iv };
+                return .{ .big_int_mag = .{ .negative = false, .mag = rmag } };
+            }
+            if (rmag <= @as(u128, std.math.maxInt(i64))) return .{ .integer = -@as(i64, @intCast(rmag)) };
+            return .{ .big_int_mag = .{ .negative = true, .mag = rmag } };
+        }
+        // rmag <= mag <= maxInt(i128) (mag came from an i128 in the first place),
+        // so the only value that cannot go through a plain @intCast to i128 is a
+        // negated 2^127 — which is exactly minInt(i128).
+        const rn: i128 = if (!negate)
+            @intCast(rmag)
+        else if (rmag == i128_min_mag)
+            std.math.minInt(i128)
+        else
+            -@as(i128, @intCast(rmag));
+        return .{ .ratio = .{ .numerator = rn, .denominator = rd } };
+    }
+    if (std.mem.endsWith(u8, lex, "N")) {
+        var raw = lex[0 .. lex.len - 1];
+        if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
+        return .{ .big_int = raw };
+    }
+    if (std.fmt.parseInt(i64, lex, 10)) |val| {
+        return .{ .integer = val };
+    } else |err| switch (err) {
+        error.Overflow => return .{ .big_int = lex },
+        else => return .invalid,
+    }
+}
+
+/// A `.float` token's value.
+pub const FloatLiteral = union(enum) {
+    float: f64,
+    /// `1.5M` without the `M` and a leading `+`.
+    big_decimal: []const u8,
+    invalid,
+};
+
+/// Decodes a `.float` lexeme (`##NaN`, `##Inf`, `##-Inf`, `M` big decimals,
+/// IEEE doubles). O(lexeme).
+pub fn decodeFloat(lex: []const u8) FloatLiteral {
+    if (std.mem.eql(u8, lex, "##NaN")) return .{ .float = std.math.nan(f64) };
+    if (std.mem.eql(u8, lex, "##Inf")) return .{ .float = std.math.inf(f64) };
+    if (std.mem.eql(u8, lex, "##-Inf")) return .{ .float = -std.math.inf(f64) };
+    if (std.mem.endsWith(u8, lex, "M")) {
+        var raw = lex[0 .. lex.len - 1];
+        if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
+        return .{ .big_decimal = raw };
+    }
+    return .{ .float = std.fmt.parseFloat(f64, lex) catch return .invalid };
+}
+
+/// Decodes a `.character` lexeme (`\a`, `\newline`, `\uXXXX`); null if
+/// invalid. O(1).
+pub fn decodeCharacter(lex: []const u8) ?u21 {
+    const name = lex[1..];
+    if (name.len == 0) return null;
+    if (std.mem.eql(u8, name, "newline")) return '\n';
+    if (std.mem.eql(u8, name, "space")) return ' ';
+    if (std.mem.eql(u8, name, "tab")) return '\t';
+    if (std.mem.eql(u8, name, "return")) return '\r';
+    if (std.mem.eql(u8, name, "backspace")) return 0x08;
+    if (std.mem.eql(u8, name, "formfeed")) return 0x0c;
+    if (name.len == 5 and name[0] == 'u') return if (Parser.hex4(name, 1)) |cp| cp else null;
+    if (name.len == 1) return name[0];
+    return null;
+}
+
+/// A `.string` lexeme between its quotes, still escaped (see `Parser.unescape`).
+pub fn stringBody(lex: []const u8) []const u8 {
+    return lex[1 .. lex.len - 1];
+}
