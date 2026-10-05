@@ -137,6 +137,21 @@ pub const Diagnostic = struct {
 /// nothing synchronizes on.
 pub var whole_parses: std.atomic.Value(u32) = .init(0);
 
+/// Where a parse picks up after a reader that read every token before that
+/// point without error (the direct reader, `direct.zig`) and could not go on.
+/// `Parser.firstErrorAt` looks for the parser's own error there, so a read
+/// that fails late does not parse the whole tape again to say so (clz#587).
+pub const Resume = union(enum) {
+    /// The form starting at token `tok`, entered with `depth` frames open.
+    form: struct { tok: u32, depth: u32 },
+    /// The `}` closing a map literal that holds an odd number of forms.
+    odd_map: u32,
+    /// Two keys of one map literal, by their first tokens: `again` is the
+    /// first key in source order that reads as a value equal to an earlier
+    /// key's, `first` is that key. `depth`: frames open where a key starts.
+    repeat: struct { first: u32, again: u32, depth: u32 },
+};
+
 pub const Parser = struct {
     /// Stage-1 product. Owned iff `owns_tape`; see `init` / `initFromTape`.
     tape: tape_mod.Tape,
@@ -252,6 +267,65 @@ pub const Parser = struct {
 
     fn load(self: *Parser) void {
         self.current = .{ .tag = self.tape.tags[self.pos] };
+    }
+
+    /// Looks for the error a parse of the whole tape reports first, given
+    /// that it reports none before `at`: true with `diag` set as that parse
+    /// sets it. False when the parser finds nothing wrong there (the reader
+    /// that stopped saw what only lowering rejects, or reads less than the
+    /// parser does): the whole tape is then parsed, by another parser.
+    /// Call on a parser of the whole tape that has parsed nothing. O(the
+    /// form at `at`); O(1) for `.odd_map`, O(the two keys) for `.repeat`.
+    pub fn firstErrorAt(self: *Parser, at: Resume) Allocator.Error!bool {
+        self.resumeAt(at) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnexpectedToken, error.UnterminatedCollection => return true,
+        };
+        return false;
+    }
+
+    fn resumeAt(self: *Parser, at: Resume) ParseError!void {
+        switch (at) {
+            .form => |f| {
+                self.seek(f.tok, f.depth);
+                _ = try self.parseFormAstOpt();
+            },
+            .odd_map => |close| {
+                self.seek(close, 0);
+                return self.failOddMap(self.bump());
+            },
+            // `parseMapAst`'s check over these two keys alone. A form the
+            // check finds repeated reads as an equal value, so no key before
+            // `again` repeats a form: if `again` does, it is the first, the
+            // one that check reports over all the keys. If it does not, the
+            // keys after it are unknown.
+            .repeat => |r| {
+                var keys: [2]ast.NodeId = undefined;
+                for (&keys, [_]u32{ r.first, r.again }) |*key, tok| {
+                    self.seek(tok, r.depth);
+                    // A key the other reader read is one form, without an
+                    // error. If it is not, nothing is known here.
+                    const form: ?ast.NodeId = self.parseFormAstOpt() catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.UnexpectedToken, error.UnterminatedCollection => null,
+                    };
+                    key.* = form orelse {
+                        self.diag = null;
+                        return;
+                    };
+                }
+                try self.rejectDuplicateKey(&keys, 1);
+            },
+        }
+    }
+
+    /// Moves to token `tok`, as if the tokens before it had been consumed
+    /// inside `depth` open frames.
+    fn seek(self: *Parser, tok: u32, depth: u32) void {
+        self.pos = tok;
+        self.load();
+        self.depth = depth;
+        self.line_cursor = tape_mod.LineCursor.at(self.tape.newlines, self.tape.starts[tok]);
     }
 
     /// Record a parse diagnostic for the current token and return the error.
@@ -697,11 +771,16 @@ pub const Parser = struct {
         }
         const close = self.bump(); // consume '}'
         const count = self.child_stack.items.len - child_start;
-        if (count % 2 != 0) return self.failSpanned(error.UnexpectedToken, close); // odd number of forms
+        if (count % 2 != 0) return self.failOddMap(close);
         try self.rejectDuplicateKey(self.child_stack.items[child_start..], 2);
         const id = self.tree.appendChildren(.map, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;
+    }
+
+    /// A map literal with an odd number of forms fails at its `close` brace.
+    fn failOddMap(self: *Parser, close: SpannedToken) ParseError {
+        return self.failSpanned(error.UnexpectedToken, close);
     }
 
     fn parseSetAst(self: *Parser) ParseError!ast.NodeId {

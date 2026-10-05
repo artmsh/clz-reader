@@ -250,6 +250,28 @@ pub const Ast = struct {
         return self.child_ids.items[start..end];
     }
 
+    /// A node with the node it is a child of and that node's parent.
+    pub const Place = struct { id: NodeId, parent: ?NodeId = null, grand: ?NodeId = null };
+
+    /// The outermost node at or under `root` whose span starts at source
+    /// byte `start`; null when none does (the byte is in a form the parser
+    /// dropped, or inside a token). O(depth × children per node).
+    pub fn nodeStartingAt(self: *const Ast, root: NodeId, start: u32) ?Place {
+        var at: Place = .{ .id = root };
+        while (true) {
+            const n = self.node(at.id);
+            if (n.span.start == start) return at;
+            if (payloadTable(n.tag) != .ranges) return null;
+            const inside = for (self.children(at.id)) |kid| {
+                const span = self.node(kid).span;
+                if (span.start <= start and start < span.end) break kid;
+            } else return null;
+            // Through a copy: the literal is written to `at` field by field.
+            const outer = at;
+            at = .{ .id = inside, .parent = outer.id, .grand = outer.parent };
+        }
+    }
+
     pub fn appendNil(self: *Ast, span: Span) Allocator.Error!NodeId {
         return self.appendNode(.{ .tag = .nil, .span = span });
     }
