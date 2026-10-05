@@ -503,3 +503,23 @@ test "index: ssse3 planes equal portable planes for every byte at every lane" {
         }
     }
 }
+
+// clz#471: `Out.emit`/`emitNewlines` store through raw column pointers; the
+// only bound is the `SLACK` reserved before each call. Worst case per block is
+// 64 starts, 64 ends and 64 newlines, far above the `n / 2` and `n / 32`
+// pre-sizing, so the columns regrow between emissions too.
+test "index: dense worst case, every byte a token or a newline (clz#471)" {
+    comptime std.debug.assert(ti.SLACK >= 64);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var buf: [64 * 9 + 3]u8 = undefined;
+    // Period-p fills: all tokens, all newlines, alternating, and a hard
+    // zone (`#{`, `''`, `#_`) inside every block, at every block offset.
+    const fills = [_][]const u8{ "(", "\n", "(\n", ")]", "((((#{((", "((((''(((((", "((((((#_(", "a(" };
+    inline for (CLASSIFIERS) |C| {
+        for (fills) |f| for ([_]usize{ 1, 63, 64, 65, 127, 128, 129, 64 * 8, buf.len }) |n| for (0..f.len) |shift| {
+            for (buf[0..n], 0..) |*c, i| c.* = f[(i + shift) % f.len];
+            try checkReuse(C, &arena, buf[0..n]);
+        };
+    }
+}

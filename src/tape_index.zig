@@ -6,9 +6,9 @@
 //! string/regex/char/comment regions over the sparse `"` `\` `;` `\n` events
 //! (a prefix xor when a block's only events are `"`, clz#470) →
 //! token start/end bitmaps `S`/`E` and hard-start bitmap `H` → emit starts and
-//! tags (first-byte `TAG_LUT`, +1 for `::`/`~@`/floats; `nil`/`true`/`false`
-//! after a prefilter and `+N`/`-N`/`##…`/`#"…"` patched by `patchTag`), ends
-//! and newlines by bit iteration. Numbers `[+-]?\d+(\.\d*)?` ending inside
+//! tags (first-byte `TAG_LUT`, its `plus1` half for `::`/`~@`/floats;
+//! `nil`/`true`/`false` after a prefilter and `+N`/`-N`/`##…`/`#"…"` patched
+//! by `patchTag`), ends and newlines by bit iteration. Numbers `[+-]?\d+(\.\d*)?` ending inside
 //! their block, `##…` and `#"…"` (its `"` in the block) stay on the index
 //! (clz#469). The rest are hard tokens (other `#…` dispatch, numbers with
 //! `readNumber`'s suffix rules or crossing a block edge, `''`, `:::`): a hard
@@ -129,46 +129,83 @@ pub const Classifier = struct {
     };
 
     /// aarch64 only (`void` elsewhere, so other targets never analyze it).
-    /// Two 128-entry table lookups (`tbl4` for bytes 0..63, `tbx4` for
-    /// 64..127; bytes >= 128 stay 0) map each byte to a class byte per
-    /// table; a plane is `cmtst` against its class bit, lane weights
-    /// `1,2,..,128` and an `addp` tree, two planes per vector→GPR transfer.
+    /// One `tbl4` regroups the block into rows (row j = bytes `8g + j`,
+    /// g = 0..7); two 128-entry table lookups (`tbl4` for bytes 0..63,
+    /// `tbx4` for 64..127; bytes >= 128 stay 0) map each byte to a class
+    /// byte per table. Each register then holds one row of both tables
+    /// (table A in lanes 0..7, B in 8..15), and an 8x8 bit transpose across
+    /// the eight row registers turns row j's class bit k into byte g bit j of
+    /// register k: planes k of A and B as its two u64 halves. O(1) per block:
+    /// 20 table instructions, 8 half shuffles and 3 x 4 delta swaps, about
+    /// half the vector work of one `cmtst`+weights+`addp` reduction per
+    /// plane (clz#471).
     pub const neon = if (builtin.cpu.arch == .aarch64) struct {
         pub inline fn classify(block: *const [BLOCK]u8) Planes {
             const v: [4]V16 = @bitCast(block.*);
-            var a: [4]V16 = undefined;
-            var b: [4]V16 = undefined;
-            inline for (0..4) |i| {
-                const hi = v[i] -% @as(V16, @splat(64));
-                a[i] = tbx4(tbl4(TA[0], TA[1], TA[2], TA[3], v[i]), TA[4], TA[5], TA[6], TA[7], hi);
-                b[i] = tbx4(tbl4(TB[0], TB[1], TB[2], TB[3], v[i]), TB[4], TB[5], TB[6], TB[7], hi);
+            // x[j]: row j of table A in lanes 0..7, of table B in 8..15.
+            var x: [8]V16 = undefined;
+            inline for (0..4) |k| {
+                // Rows k (lanes 0..7) and k + 4 (lanes 8..15).
+                const r = tbl4(v[0], v[1], v[2], v[3], ROWS[k]);
+                const hi = r -% @as(V16, @splat(64));
+                const a = tbx4(tbl4(TA[0], TA[1], TA[2], TA[3], r), TA[4], TA[5], TA[6], TA[7], hi);
+                const b = tbx4(tbl4(TB[0], TB[1], TB[2], TB[3], r), TB[4], TB[5], TB[6], TB[7], hi);
+                x[k] = @shuffle(u8, a, b, LO_HALVES);
+                x[k + 4] = @shuffle(u8, a, b, HI_HALVES);
             }
-            const m0 = planes2(a, A_SYM, a, A_COLON);
-            const m1 = planes2(a, A_APOS, a, A_TILDE);
-            const m2 = planes2(a, A_DIGIT, a, A_HASH);
-            const m3 = planes2(a, A_PLUS_MINUS, a, A_AT);
-            const m4 = planes2(b, B_WS, b, B_QUOTE);
-            const m5 = planes2(b, B_BSLASH, b, B_SEMI);
-            const m6 = planes2(b, B_NL, b, B_NTF);
-            const m7 = planes2(b, B_IRA, b, B_IRA);
+            // 8x8 bit transpose of (row j, bit k) in every lane: for s = 4,
+            // 2, 1, rows j and j + s (j without bit s) swap row j's bits with
+            // bit s set against row j + s's bits without it, shifted by s.
+            inline for (.{ 4, 2, 1 }) |s| {
+                const m: V16 = @splat(switch (s) {
+                    4 => 0xF0,
+                    2 => 0xCC,
+                    else => 0xAA,
+                });
+                const sh: @Vector(16, u3) = @splat(s);
+                inline for (0..8) |j| {
+                    if (j & s == 0) {
+                        const lo = x[j];
+                        const hi = x[j + s];
+                        x[j] = (lo & ~m) | ((hi << sh) & m);
+                        x[j + s] = (hi & m) | ((lo >> sh) & ~m);
+                    }
+                }
+            }
+            // lane 0 = LSB (little-endian; asserted at file scope).
+            var p: [8]@Vector(2, u64) = undefined;
+            inline for (0..8) |k| p[k] = @bitCast(x[k]);
             return .{
-                .sym = m0[0],
-                .colon = m0[1],
-                .apos = m1[0],
-                .tilde = m1[1],
-                .digit = m2[0],
-                .hash = m2[1],
-                .plus_minus = m3[0],
-                .at = m3[1],
-                .ws = m4[0],
-                .quote = m4[1],
-                .bslash = m5[0],
-                .semi = m5[1],
-                .nl = m6[0],
-                .ntf = m6[1],
-                .ira = m7[0],
+                .sym = p[A_SYM][0],
+                .colon = p[A_COLON][0],
+                .apos = p[A_APOS][0],
+                .tilde = p[A_TILDE][0],
+                .digit = p[A_DIGIT][0],
+                .hash = p[A_HASH][0],
+                .plus_minus = p[A_PLUS_MINUS][0],
+                .at = p[A_AT][0],
+                .ws = p[B_WS][1],
+                .quote = p[B_QUOTE][1],
+                .bslash = p[B_BSLASH][1],
+                .semi = p[B_SEMI][1],
+                .nl = p[B_NL][1],
+                .ntf = p[B_NTF][1],
+                .ira = p[B_IRA][1],
             };
         }
+
+        /// `tbl4` indices of rows k and k + 4: lane g is byte 8g + k, lane
+        /// 8 + g byte 8g + k + 4.
+        const ROWS: [4]V16 = blk: {
+            var t: [4][16]u8 = undefined;
+            for (0..4) |k| for (0..8) |g| {
+                t[k][g] = 8 * g + k;
+                t[k][8 + g] = 8 * g + k + 4;
+            };
+            break :blk @bitCast(t);
+        };
+        const LO_HALVES: @Vector(16, i32) = .{ 0, 1, 2, 3, 4, 5, 6, 7, -1, -2, -3, -4, -5, -6, -7, -8 };
+        const HI_HALVES: @Vector(16, i32) = .{ 8, 9, 10, 11, 12, 13, 14, 15, -9, -10, -11, -12, -13, -14, -15, -16 };
 
         const V16 = @Vector(16, u8);
 
@@ -176,13 +213,10 @@ pub const Classifier = struct {
         // build of this repo uses it). Contract, per the Arm ARM:
         // `tbl4(t0..t3, idx)`: lane i = byte idx[i] of the 64-byte table
         // t0..t3, or 0 if idx[i] >= 64. `tbx4(acc, t0..t3, idx)`: the same,
-        // but lanes with idx[i] >= 64 keep acc[i]. `addp(x, y)`: pairwise
-        // add, lanes 0..7 = x[2i]+x[2i+1], lanes 8..15 = y[2i]+y[2i+1].
-        // No memory access, no side effects; the compiler allocates the
-        // consecutive table registers.
+        // but lanes with idx[i] >= 64 keep acc[i]. No memory access, no side
+        // effects; the compiler allocates the consecutive table registers.
         extern fn @"llvm.aarch64.neon.tbl4.v16i8"(V16, V16, V16, V16, V16) V16;
         extern fn @"llvm.aarch64.neon.tbx4.v16i8"(V16, V16, V16, V16, V16, V16) V16;
-        extern fn @"llvm.aarch64.neon.addp.v16i8"(V16, V16) V16;
 
         inline fn tbl4(t0: V16, t1: V16, t2: V16, t3: V16, idx: V16) V16 {
             return @"llvm.aarch64.neon.tbl4.v16i8"(t0, t1, t2, t3, idx);
@@ -190,48 +224,37 @@ pub const Classifier = struct {
         inline fn tbx4(acc: V16, t0: V16, t1: V16, t2: V16, t3: V16, idx: V16) V16 {
             return @"llvm.aarch64.neon.tbx4.v16i8"(acc, t0, t1, t2, t3, idx);
         }
-        inline fn addp(x: V16, y: V16) V16 {
-            return @"llvm.aarch64.neon.addp.v16i8"(x, y);
-        }
 
-        const A_SYM: u8 = 1;
-        const A_COLON: u8 = 2;
-        const A_APOS: u8 = 4;
-        const A_TILDE: u8 = 8;
-        const A_DIGIT: u8 = 16;
-        const A_HASH: u8 = 32;
-        const A_PLUS_MINUS: u8 = 64;
-        const A_AT: u8 = 128;
-        const B_WS: u8 = 1;
-        const B_QUOTE: u8 = 2;
-        const B_BSLASH: u8 = 4;
-        const B_SEMI: u8 = 8;
-        const B_NL: u8 = 16;
-        const B_NTF: u8 = 32;
-        const B_IRA: u8 = 64;
+        // Class bit numbers: bit k of a class byte becomes register k.
+        const A_SYM = 0;
+        const A_COLON = 1;
+        const A_APOS = 2;
+        const A_TILDE = 3;
+        const A_DIGIT = 4;
+        const A_HASH = 5;
+        const A_PLUS_MINUS = 6;
+        const A_AT = 7;
+        const B_WS = 0;
+        const B_QUOTE = 1;
+        const B_BSLASH = 2;
+        const B_SEMI = 3;
+        const B_NL = 4;
+        const B_NTF = 5;
+        const B_IRA = 6;
 
         fn classA(c: u8) u8 {
-            var k: u8 = 0;
-            if (isSym(c)) k |= A_SYM;
-            if (c == ':') k |= A_COLON;
-            if (c == '\'') k |= A_APOS;
-            if (c == '~') k |= A_TILDE;
-            if (isDigit(c)) k |= A_DIGIT;
-            if (c == '#') k |= A_HASH;
-            if (c == '+' or c == '-') k |= A_PLUS_MINUS;
-            if (c == '@') k |= A_AT;
-            return k;
+            return flag8(isSym(c), A_SYM) | flag8(c == ':', A_COLON) | flag8(c == '\'', A_APOS) |
+                flag8(c == '~', A_TILDE) | flag8(isDigit(c), A_DIGIT) | flag8(c == '#', A_HASH) |
+                flag8(c == '+' or c == '-', A_PLUS_MINUS) | flag8(c == '@', A_AT);
         }
         fn classB(c: u8) u8 {
-            var k: u8 = 0;
-            if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ',') k |= B_WS;
-            if (c == '"') k |= B_QUOTE;
-            if (c == '\\') k |= B_BSLASH;
-            if (c == ';') k |= B_SEMI;
-            if (c == '\n') k |= B_NL;
-            if (c == 'n' or c == 't' or c == 'f') k |= B_NTF;
-            if (c == 'i' or c == 'r' or c == 'a') k |= B_IRA;
-            return k;
+            return flag8(c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ',', B_WS) |
+                flag8(c == '"', B_QUOTE) | flag8(c == '\\', B_BSLASH) | flag8(c == ';', B_SEMI) |
+                flag8(c == '\n', B_NL) | flag8(c == 'n' or c == 't' or c == 'f', B_NTF) |
+                flag8(c == 'i' or c == 'r' or c == 'a', B_IRA);
+        }
+        fn flag8(x: bool, comptime k: u3) u8 {
+            return @as(u8, @intFromBool(x)) << k;
         }
         /// Class bytes of 0..127 as eight 16-byte table registers. Every
         /// class is ASCII, so bytes >= 128 (no table hit) are 0 as required.
@@ -244,26 +267,6 @@ pub const Classifier = struct {
         }
         const TA = table(classA);
         const TB = table(classB);
-
-        /// Lane weights: byte i of a 16-lane chunk contributes bit i % 8.
-        const WB: V16 = .{ 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
-
-        /// Bit `k` of four class vectors (one 64-byte block) reduced to 16
-        /// bytes: output byte j is the weighted sum of block bytes 4j..4j+3.
-        /// `planes2`'s final `addp` pairs them, so byte j of the mask holds
-        /// block bytes 8j..8j+7 (bit i = byte i).
-        inline fn plane(x: [4]V16, comptime k: u8) V16 {
-            const z: V16 = @splat(0);
-            var w: [4]V16 = undefined;
-            inline for (0..4) |i| w[i] = @select(u8, (x[i] & @as(V16, @splat(k))) != z, WB, z);
-            return addp(addp(w[0], w[1]), addp(w[2], w[3]));
-        }
-        /// Planes `k1` of `x` and `k2` of `y` as u64 masks (bit i = byte i).
-        inline fn planes2(x: [4]V16, comptime k1: u8, y: [4]V16, comptime k2: u8) [2]M {
-            // lane 0 = LSB (little-endian; asserted at file scope).
-            const r: @Vector(2, u64) = @bitCast(addp(plane(x, k1), plane(y, k2)));
-            return .{ r[0], r[1] };
-        }
     } else void;
 
     /// x86_64 only, and `void` where its asm cannot be assembled: off
@@ -645,36 +648,41 @@ fn tagByte(t: TokenTag) u8 {
     return @intFromEnum(t);
 }
 
-/// Tag of a token from its first byte, for non-hard starts. `::` and `~@`
-/// add 1 (`plus1` bits); `nil`/`true`/`false` are patched by `kwTag`.
-const TAG_LUT: [256]u8 = blk: {
+/// Tag of a non-hard start, indexed by `(plus1 bit << 8) | first byte`.
+/// With the bit set, `:` is `::` (`.auto_keyword`), `~` is `~@`
+/// (`.splice_unquote`) and a digit starts a float; a `+`/`-` start with it is
+/// a signed float, and `nil`/`true`/`false` are left to `patchTag`. Typed
+/// entries, so `emit` stores them with no tag-range check.
+const TAG_LUT: [512]TokenTag = blk: {
     @setEvalBranchQuota(10_000);
-    var t = [_]u8{tagByte(.err)} ** 256;
+    var t = [_]TokenTag{.err} ** 512;
     for (0..256) |i| {
         const c: u8 = @intCast(i);
-        if (lexer.char_class[c] & lexer.SYMBOL_START != 0) t[i] = tagByte(.symbol);
-        if (isDigit(c)) t[i] = tagByte(.integer);
+        if (lexer.char_class[c] & lexer.SYMBOL_START != 0) t[i] = .symbol;
+        if (isDigit(c)) t[i] = .integer;
     }
-    t['('] = tagByte(.lparen);
-    t[')'] = tagByte(.rparen);
-    t['['] = tagByte(.lbracket);
-    t[']'] = tagByte(.rbracket);
-    t['{'] = tagByte(.lbrace);
-    t['}'] = tagByte(.rbrace);
-    t['\''] = tagByte(.quote);
-    t['`'] = tagByte(.backtick);
-    t['~'] = tagByte(.unquote);
-    t['@'] = tagByte(.deref);
-    t['^'] = tagByte(.meta);
-    t['"'] = tagByte(.string);
-    t['\\'] = tagByte(.character);
-    t[':'] = tagByte(.keyword);
+    t['('] = .lparen;
+    t[')'] = .rparen;
+    t['['] = .lbracket;
+    t[']'] = .rbracket;
+    t['{'] = .lbrace;
+    t['}'] = .rbrace;
+    t['\''] = .quote;
+    t['`'] = .backtick;
+    t['~'] = .unquote;
+    t['@'] = .deref;
+    t['^'] = .meta;
+    t['"'] = .string;
+    t['\\'] = .character;
+    t[':'] = .keyword;
+    @memcpy(t[256..], t[0..256]);
+    t[256 + ':'] = .auto_keyword;
+    t[256 + '~'] = .splice_unquote;
+    for ('0'..'9' + 1) |c| t[256 + c] = .float;
     break :blk t;
 };
 
 comptime {
-    std.debug.assert(tagByte(.keyword) + 1 == tagByte(.auto_keyword));
-    std.debug.assert(tagByte(.unquote) + 1 == tagByte(.splice_unquote));
     std.debug.assert(tagByte(.integer) + 1 == tagByte(.float));
 }
 
@@ -1017,10 +1025,26 @@ pub const Out = struct {
     /// offset `base`; tag masks from `blk`). Writes in groups of 8, up to 7
     /// past the counts, into the `SLACK` reserved before each call. O(bits)
     /// per call.
+    ///
+    /// Stores go through raw column pointers, with no per-element bounds
+    /// check. Bound: a call writes starts/tags at `toks.len ..< toks.len +
+    /// 64` and ends at `ne ..< ne + 64` at most (a mask has <= 64 bits, the
+    /// groups of 8 round a count up to at most 64), so it needs
+    /// `max(toks.len, ne) + BLOCK` entries in each of the three columns.
+    /// Every call site runs `reserveTokens(SLACK)` first (`SLACK >= BLOCK`),
+    /// and `TokenBuf` keeps the columns the same length; both are asserted
+    /// here once per call (a checked panic in safe builds, not a silent
+    /// overrun). The dense worst case (every byte a token) is pinned by
+    /// `test/reader_tape_index_test.zig`.
     inline fn emit(self: *Out, bp: [*]const u8, base: u32, starts: M, ends: M, blk: BlockIndex) void {
         const plus1 = blk.plus1;
         const ns = self.toks.len;
         const cs: usize = @popCount(starts);
+        std.debug.assert(@max(ns, self.ne) + BLOCK <= self.toks.tags.len);
+        std.debug.assert(self.toks.starts.len == self.toks.tags.len and self.toks.ends.len == self.toks.tags.len);
+        const tags = self.toks.tags.ptr;
+        const sp = self.toks.starts.ptr;
+        const ep = self.toks.ends.ptr;
         var s = starts;
         var k = ns;
         while (true) {
@@ -1029,9 +1053,10 @@ pub const Out = struct {
                 // p == 64 past the last bit: a slack write, overwritten later.
                 // `+%`: `base + 64` wraps for a source within 64 bytes of
                 // 2^32; only such slack values can wrap.
-                const pp = p & 63;
-                self.toks.starts[k + j] = base +% p;
-                self.toks.tags[k + j] = @enumFromInt(TAG_LUT[bp[pp]] + @as(u8, @intCast((plus1 >> @intCast(pp)) & 1)));
+                const pp: u6 = @truncate(p);
+                sp[k + j] = base +% p;
+                const hi: u9 = @as(u9, @as(u1, @truncate(plus1 >> pp))) << 8;
+                tags[k + j] = TAG_LUT[hi | bp[pp]];
                 s &= s -% 1;
             }
             k += 8;
@@ -1040,7 +1065,7 @@ pub const Out = struct {
         var c = starts & blk.patch;
         while (c != 0) : (c &= c - 1) {
             const p: u32 = @ctz(c);
-            if (patchTag(bp, p, plus1)) |t| self.toks.tags[ns + @popCount(starts & below(p))] = t;
+            if (patchTag(bp, p, plus1)) |t| tags[ns + @popCount(starts & below(p))] = t;
         }
         self.toks.len += cs;
 
@@ -1049,7 +1074,7 @@ pub const Out = struct {
         k = self.ne;
         while (true) {
             inline for (0..8) |j| {
-                self.toks.ends[k + j] = base +% @ctz(e); // `+%`: see starts.
+                ep[k + j] = base +% @ctz(e); // `+%`: see starts.
                 e &= e -% 1;
             }
             k += 8;
@@ -1058,14 +1083,18 @@ pub const Out = struct {
         self.ne += ce;
     }
 
-    /// Emits the newline offsets of `nl`, like `emit` (groups of 8 into slack).
+    /// Emits the newline offsets of `nl`, like `emit` (groups of 8 into
+    /// slack): unchecked stores at `nn ..< nn + 64` at most, covered by the
+    /// `reserveNewlines(SLACK)` before every call and asserted here.
     inline fn emitNewlines(self: *Out, base: u32, nl: M) void {
         const c: usize = @popCount(nl);
+        std.debug.assert(self.nn + BLOCK <= self.nls.len);
+        const np = self.nls.ptr;
         var m = nl;
         var k = self.nn;
         while (true) {
             inline for (0..8) |j| {
-                self.nls[k + j] = base +% @ctz(m); // `+%`: slack as in `emit`.
+                np[k + j] = base +% @ctz(m); // `+%`: slack as in `emit`.
                 m &= m -% 1;
             }
             k += 8;
