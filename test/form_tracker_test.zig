@@ -266,19 +266,103 @@ test "boundary: depth-0 datums" {
 }
 
 test "boundary: prefixes wait for their form" {
-    try expectHits("'^:m0 ^:m1 x ", &.{ 5, 10, 12 }); // one candidate per atom, not per prefix
+    // One candidate per chain, at its last form (clz#552: was one per atom).
+    try expectHits("'^:m0 ^:m1 x ", &.{12});
+    try expectHits("^:a ^:b x ", &.{9});
+    try expectHits("^{:a 1} [x]", &.{10});
+    try expectHits("'`~@#'x ", &.{7});
+    // `#_` drops its form: a top-level one is a candidate (nothing to read),
+    // one inside a chain leaves the prefix around it waiting.
     try expectHits("#_ 1 2 ", &.{ 4, 6 });
-    // Dispatch prefixes and the token after one can be rejected early.
+    try expectHits("#_ #_ a b c ", &.{ 9, 11 });
+    try expectHits("' #_ a b ", &.{8});
+    try expectHits("^ #_ x :a y ", &.{11});
+    try expectHits("#_ ^:a x y ", &.{ 8, 10 });
+    // Dispatch prefixes and the token after one can be rejected early, when
+    // they start a top-level form; deeper in a chain they wait like the rest.
     try expectHits("#?(:clj 1)", &.{ 2, 9 });
     try expectHits("#:x @", &.{ 3, 4 });
+    try expectHits("#a #b #c x ", &.{ 2, 5, 10 });
+    try expectHits("'#a #b x ", &.{8});
+    // A depth-0 `.err` token is a candidate whatever waits for a form.
+    try expectHits("^ \x80 ", &.{3});
 }
 
-test "boundary: never inside an atom a parse would take as complete" {
-    // `#_1a` + `b`: `1` became final at `a`, but `a` is still open.
-    try expectHits("#_1ab ", &.{5});
-    // `1e` may still become `1e5`.
-    try expectHits("1e5 ", &.{3});
-    try expectHits("1e+5 ", &.{4});
+// clz#552: every link of a depth-0 prefix chain was a candidate, so its reader
+// parsed the whole buffer once per link.
+test "boundary: a prefix chain of any length is O(1) candidates, on an explicit stack" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const K = 40_000;
+    const Chain = struct { link: []const u8, tail: []const u8, max_hits: usize };
+    for ([_]Chain{
+        .{ .link = "^:a ", .tail = "x ", .max_hits = 1 },
+        .{ .link = "^{:a 1} ", .tail = "x ", .max_hits = 1 },
+        .{ .link = "#t ", .tail = "x ", .max_hits = 3 },
+        .{ .link = "'", .tail = "x ", .max_hits = 1 },
+        .{ .link = "`", .tail = "x ", .max_hits = 1 },
+        .{ .link = "~", .tail = "x ", .max_hits = 1 },
+        .{ .link = "~@", .tail = "x ", .max_hits = 1 },
+        .{ .link = "@", .tail = "x ", .max_hits = 1 },
+        .{ .link = "#'", .tail = "x ", .max_hits = 1 },
+        // 40K nested discards take 40K forms: one candidate, at the last.
+        .{ .link = "#_", .tail = try shape(a, "", "x ", K, ""), .max_hits = 1 },
+    }) |c| {
+        const src = try shape(a, "", c.link, K, c.tail);
+        var t: ft.FormTracker = .{};
+        defer t.deinit(a);
+        var n: usize = 0;
+        var last: usize = 0;
+        for (0..src.len) |i| {
+            if ((try t.feed(a, src[0 .. i + 1])).boundary) {
+                n += 1;
+                last = i;
+            }
+        }
+        errdefer std.debug.print("chain of {s}: {d} candidates, last at {d} of {d}\n", .{ c.link, n, last, src.len });
+        try testing.expect(n >= 1 and n <= c.max_hits);
+        try testing.expectEqual(src.len - 1, last);
+        try testing.expectEqual(@as(usize, 0), t.prefixes.items.len);
+        try testing.expect(t.scanned <= 4 * src.len);
+    }
+    // A run of top-level discards: one candidate each, so its reader can
+    // drop each as it ends.
+    const flat = try shape(a, "", "#_ x ", K, "");
+    try testing.expectEqual(@as(usize, K), (try hits(a, flat)).len);
+}
+
+/// Like `hits`, with the `Feed.end` of each boundary: `{index, end}` pairs.
+fn expectEnds(src: []const u8, want: []const [2]usize) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayListUnmanaged([2]usize) = .empty;
+    var t: ft.FormTracker = .{};
+    defer t.deinit(a);
+    for (0..src.len) |i| {
+        const fed = try t.feed(a, src[0 .. i + 1]);
+        if (fed.boundary) try out.append(a, .{ i, fed.end });
+    }
+    try testing.expectEqualSlices([2]usize, want, out.items);
+}
+
+test "boundary: `end` stops before the token still open (clz#552)" {
+    // `1` is final when `x` arrives; `x` may still grow, and is not parsed.
+    try expectEnds("1xyz ", &.{ .{ 1, 1 }, .{ 4, 5 } });
+    // `#_1a` + `b`: the discard is whole at `a`; `ab` ends at the space.
+    try expectEnds("#_1ab ", &.{ .{ 3, 3 }, .{ 5, 6 } });
+    // `1e` may still become `1e5`: the number waits with its exponent.
+    try expectEnds("1e5 ", &.{.{ 3, 4 }});
+    try expectEnds("1e+5 ", &.{.{ 4, 5 }});
+    try expectEnds("1e ", &.{.{ 2, 3 }});
+    try expectEnds("1ee ", &.{ .{ 2, 1 }, .{ 3, 4 } });
+    try expectEnds("1e+x", &.{.{ 3, 1 }});
+    // An open string after an atom is not parsed either.
+    try expectEnds("a\"s", &.{.{ 1, 1 }});
+    // Nor an open comment: dropping `#_a;` would leave ` c` to read as a form.
+    try expectEnds("#_a; c\nb ", &.{ .{ 3, 3 }, .{ 8, 9 } });
+    try expectEnds("#_a ; c", &.{.{ 3, 4 }});
 }
 
 test "boundary: a non-ASCII run outside a string is one token" {
