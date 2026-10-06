@@ -1068,23 +1068,29 @@ pub const BigMag = struct {
 /// (`08/2` is 4, `08.5` is 8.5).
 pub fn decodeInteger(lex: []const u8) IntLiteral {
     hex: {
-        // 0x10 / -0xFF (the lexer only emits an x marker after a signed zero)
+        // 0x10 / -0xFF / 0xFFN, with at most 128 bits of magnitude.
         const negate = lex.len > 0 and lex[0] == '-';
         const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
         if (lex.len < sign_off + 3 or lex[sign_off] != '0') break :hex;
         if (lex[sign_off + 1] != 'x' and lex[sign_off + 1] != 'X') break :hex;
-        const mag = std.fmt.parseInt(i64, lex[sign_off + 2 ..], 16) catch return .invalid;
-        return .{ .integer = if (negate) -mag else mag };
+        const big = std.mem.endsWith(u8, lex, "N");
+        const digits = lex[sign_off + 2 .. lex.len - @intFromBool(big)];
+        if (digits.len == 0) return .invalid;
+        for (digits) |c| if (!std.ascii.isHex(c)) return .invalid;
+        const mag = std.fmt.parseInt(u128, digits, 16) catch return .invalid;
+        return integerMagnitude(mag, negate, big);
     }
     if (std.mem.indexOfAny(u8, lex, "rR")) |radix_marker| {
         const negate = lex.len > 0 and lex[0] == '-';
         const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
         const prefix = lex[sign_off..radix_marker];
         if (prefix.len == 0 or prefix[0] == '0') return .invalid;
+        for (prefix) |c| if (c < '0' or c > '9') return .invalid;
         const radix = std.fmt.parseInt(u8, prefix, 10) catch return .invalid;
         if (radix < 2 or radix > 36) return .invalid;
         const digits = lex[radix_marker + 1 ..];
         if (digits.len == 0) return .invalid;
+        for (digits) |c| _ = std.fmt.charToDigit(c, radix) catch return .invalid;
         const mag = std.fmt.parseInt(i64, digits, radix) catch return .invalid;
         return .{ .integer = if (negate) -mag else mag };
     }
@@ -1092,6 +1098,10 @@ pub fn decodeInteger(lex: []const u8) IntLiteral {
         const lhs = lex[0..slash];
         const rhs = lex[slash + 1 ..];
         if (lhs.len == 0 or rhs.len == 0) return .invalid;
+        const sign: usize = @intFromBool(lhs[0] == '+' or lhs[0] == '-');
+        if (lhs.len == sign) return .invalid;
+        for (lhs[sign..]) |c| if (c < '0' or c > '9') return .invalid;
+        for (rhs) |c| if (c < '0' or c > '9') return .invalid;
         const n = std.fmt.parseInt(i128, lhs, 10) catch return .invalid;
         const d = std.fmt.parseInt(u128, rhs, 10) catch return .invalid;
         if (d == 0) return .invalid;
@@ -1132,6 +1142,8 @@ pub fn decodeInteger(lex: []const u8) IntLiteral {
         const negate = lex.len > 0 and lex[0] == '-';
         const sign_off: usize = if (negate or (lex.len > 0 and lex[0] == '+')) 1 else 0;
         const digits = lex[sign_off .. lex.len - @intFromBool(big)];
+        if (digits.len == 0) return .invalid;
+        for (digits) |c| if (c < '0' or c > '9') return .invalid;
         if (digits.len > 1 and digits[0] == '0') return decodeOctal(digits[1..], negate, big);
     }
     if (big) {
@@ -1156,6 +1168,11 @@ fn decodeOctal(digits: []const u8, negate: bool, big: bool) IntLiteral {
         if (mag >> 125 != 0) return .invalid;
         mag = mag << 3 | (c - '0');
     }
+    return integerMagnitude(mag, negate, big);
+}
+
+/// Converts a checked magnitude without overflowing at -2^63. O(1).
+fn integerMagnitude(mag: u128, negate: bool, big: bool) IntLiteral {
     // -2^63 has no positive i64, so the sign is applied in i128.
     const I64_MIN_MAG: u128 = 1 << 63;
     if (!big and mag <= I64_MIN_MAG) {
@@ -1182,9 +1199,33 @@ pub fn decodeFloat(lex: []const u8) FloatLiteral {
     if (std.mem.endsWith(u8, lex, "M")) {
         var raw = lex[0 .. lex.len - 1];
         if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
+        if (!decimalShape(raw)) return .invalid;
         return .{ .big_decimal = raw };
     }
+    if (!decimalShape(lex)) return .invalid;
     return .{ .float = std.fmt.parseFloat(f64, lex) catch return .invalid };
+}
+
+/// The decimal grammar shared by floats and M literals. O(bytes), O(1)
+/// space; validates without imposing a double's precision on an M literal.
+fn decimalShape(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    var i: usize = @intFromBool(raw[0] == '+' or raw[0] == '-');
+    const start = i;
+    while (i < raw.len and std.ascii.isDigit(raw[i])) : (i += 1) {}
+    if (i == start) return false;
+    if (i < raw.len and raw[i] == '.') {
+        i += 1;
+        while (i < raw.len and std.ascii.isDigit(raw[i])) : (i += 1) {}
+    }
+    if (i < raw.len and (raw[i] == 'e' or raw[i] == 'E')) {
+        i += 1;
+        if (i < raw.len and (raw[i] == '+' or raw[i] == '-')) i += 1;
+        const exponent = i;
+        while (i < raw.len and std.ascii.isDigit(raw[i])) : (i += 1) {}
+        if (i == exponent) return false;
+    }
+    return i == raw.len;
 }
 
 /// Decodes a `.character` lexeme (`\a`, `\newline`, `\uXXXX`); null if

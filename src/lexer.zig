@@ -240,57 +240,16 @@ pub const Lexer = struct {
         return makeToken(tag, self.source[kw_start..self.pos]);
     }
 
+    /// A number-looking atom is one token, including an invalid suffix. The
+    /// parser owns number validation; splitting a typo changes the data.
     fn readNumber(self: *Lexer, start: u32) Token {
-        var is_float = false;
-        while (self.pos < self.source.len) {
-            const c = self.source[self.pos];
-            if (isDigit(c)) {
-                self.pos += 1;
-            } else if (c == '.' and !is_float) {
-                is_float = true;
-                self.pos += 1;
-            } else if (c == '/') {
-                self.pos += 1;
-                while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
-                    self.pos += 1;
-                }
-                is_float = false;
-                break;
-            } else if (c == 'r' or c == 'R') {
-                self.pos += 1;
-                while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) {
-                    self.pos += 1;
-                }
-                break;
-            } else if ((c == 'x' or c == 'X') and !is_float and isZeroPrefix(self.source[start..self.pos])) {
-                // hex literal: 0x10 / -0xFF
-                self.pos += 1;
-                while (self.pos < self.source.len and std.ascii.isHex(self.source[self.pos])) {
-                    self.pos += 1;
-                }
-                break;
-            } else if (c == 'e' or c == 'E') {
-                // exponent: 1e5 / 1.5e-3; only if followed by digits (else "1e" lexes as 1 + symbol e)
-                var look = self.pos + 1;
-                if (look < self.source.len and (self.source[look] == '+' or self.source[look] == '-')) look += 1;
-                if (look < self.source.len and isDigit(self.source[look])) {
-                    is_float = true;
-                    self.pos = look;
-                    while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
-                        self.pos += 1;
-                    }
-                }
-                break;
-            } else if (c == 'N' or c == 'M') {
-                self.pos += 1;
-                if (c == 'M') is_float = true;
-                break;
-            } else {
-                break;
-            }
-        }
-        const tag: TokenTag = if (is_float) .float else .integer;
-        return makeToken(tag, self.source[start..self.pos]);
+        while (self.pos < self.source.len and isSymbolChar(self.source[self.pos])) self.pos += 1;
+        const lex = self.source[start..self.pos];
+        const sign: usize = @intFromBool(lex[0] == '+' or lex[0] == '-');
+        const hex = lex.len >= sign + 2 and lex[sign] == '0' and (lex[sign + 1] == 'x' or lex[sign + 1] == 'X');
+        const radix = std.mem.indexOfAny(u8, lex, "rR") != null;
+        const float = !hex and !radix and (std.mem.indexOfAny(u8, lex, ".eE") != null or std.mem.endsWith(u8, lex, "M"));
+        return makeToken(if (float) .float else .integer, lex);
     }
 
     fn readSymbol(self: *Lexer, start: u32) Token {
@@ -333,13 +292,6 @@ pub const Lexer = struct {
 
     fn isDigit(c: u8) bool {
         return c >= '0' and c <= '9';
-    }
-
-    /// Number lexeme consumed so far is exactly a (possibly signed) zero —
-    /// the only place a hex `x` marker is valid.
-    fn isZeroPrefix(lexeme: []const u8) bool {
-        return std.mem.eql(u8, lexeme, "0") or
-            std.mem.eql(u8, lexeme, "-0") or std.mem.eql(u8, lexeme, "+0");
     }
 
     fn isSymbolStart(c: u8) bool {

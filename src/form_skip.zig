@@ -9,10 +9,12 @@
 //! the rejected form has ended: at the closer that brings the depth back to
 //! zero, or at the last form its prefixes take (`#_` chains take one each).
 //!
-//! Memory: constant. The nesting is a depth and a count (`FormTracker`'s
+//! Memory: ordinary nesting is a depth and a count (`FormTracker`'s
 //! counting mode: bracket kinds are not kept, any closer closes), and of the
 //! input only the token still open at its end is held, cut to its head when
-//! it grows long. A string or comment is not held at all. No allocator.
+//! it grows long. A string or comment is not held at all. Conditionals that
+//! can end a prefix chain keep a small frame each, in the caller's allocator,
+//! until recovery completes; this preserves non-yielding branch semantics.
 const std = @import("std");
 const form_tracker = @import("form_tracker.zig");
 
@@ -24,30 +26,37 @@ pub const HELD_MAX = 64;
 const HELD_HEAD = 16;
 
 /// Owned by one stream between the read that failed and the end of the form
-/// it failed in. A plain value: no allocation, nothing to free.
+/// it failed in. Owns any conditional frames in `allocator`; deinit at the
+/// form's end or EOF. Reader/allocator lifetimes must cover pending recovery.
 pub const FormSkip = struct {
     tracker: form_tracker.FormTracker,
+    allocator: std.mem.Allocator,
     /// The input the tracker may still re-lex: the token open at its end.
     buf: [4 * HELD_MAX]u8 = undefined,
     len: u32 = 0,
 
-    /// Continues from the final tokens `failed` has seen; the caller hands
+    /// Replays the failed read's final tokens (`input`); the caller hands
     /// the input after them (`Feed.end` on) to `feed`, as all later input.
-    pub fn init(failed: *const form_tracker.FormTracker) FormSkip {
-        return .{ .tracker = failed.counting() };
+    pub fn init(allocator: std.mem.Allocator, input: []const u8) std.mem.Allocator.Error!FormSkip {
+        return .{ .tracker = try form_tracker.FormTracker.counting(input, allocator), .allocator = allocator };
+    }
+
+    pub fn deinit(self: *FormSkip) void {
+        self.tracker.deinit(self.allocator);
     }
 
     /// Takes the next byte of the stream. Null while the rejected form goes
     /// on; once it has ended, the bytes taken past its end (they belong to
     /// the next form; valid until the next call). A closer at depth zero
     /// ends it too: there is no form left for it to close. O(1) amortized.
-    pub fn feed(self: *FormSkip, byte: u8) ?[]const u8 {
+    pub fn feed(self: *FormSkip, byte: u8) std.mem.Allocator.Error!?[]const u8 {
         self.buf[self.len] = byte;
         self.len += 1;
         const input = self.buf[0..self.len];
-        // Counting mode pushes nothing, and `input` is far from 4 GiB.
-        const fed = self.tracker.feed(std.mem.Allocator.failing, input) catch |err| switch (err) {
-            error.OutOfMemory, error.SourceTooLarge => unreachable,
+        // Only relevant conditional frames allocate; `input` is far from 4 GiB.
+        const fed = self.tracker.feed(self.allocator, input) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SourceTooLarge => unreachable,
         };
         if (self.tracker.form_end) |end| return input[end..];
         if (fed.status == .invalid) return input[fed.end..];

@@ -449,16 +449,16 @@ fn expectEnds(src: []const u8, want: []const [2]usize) !void {
 }
 
 test "boundary: `end` stops before the token still open (clz#552)" {
-    // `1` is final when `x` arrives; `x` may still grow, and is not parsed.
-    try expectEnds("1xyz ", &.{ .{ 1, 1 }, .{ 4, 5 } });
-    // `#_1a` + `b`: the discard is whole at `a`; `ab` ends at the space.
-    try expectEnds("#_1ab ", &.{ .{ 3, 3 }, .{ 5, 6 } });
+    // A numeric typo remains one open atom until its delimiter.
+    try expectEnds("1xyz ", &.{.{ 4, 5 }});
+    // The discarded typo is also one token, final at the space.
+    try expectEnds("#_1ab ", &.{.{ 5, 6 }});
     // `1e` may still become `1e5`: the number waits with its exponent.
     try expectEnds("1e5 ", &.{.{ 3, 4 }});
     try expectEnds("1e+5 ", &.{.{ 4, 5 }});
     try expectEnds("1e ", &.{.{ 2, 3 }});
-    try expectEnds("1ee ", &.{ .{ 2, 1 }, .{ 3, 4 } });
-    try expectEnds("1e+x", &.{.{ 3, 1 }});
+    try expectEnds("1ee ", &.{.{ 3, 4 }});
+    try expectEnds("1e+x", &.{});
     // An open string after an atom is not parsed either.
     try expectEnds("a\"s", &.{.{ 1, 1 }});
     // Nor an open comment: dropping `#_a;` would leave ` c` to read as a form.
@@ -629,4 +629,27 @@ test "clz/bracket-state builtin" {
 
 test "clz/parinfer-indent builtin" {
     try expectEval("(clz/parinfer-indent \"(+ 1 2\")", "=> \"(+ 1 2)\"\n");
+}
+
+test "recovery boundaries agree with the parser through conditional prefixes (clz#599)" {
+    for ([_][]const u8{
+        "#?(:cljs 1) x",                      "#?(:clj 1)",                                 "#?(:clj #?(:cljs 1)) x",
+        "#?(:cljs '#?(:cljs 1) :clj :clj 2)", "#?(:clj #_1 :default 2) x",                  "#?(:default #?(:cljs 1) :clj 2) x",
+        "#_#?(:cljs 1) a b",                  "^#?(:cljs 1) :m #?(:cljs 1) x",              "#?(:clj ^#?(:cljs 1) :m x)",
+        "#?(:clj '#?(:cljs 1) x)",            "#?(:cljs #?(:clj 1) :clj #?(:default [1]))",
+    }) |body| {
+        const src = try std.mem.concat(testing.allocator, u8, &.{ "'", body, " :next " });
+        defer testing.allocator.free(src);
+        var p = try clz.parser.Parser.init(testing.allocator, src, .{ .read_cond = .allow });
+        defer p.deinit();
+        _ = try p.parseFormAst();
+        const want = p.consumedEnd();
+        var skip = try clz.form_skip.FormSkip.init(testing.allocator, "'");
+        defer skip.deinit();
+        const end = for (src[1..], 1..) |b, i| {
+            if (try skip.feed(b)) |past| break i + 1 - past.len;
+        } else return error.TestUnexpectedResult;
+        errdefer std.debug.print("recovery boundary for {s}\n", .{src});
+        try testing.expectEqual(@as(usize, want), end);
+    }
 }

@@ -22,8 +22,8 @@
 //! previous one) and lexes only from the first byte not covered by a final
 //! token. A token is final when more input cannot change it: it ends before
 //! the input does, or it can never extend (a bracket, a closed string, a
-//! single-char prefix macro). The one exception is a number directly followed
-//! by an open `e`, `e+` or `e-` (`1e` may become `1e5`), which waits with it.
+//! single-char prefix macro). Numeric-looking atoms also wait for their end:
+//! `1e` may become `1e5`, and `1xyz` must be rejected as one number token.
 //! An unterminated string or `;` comment resumes where its scan stopped, and
 //! a token left open at the end that only grows (`Grow`) is not re-lexed, so
 //! feeding byte by byte scans each byte O(1) times. A run of non-ASCII bytes
@@ -77,8 +77,7 @@ pub const Feed = struct {
     boundary: bool = false,
     /// The input up to here is final tokens: parse `input[0..end]` at a
     /// boundary, never the token left open after it. A parse would take an
-    /// open atom as complete (`#_1a` before `b`), and waiting for it to end
-    /// would read past a form that already has (`1` in `1xyz`).
+    /// open atom as complete (`#_1a` before `b`).
     end: u32,
     /// Depth-0 tokens became final without ending a top-level form:
     /// `input[probe..end]` holds them, cut so that the parser rejects the
@@ -183,27 +182,45 @@ pub const FormTracker = struct {
     /// is `Feed.cond`.
     const After = enum { other, tag, opener, cond };
 
-    /// The nesting of a form in O(1), for finding where it ends and nothing
-    /// else: bracket kinds are not kept (any closer closes), there is no
-    /// boundary before the form's end and no nesting limit. Entered with
-    /// the form already begun (`counting`).
+    /// Recovery nesting: ordinary brackets and prefixes are counts; only
+    /// conditional branch selection needs frames. No nesting limit and no
+    /// boundary before the rejected form ends. Bracket kinds are not kept.
     const Counts = struct {
-        /// Open brackets.
-        depth: u64,
-        /// Depth-0 prefixes that end the walk of `formEnd` when a form
-        /// reaches them: `^` (it then waits for its target) and `#_`. The
-        /// other prefixes complete with the form after them, so they need
-        /// no count, and a form ends the top-level one once no stop is left.
-        stops: u64,
-        /// The outermost prefix is a `#_`: its form ends the top-level form.
-        bottom_discard: bool,
+        depth: u64 = 0,
+        forms: PendingForms = .{},
+        /// Only conditionals whose result can end a prefix chain need a
+        /// frame. Ordinary bracket nesting and prefix chains remain counts.
+        conds: std.ArrayListUnmanaged(Cond) = .empty,
 
-        /// A form ended at depth 0; true iff the top-level form did.
-        fn formEnd(self: *Counts) bool {
-            if (self.stops == 0) return true;
-            self.stops -= 1;
-            return self.stops == 0 and self.bottom_discard;
-        }
+        const Cond = struct {
+            depth: u64,
+            outer: PendingForms,
+            phase: enum { opener, feature, branch } = .opener,
+            matches: bool = false,
+            picked: bool = false,
+            winner: bool = false,
+        };
+
+        const PendingForms = struct {
+            stops: u64 = 0,
+            started: bool = false,
+            bottom_discard: bool = false,
+
+            fn prefix(self: *PendingForms, tag: TokenTag) void {
+                if (!self.started) self.bottom_discard = tag == .hash_discard;
+                self.started = true;
+                if (tag == .meta or tag == .hash_discard) self.stops += 1;
+            }
+
+            /// Null means a required form is still missing; otherwise the
+            /// optional form completed and the bool says whether it yields.
+            fn finish(self: *PendingForms, yields: bool) ?bool {
+                if (!yields) return if (self.started) null else false;
+                if (self.stops == 0) return true;
+                self.stops -= 1;
+                return if (self.stops == 0 and self.bottom_discard) false else null;
+            }
+        };
     };
 
     const Last = enum {
@@ -239,11 +256,12 @@ pub const FormTracker = struct {
         comment: u32,
     };
 
-    const Tok = struct { tag: TokenTag, start: u32, end: u32 };
+    const Tok = struct { tag: TokenTag, start: u32, end: u32, active_feature: bool = false };
 
     pub fn deinit(self: *FormTracker, allocator: Allocator) void {
         self.open.deinit(allocator);
         self.prefixes.deinit(allocator);
+        if (self.counts) |*c| c.conds.deinit(allocator);
         self.* = undefined;
     }
 
@@ -254,18 +272,26 @@ pub const FormTracker = struct {
         self.* = .{ .open = self.open, .prefixes = self.prefixes };
     }
 
-    /// A tracker in counting mode (`Counts`) that has seen this one's final
-    /// tokens and no input after them (`input[0..Feed.end]` of the last
-    /// `feed`), with offsets restarting at 0: its next `feed` takes the
-    /// input from `Feed.end` on. It owns no memory and never allocates.
-    pub fn counting(self: *const FormTracker) FormTracker {
-        var stops: u64 = 0;
-        for (self.prefixes.items) |p| stops += @intFromBool(p == .meta or p == .discard);
-        return .{ .counts = .{
-            .depth = self.open.items.len,
-            .stops = stops,
-            .bottom_discard = self.prefixes.items.len > 0 and self.prefixes.items[0] == .discard,
-        } };
+    /// Replays the failed read's final tokens into recovery state. This
+    /// preserves which conditional branch yields, including a conditional
+    /// already open at the error. O(input); space O(relevant conditionals),
+    /// constant for ordinary bracket nesting and prefix chains.
+    pub fn counting(input: []const u8, allocator: Allocator) Allocator.Error!FormTracker {
+        var t: FormTracker = .{ .counts = .{} };
+        errdefer t.deinit(allocator);
+        var lx = Lexer.init(input);
+        while (true) {
+            const tok = lx.next();
+            if (tok.tag == .eof) break;
+            _ = try t.count(allocator, &t.counts.?, .{
+                .tag = tok.tag,
+                .start = lx.tok_start,
+                .end = lx.pos,
+                .active_feature = tok.tag == .keyword and parser.isActiveFeature(tok.lexeme),
+            });
+        }
+        t.form_end = null;
+        return t;
     }
 
     /// Forgets the input no later `feed` reads again and returns its length
@@ -368,8 +394,9 @@ pub const FormTracker = struct {
                 break;
             }
             var lx: Lexer = .{ .source = input, .pos = self.pos, .tok_start = self.pos };
-            const tag = lx.next().tag;
-            var t: Tok = .{ .tag = tag, .start = lx.tok_start, .end = lx.pos };
+            const token = lx.next();
+            const tag = token.tag;
+            var t: Tok = .{ .tag = tag, .start = lx.tok_start, .end = lx.pos, .active_feature = self.counts != null and tag == .keyword and parser.isActiveFeature(token.lexeme) };
             // A run of non-ASCII bytes outside a string (each its own `.err`
             // token) is one token here: a parse attempt inside a UTF-8
             // sequence would split it across two syntax errors.
@@ -409,12 +436,6 @@ pub const FormTracker = struct {
             const decided = tag == .unquote and (self.after == .opener or self.after == .cond);
             const open_at_end = t.end == n and !finalAtEnd(tag) and !decided;
             if (held) |h| {
-                // `1e` + `5`: the number's exponent lookahead (`e`, an
-                // optional sign, a digit) ran past the input end.
-                if (open_at_end and h.end == t.start and exponentStart(input[t.start..])) {
-                    self.pos = h.start;
-                    break;
-                }
                 held = null;
                 fired = try self.commit(allocator, h) or fired;
                 if (one and (fired or self.probe != null)) {
@@ -491,11 +512,38 @@ pub const FormTracker = struct {
 
     /// `commit` in counting mode: true iff the top-level form ended or a
     /// closer came with nothing open.
-    fn count(self: *FormTracker, c: *Counts, t: Tok) bool {
-        // The form ended earlier in this feed (`1[`: at the number): what
-        // follows is the next form's.
+    fn count(self: *FormTracker, allocator: Allocator, c: *Counts, t: Tok) Allocator.Error!bool {
         if (self.form_end != null) return false;
+        const level = if (c.conds.getLastOrNull()) |cond| cond.depth else 0;
+        if (c.conds.items.len != 0 and c.depth == level) {
+            const cond = &c.conds.items[c.conds.items.len - 1];
+            if (cond.phase == .opener and t.tag == .lparen) {
+                c.depth += 1;
+                cond.depth = c.depth;
+                cond.phase = .feature;
+                return false;
+            }
+            if (cond.phase == .feature and t.tag == .keyword) {
+                cond.matches = t.active_feature and !cond.picked;
+                cond.phase = .branch;
+                c.forms = .{};
+                return false;
+            }
+            if (t.tag == .rparen) {
+                const closed = c.conds.pop().?;
+                c.depth -= 1;
+                c.forms = closed.outer;
+                return self.countFormEnd(c, closed.winner, t.end);
+            }
+        }
         const ended = switch (t.tag) {
+            .hash_cond, .hash_cond_splice => {
+                if (c.depth == level) {
+                    try c.conds.append(allocator, .{ .depth = c.depth, .outer = c.forms });
+                    c.forms = .{};
+                }
+                return false;
+            },
             .lparen, .hash_fn, .lbracket, .lbrace, .hash_set => {
                 c.depth += 1;
                 return false;
@@ -506,22 +554,37 @@ pub const FormTracker = struct {
                     return true;
                 }
                 c.depth -= 1;
-                break :blk c.depth == 0 and c.formEnd();
+                break :blk c.depth == level;
             },
-            .integer, .float, .character, .string, .regex, .symbol, .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false => c.depth == 0 and c.formEnd(),
-            .meta, .hash_discard => {
-                if (c.depth == 0) c.stops += 1;
+            .integer, .float, .character, .string, .regex, .symbol, .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false => c.depth == level,
+            .meta, .hash_discard, .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote, .namespaced_map, .tagged_literal => {
+                if (c.depth == level) c.forms.prefix(t.tag);
                 return false;
             },
-            .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote, .hash_cond, .hash_cond_splice, .namespaced_map, .tagged_literal, .err, .eof => false,
+            .err, .eof => false,
         };
-        if (ended) self.form_end = t.end;
-        return ended;
+        return ended and self.countFormEnd(c, true, t.end);
+    }
+
+    fn countFormEnd(self: *FormTracker, c: *Counts, yields: bool, end: u32) bool {
+        const result = c.forms.finish(yields) orelse return false;
+        if (c.conds.items.len != 0) {
+            const cond = &c.conds.items[c.conds.items.len - 1];
+            if (cond.matches) {
+                cond.picked = true;
+                cond.winner = result;
+            }
+            cond.phase = .feature;
+            c.forms = .{};
+            return false;
+        }
+        self.form_end = end;
+        return true;
     }
 
     /// Applies a final token; returns whether it is a boundary.
     fn commit(self: *FormTracker, allocator: Allocator, t: Tok) Allocator.Error!bool {
-        if (self.counts) |*c| return self.count(c, t);
+        if (self.counts) |*c| return self.count(allocator, c, t);
         // A `#?(...)` the caller did not resolve counts as a form.
         const carried = self.cond_closed and self.resolveCond(true);
         return try self.commitToken(allocator, t) or carried;
@@ -696,10 +759,6 @@ const Grow = enum {
     symbol,
     /// Anything but a `Lexer.isDelimiter` byte: a char literal's body.
     char_body,
-    /// Decimal digits: integer, fraction, ratio denominator, exponent.
-    digits,
-    /// Hex digits after `0x`.
-    hex,
     /// Non-ASCII bytes outside a string (one `.err` run).
     high,
 };
@@ -715,22 +774,9 @@ fn growClass(tag: TokenTag, tok: []const u8) ?Grow {
         // `#:` may still take a second `:`.
         .namespaced_map => if (tok.len == 2) null else .symbol,
         .character => .char_body,
-        .integer, .float => numberGrow(tok),
+        .integer, .float => .symbol,
         .err => if (tok[0] >= 0x80) .high else null,
         .string, .regex, .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .quote, .deref, .meta, .hash_set, .hash_fn, .hash_cond, .hash_cond_splice, .hash_discard, .var_quote, .backtick, .unquote, .splice_unquote, .eof => null,
-    };
-}
-
-/// `Lexer.readNumber`'s continuation of a number lexeme: symbol characters
-/// after a radix `r` (and in `##Inf`), hex digits after `0x`, nothing after
-/// an `N`/`M` suffix, else digits (a `.`, `/`, `e` or suffix re-lexes).
-fn numberGrow(tok: []const u8) ?Grow {
-    if (tok[0] == '#') return .symbol;
-    if (std.mem.indexOfAny(u8, tok, "rR") != null) return .symbol;
-    if (std.mem.indexOfAny(u8, tok, "xX") != null) return .hex;
-    return switch (tok[tok.len - 1]) {
-        'N', 'M' => null,
-        else => .digits,
     };
 }
 
@@ -743,21 +789,11 @@ fn grows(g: Grow, new: []const u8) bool {
                 ' ', '\t', '\r', '\n', ',', '(', ')', '[', ']', '{', '}' => false,
                 else => true,
             },
-            .digits => c >= '0' and c <= '9',
-            .hex => std.ascii.isHex(c),
             .high => c >= 0x80,
         };
         if (!ok) return false;
     }
     return true;
-}
-
-/// True iff `tok`, an open token right after a number, may still turn out to
-/// be that number's exponent: `e`/`E`, optionally with its sign, and nothing
-/// more (any other second byte ends the number's lookahead).
-fn exponentStart(tok: []const u8) bool {
-    if (tok[0] | 0x20 != 'e') return false;
-    return tok.len == 1 or (tok.len == 2 and (tok[1] == '+' or tok[1] == '-'));
 }
 
 /// True iff no further input can change a token of this tag that ends at the
