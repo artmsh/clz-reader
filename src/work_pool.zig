@@ -1,6 +1,7 @@
 //! Pre-spawned worker threads for the reader's parallel phases (clz#456 part 5,
 //! spec §3). One pool per session; `run` hands an index space [0, n) to the
 //! workers plus the calling thread and returns when every item is done.
+const worker_policy = @import("../runtime/worker_policy.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const compat = @import("../compat.zig");
@@ -242,6 +243,7 @@ pub const WorkPool = struct {
     }
 
     fn loop(self: *WorkPool) void {
+        worker_policy.apply();
         var seen: u32 = 0;
         while (true) {
             var spins: u32 = 0;
