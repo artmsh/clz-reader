@@ -269,8 +269,7 @@ test "work_pool: on_start runs once on every worker, also through a lazy pool" {
     try testing.expectEqual(@as(u32, 3), starts.load(.monotonic));
 
     starts.store(0, .monotonic);
-    var lp = wp.LazyWorkPool.init(a);
-    lp.on_start = countStart;
+    var lp = wp.LazyWorkPool.init(a, countStart);
     const created = lp.get() != null;
     lp.deinit();
     try testing.expectEqual(if (created) wp.defaultWorkers() else 0, starts.load(.monotonic));
@@ -280,7 +279,7 @@ test "LazyWorkPool: created once, even under a finite RLIMIT_AS" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const saved = try std.posix.getrlimit(.AS);
     if (saved.cur != std.posix.RLIM.INFINITY or wp.defaultWorkers() == 0) return error.SkipZigTest;
-    var lp = wp.LazyWorkPool.init(testing.allocator);
+    var lp = wp.LazyWorkPool.init(testing.allocator, null);
     defer lp.deinit();
     try testing.expect(lp.peek() == null);
     {

@@ -77,7 +77,7 @@ reader.
 A `WorkPool` blocks through the process-wide `std.Io` (`src/sync.zig`): the test runner's under
 `zig test`, `std.Options.debug_io` otherwise. Workers inherit the scheduling attributes of
 whichever thread created the pool; an owner that wants a fixed policy passes `on_start` to
-`WorkPool.createWith`, or sets `LazyWorkPool.on_start` before the first `get`. The pool needs
+`WorkPool.createWith` or to `LazyWorkPool.init`. The pool needs
 64-bit atomics (`work_pool.SUPPORTED`); on a 32-bit target the parallel paths compile to the
 sequential ones.
 

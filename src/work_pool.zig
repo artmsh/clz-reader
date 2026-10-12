@@ -307,15 +307,17 @@ pub const WorkPool = struct {
 /// always match.
 pub const LazyWorkPool = struct {
     allocator: Allocator,
-    /// Handed to the pool's workers (`WorkPool.createWith`). Set before the
-    /// first `get`; later writes have no effect.
-    on_start: ?WorkerStart = null,
+    /// Handed to the pool's workers (`WorkPool.createWith`).
+    on_start: ?WorkerStart,
     mutex: sync.Mutex = .{},
     state: enum { unset, ready, off } = .unset,
     pool: ?*WorkPool = null,
 
-    pub fn init(allocator: Allocator) LazyWorkPool {
-        return .{ .allocator = allocator };
+    /// `on_start` is an argument, not a settable field: the first `get` may
+    /// come from any thread, so the owner states its worker policy (or
+    /// null, to inherit the creating thread's) before the pool can exist.
+    pub fn init(allocator: Allocator, on_start: ?WorkerStart) LazyWorkPool {
+        return .{ .allocator = allocator, .on_start = on_start };
     }
 
     /// The pool, created on first call; null when `.off`. Thread-safe.
