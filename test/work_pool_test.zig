@@ -254,6 +254,28 @@ test "work_pool: defaultWorkers is min(cpus, 10) - 1" {
     try testing.expectEqual(want, wp.defaultWorkers());
 }
 
+var starts: std.atomic.Value(u32) = .init(0);
+
+fn countStart() void {
+    _ = starts.fetchAdd(1, .monotonic);
+}
+
+test "work_pool: on_start runs once on every worker, also through a lazy pool" {
+    const a = testing.allocator;
+    starts.store(0, .monotonic);
+    const pool = try WorkPool.createWith(a, 3, countStart);
+    // `destroy` joins the workers, and each ran the hook on entry.
+    pool.destroy(a);
+    try testing.expectEqual(@as(u32, 3), starts.load(.monotonic));
+
+    starts.store(0, .monotonic);
+    var lp = wp.LazyWorkPool.init(a);
+    lp.on_start = countStart;
+    const created = lp.get() != null;
+    lp.deinit();
+    try testing.expectEqual(if (created) wp.defaultWorkers() else 0, starts.load(.monotonic));
+}
+
 test "LazyWorkPool: created once, even under a finite RLIMIT_AS" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const saved = try std.posix.getrlimit(.AS);
