@@ -59,10 +59,9 @@ convenience for a caller whose arena dies with the parse.
 
 ## Consume
 
-```zig
-// build.zig.zon
-.dependencies = .{ .clz_reader = .{ .path = "clz-reader" } },
+`zig fetch --save git+https://fg.jo/art/clz-reader#<commit>` writes the pin into `build.zig.zon`; then:
 
+```zig
 // build.zig
 module.addImport("clz_reader", b.dependency("clz_reader", .{
     .target = target,
@@ -84,5 +83,8 @@ sequential ones.
 
 ## Develop
 
-`zig build test` runs the package's tests. Issue numbers in comments (`clz#NNN`) refer to the clz
-tracker, where this code grew up.
+`zig build test` runs the tests against `test/corpus/`, a frozen snapshot of clz's `.clj` sources.
+`zig build test-work-pool` re-runs the pool's park/wake stress uncached, and
+`zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]` is the stage-1 differential fuzzer
+(ReleaseSafe). Issue numbers in comments and commit messages (`clz#NNN`) refer to the clz tracker,
+where this code grew up; the history before the split is the clz history of these files.

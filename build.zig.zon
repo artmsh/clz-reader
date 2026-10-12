@@ -11,5 +11,6 @@
         "test",
         "docs",
         "README.md",
+        "LICENSE",
     },
 }

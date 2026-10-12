@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  ci:
+    name: Test
+    runs-on: nixos
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: zig fmt --check
+        run: zig fmt --check build.zig src test
+
+      - name: zig build test
+        run: zig build test
+
+      # Stage-1 differential fuzzer against the scalar tape, ReleaseSafe. The
+      # default is 10M cases; this is the slice that fits a CI run.
+      - name: zig build fuzz-tape
+        run: zig build fuzz-tape -- --cases 200000
