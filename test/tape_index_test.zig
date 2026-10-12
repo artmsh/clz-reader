@@ -3,11 +3,12 @@
 //! block classifier.
 const std = @import("std");
 const testing = std.testing;
-const clz = @import("clz");
-const tape = clz.tape;
-const ti = clz.tape_index;
-const o = @import("reader_grammar_oracle_lib.zig");
-const qb = @import("reader_quote_blocks_lib.zig");
+const reader = @import("clz_reader");
+const os = @import("os_lib.zig");
+const tape = reader.tape;
+const ti = reader.tape_index;
+const corpus_lib = @import("corpus_lib.zig");
+const qb = @import("quote_blocks_lib.zig");
 
 const SSSE3 = ti.Classifier.ssse3;
 /// Every classifier of this build. `ssse3` is listed wherever it exists, also
@@ -27,7 +28,7 @@ fn check(comptime C: type, a: std.mem.Allocator, src: []const u8) !void {
     defer want.deinit(a);
     var got = try ti.build(C, a, src);
     defer got.deinit(a);
-    const ok = std.mem.eql(clz.lexer.TokenTag, want.tags, got.tags) and
+    const ok = std.mem.eql(reader.lexer.TokenTag, want.tags, got.tags) and
         std.mem.eql(u32, want.starts, got.starts) and
         std.mem.eql(u32, want.ends, got.ends) and
         std.mem.eql(u32, want.newlines, got.newlines);
@@ -74,8 +75,8 @@ fn appendCb(ctx: *CorpusBuf, _: std.mem.Allocator, _: []const u8, src: []const u
 /// every file of both roots, each followed by `'\n'`. Owned by `a`.
 fn loadCorpus(a: std.mem.Allocator) ![]const u8 {
     var ctx: CorpusBuf = .{ .a = a };
-    _ = try o.walkCorpusWith(a, "src/clj", &ctx, appendCb);
-    _ = try o.walkCorpusWith(a, "test/clojure", &ctx, appendCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, &ctx, appendCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, &ctx, appendCb);
     return ctx.buf.items;
 }
 
@@ -83,7 +84,7 @@ test "index: (a) whole corpus and core.clj" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const corpus = try loadCorpus(arena.allocator());
-    const core = try o.readFile(arena.allocator(), "src/clj/clz/core.clj");
+    const core = try corpus_lib.readFile(arena.allocator(), corpus_lib.CORE);
     inline for (CLASSIFIERS) |C| {
         try check(C, testing.allocator, corpus);
         try check(C, testing.allocator, core);
@@ -103,8 +104,8 @@ test "index: (b) every corpus file" {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const n = try o.walkCorpusWith(a, "src/clj", {}, fileCb(C)) + try o.walkCorpusWith(a, "test/clojure", {}, fileCb(C));
-        try testing.expectEqual(@as(usize, 94), n);
+        const n = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, {}, fileCb(C)) + try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, {}, fileCb(C));
+        try testing.expectEqual(corpus_lib.FILES, n);
     }
 }
 
@@ -232,7 +233,7 @@ const FUZZ_SOURCES = 300;
 /// `CLZ_FUZZ_470=N`: N sources, each checked at every prefix and suffix.
 /// Unset: `FUZZ_SOURCES`, each at 8 random cuts.
 fn fuzzSources() !?usize {
-    const v = clz.compat.getenvOwned(testing.allocator, "CLZ_FUZZ_470") catch |e| switch (e) {
+    const v = os.getenvOwned(testing.allocator, "CLZ_FUZZ_470") catch |e| switch (e) {
         error.EnvironmentVariableNotFound => return null,
         else => return e,
     };
@@ -330,7 +331,7 @@ fn expectPlanes(p: ti.Planes, lane: u6, c: u8) !void {
             return (m >> l) & 1 != 0;
         }
     }.at;
-    try testing.expectEqual(clz.lexer.char_class[c] & clz.lexer.SYMBOL_CHAR != 0, b(p.sym, lane));
+    try testing.expectEqual(reader.lexer.char_class[c] & reader.lexer.SYMBOL_CHAR != 0, b(p.sym, lane));
     try testing.expectEqual(c == ':', b(p.colon, lane));
     try testing.expectEqual(c == '\'', b(p.apos, lane));
     try testing.expectEqual(c == '~', b(p.tilde, lane));

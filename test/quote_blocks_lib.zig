@@ -7,8 +7,8 @@
 //! comment or char literal running into a quote-only block. `Coverage`
 //! counts what a source exercised, derived from the scalar tape.
 const std = @import("std");
-const clz = @import("clz");
-const Tape = clz.tape.Tape;
+const reader = @import("clz_reader");
+const Tape = reader.tape.Tape;
 
 const BLOCK = 64;
 
@@ -143,7 +143,7 @@ fn tokenHolding(t: Tape, k0: usize, pos: usize) ?usize {
     return null;
 }
 
-fn tokenAt(t: Tape, k0: usize, pos: usize) ?clz.lexer.TokenTag {
+fn tokenAt(t: Tape, k0: usize, pos: usize) ?reader.lexer.TokenTag {
     var j = if (k0 > 0) k0 - 1 else 0;
     while (j < t.starts.len and t.starts[j] <= pos) : (j += 1) {
         if (t.starts[j] == pos) return t.tags[j];

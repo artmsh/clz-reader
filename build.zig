@@ -1,5 +1,20 @@
 const std = @import("std");
 
+/// A new `test/*_test.zig` runs only once listed here.
+const test_files = [_][]const u8{
+    "test/cond_test.zig",
+    "test/tape_test.zig",
+    "test/tape_index_test.zig",
+    "test/tape_alloc_test.zig",
+    "test/work_pool_test.zig",
+    "test/pairs_chunker_test.zig",
+    "test/parse_range_test.zig",
+    "test/par_tape_test.zig",
+    "test/par_parse_test.zig",
+    "test/form_tracker_test.zig",
+    "test/parinfer_test.zig",
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -16,11 +31,39 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(test_file),
             .target = target,
             .optimize = optimize,
+            // The tests read the environment through libc (`test/os_lib.zig`).
+            .link_libc = true,
         });
         test_mod.addImport("clz_reader", mod);
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_mod })).step);
+        const t = b.addTest(.{ .root_module = test_mod });
+        const run_t = b.addRunArtifact(t);
+        // The corpus is addressed relative to the package root.
+        run_t.setCwd(b.path("."));
+        test_step.dependOn(&run_t.step);
+        if (std.mem.eql(u8, test_file, "test/work_pool_test.zig")) {
+            // Own run step, never cached: the park/wake stress is meant to be
+            // re-run in a loop (clz#474).
+            const run_wp = b.addRunArtifact(t);
+            run_wp.has_side_effects = true;
+            b.step("test-work-pool", "Run the WorkPool tests, uncached (stress loops)").dependOn(&run_wp.step);
+        }
     }
-}
 
-/// A new `test/*_test.zig` runs only once listed here.
-const test_files = [_][]const u8{};
+    // Stage-1 differential fuzzer (clz#471). ReleaseSafe whatever `optimize`
+    // says, and optimize is per module, so it gets its own reader module:
+    // `zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]`.
+    const fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("test/tape_fuzz.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
+    fuzz_mod.addImport("clz_reader", b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    }));
+    const fuzz_exe = b.addExecutable(.{ .name = "fuzz-tape", .root_module = fuzz_mod });
+    const fuzz_run = b.addRunArtifact(fuzz_exe);
+    if (b.args) |args| fuzz_run.addArgs(args);
+    b.step("fuzz-tape", "Differential stage-1 fuzzer vs Tape.buildScalar (ReleaseSafe)").dependOn(&fuzz_run.step);
+}

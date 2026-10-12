@@ -4,12 +4,13 @@
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
-const clz = @import("clz");
-const Tape = clz.tape.Tape;
-const pt = clz.par_tape;
-const WorkPool = clz.work_pool.WorkPool;
-const o = @import("reader_grammar_oracle_lib.zig");
-const qb = @import("reader_quote_blocks_lib.zig");
+const reader = @import("clz_reader");
+const os = @import("os_lib.zig");
+const Tape = reader.tape.Tape;
+const pt = reader.par_tape;
+const WorkPool = reader.work_pool.WorkPool;
+const corpus_lib = @import("corpus_lib.zig");
+const qb = @import("quote_blocks_lib.zig");
 
 /// A range per ~64 bytes, split at any valid newline (not only `\n(`).
 const SMALL: pt.Tuning = .{ .min_bytes = 0, .min_range = 64, .ranges = 0xFFFF, .prefer_paren = false };
@@ -17,7 +18,7 @@ const SMALL: pt.Tuning = .{ .min_bytes = 0, .min_range = 64, .ranges = 0xFFFF, .
 const EVERY: pt.Tuning = .{ .min_bytes = 0, .min_range = 1, .ranges = 0xFFFF, .prefer_paren = false };
 
 fn eqlTape(want: Tape, got: Tape) bool {
-    return std.mem.eql(clz.lexer.TokenTag, want.tags, got.tags) and
+    return std.mem.eql(reader.lexer.TokenTag, want.tags, got.tags) and
         std.mem.eql(u32, want.starts, got.starts) and
         std.mem.eql(u32, want.ends, got.ends) and
         std.mem.eql(u32, want.newlines, got.newlines);
@@ -68,8 +69,8 @@ fn appendCb(ctx: *CorpusBuf, _: Allocator, _: []const u8, src: []const u8) anyer
 /// its files. Owned by `a`.
 fn loadCorpus(a: Allocator) !CorpusBuf {
     var ctx: CorpusBuf = .{ .a = a };
-    _ = try o.walkCorpusWith(a, "src/clj", &ctx, appendCb);
-    _ = try o.walkCorpusWith(a, "test/clojure", &ctx, appendCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, &ctx, appendCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, &ctx, appendCb);
     return ctx;
 }
 
@@ -79,7 +80,7 @@ test "par_tape: corpus and core.clj with default tuning equal the scalar build" 
     const pool = try WorkPool.create(testing.allocator, 3);
     defer pool.destroy(testing.allocator);
     const corpus = try loadCorpus(arena.allocator());
-    const core = try o.readFile(arena.allocator(), "src/clj/clz/core.clj");
+    const core = try corpus_lib.readFile(arena.allocator(), corpus_lib.CORE);
     for ([_][]const u8{ corpus.buf.items, core }) |src| {
         const s = try check(testing.allocator, pool, src, .{});
         try testing.expectEqual(pt.Fallback.none, s.fallback);
@@ -206,7 +207,7 @@ test "par_tape: after a resumed range, clean splits keep their speculative range
 }
 
 test "par_tape: transient state goes to the scratch, freed whole; a passed range allocates nothing" {
-    const alloc_lib = @import("reader_alloc_lib.zig");
+    const alloc_lib = @import("alloc_lib.zig");
     const pool = try WorkPool.create(testing.allocator, 3);
     defer pool.destroy(testing.allocator);
     const Run = struct { allocs: usize, stats: pt.Stats };
@@ -259,7 +260,7 @@ test "par_tape: quote-only block regimes, a split at every newline (clz#470)" {
     // Ranges ending and resuming mid-block, inside and outside strings, over
     // blocks resolved by the prefix xor. `CLZ_FUZZ_470=N` runs N sources.
     const long: ?usize = blk: {
-        const v = clz.compat.getenvOwned(testing.allocator, "CLZ_FUZZ_470") catch |e| switch (e) {
+        const v = os.getenvOwned(testing.allocator, "CLZ_FUZZ_470") catch |e| switch (e) {
             error.EnvironmentVariableNotFound => break :blk null,
             else => return e,
         };
@@ -383,7 +384,7 @@ fn sweep(pool: *WorkPool, src: []const u8, tuning: pt.Tuning) !usize {
 test "par_tape: allocation-failure sweep, clean and resumed ranges" {
     const pool = try WorkPool.create(testing.allocator, 3);
     defer pool.destroy(testing.allocator);
-    const core = try o.readFile(testing.allocator, "src/clj/clz/core.clj");
+    const core = try corpus_lib.readFile(testing.allocator, corpus_lib.CORE);
     defer testing.allocator.free(core);
     var tuning = SMALL;
     tuning.min_range = 4096;

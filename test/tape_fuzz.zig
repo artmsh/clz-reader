@@ -12,12 +12,12 @@
 //! must be caught (exit 0 when a mismatch is found, 1 when it is not).
 const std = @import("std");
 const builtin = @import("builtin");
-const clz = @import("clz");
-const Tape = clz.tape.Tape;
-const ti = clz.tape_index;
-const pt = clz.par_tape;
-const WorkPool = clz.work_pool.WorkPool;
-const TokenTag = clz.lexer.TokenTag;
+const reader = @import("clz_reader");
+const Tape = reader.tape.Tape;
+const ti = reader.tape_index;
+const pt = reader.par_tape;
+const WorkPool = reader.work_pool.WorkPool;
+const TokenTag = reader.lexer.TokenTag;
 
 const DENSE = "\"\\;#:'@^~`()[]{} \n\t\r,abcdefghijklmnopqrstuvwxyzeNMrRXE0123456789.-+/_?!*&%$=<>|" ++
     [_]u8{ 0x00, 0x01, 0x7F, 0x80, 0xBF, 0xC3, 0xE2, 0xF0 };

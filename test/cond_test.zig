@@ -1,8 +1,8 @@
 const std = @import("std");
 const testing = std.testing;
-const clz = @import("clz");
-const Parser = clz.parser.Parser;
-const ast = clz.ast;
+const reader = @import("clz_reader");
+const Parser = reader.parser.Parser;
+const ast = reader.ast;
 
 test "reader-cond: clj branch wins" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

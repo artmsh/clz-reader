@@ -106,7 +106,7 @@ pub const Options = struct {
 /// (2026-10): the data consumers still run at twice this depth; the
 /// compiler does for plain forms, but overflows between 1.5x and 2x under
 /// `when` or syntax-quote and between 1x and 1.25x under `for`.
-/// `src/zig/reader/CONTEXT.md` has the numbers.
+/// clz's `src/zig/reader/CONTEXT.md` has the numbers.
 pub const MAX_DEPTH: u32 = 512;
 
 /// First parse error encountered, with the offending token's lexeme and 1-based

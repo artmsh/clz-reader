@@ -1,8 +1,8 @@
 // test/parinfer_test.zig
 const std = @import("std");
 const testing = std.testing;
-const clz = @import("clz");
-const parinfer = clz.parinfer;
+const reader = @import("clz_reader");
+const parinfer = reader.parinfer;
 
 fn expectParinfer(input: []const u8, expected: []const u8) !void {
     const result = try parinfer.indentMode(input, testing.allocator);

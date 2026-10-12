@@ -1,5 +1,5 @@
 //! Allocator probes for the reader's two-allocator contract (ADR 0002 in
-//! clz-reader/docs/adr): `Counting` (live and peak bytes) and `LifoCheck`
+//! docs/adr): `Counting` (live and peak bytes) and `LifoCheck`
 //! (frees out of allocation order, which an arena cannot reclaim).
 //! Single-threaded: the reader calls both allocators from the calling thread.
 const std = @import("std");

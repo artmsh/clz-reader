@@ -5,16 +5,16 @@
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
-const clz = @import("clz");
-const ast = clz.ast;
-const Tape = clz.tape.Tape;
-const Parser = clz.parser.Parser;
-const Diagnostic = clz.parser.Diagnostic;
-const Options = clz.parser.Options;
-const ParseError = clz.parser.ParseError;
-const pp = clz.par_parse;
-const WorkPool = clz.work_pool.WorkPool;
-const o = @import("reader_grammar_oracle_lib.zig");
+const reader = @import("clz_reader");
+const ast = reader.ast;
+const Tape = reader.tape.Tape;
+const Parser = reader.parser.Parser;
+const Diagnostic = reader.parser.Diagnostic;
+const Options = reader.parser.Options;
+const ParseError = reader.parser.ParseError;
+const pp = reader.par_parse;
+const WorkPool = reader.work_pool.WorkPool;
+const corpus_lib = @import("corpus_lib.zig");
 
 /// Differential configuration: every split point legal, every tape parallel.
 const DIFF_TUNING: pp.Tuning = .{ .min_tokens = 0, .min_chunk = 1 };
@@ -256,8 +256,8 @@ fn collectFiles(a: Allocator) ![]const []const u8 {
         }
     };
     var c: Collect = .{ .a = a };
-    _ = try o.walkCorpusWith(a, "src/clj", &c, Collect.cb);
-    _ = try o.walkCorpusWith(a, "test/clojure", &c, Collect.cb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, &c, Collect.cb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, &c, Collect.cb);
     return c.list.items;
 }
 
@@ -312,7 +312,7 @@ test "par_parse: core.clj and concatenated corpus equal sequential" {
     defer pool.destroy(testing.allocator);
     var ctx: Ctx = .{ .pool = pool };
 
-    const core = try o.readFile(a, "src/clj/clz/core.clj");
+    const core = try corpus_lib.readFile(a, corpus_lib.CORE);
     const r_core = try checkSource(&ctx, a, "core.clj", core, .{});
     try testing.expect(r_core.seq_ok and r_core.every_parallel);
 
@@ -344,8 +344,8 @@ test "par_parse: each corpus file equals sequential" {
     defer pool.destroy(testing.allocator);
     var ctx: Ctx = .{ .pool = pool };
     var fc: FileCtx = .{ .ctx = &ctx };
-    _ = try o.walkCorpusWith(arena.allocator(), "src/clj", &fc, fileCb);
-    _ = try o.walkCorpusWith(arena.allocator(), "test/clojure", &fc, fileCb);
+    _ = try corpus_lib.walkCorpusWith(arena.allocator(), corpus_lib.SRC, &fc, fileCb);
+    _ = try corpus_lib.walkCorpusWith(arena.allocator(), corpus_lib.TESTS, &fc, fileCb);
     if (ctx.mismatches != 0) std.debug.print("per-file: {d} files ({d} parse sequentially)\n", .{ fc.files, fc.seq_ok });
     reportFallbacks("per-file", &ctx);
     try testing.expect(fc.files > 0);
@@ -363,7 +363,7 @@ test "par_parse: 200 seeded mutations (50 damaged)" {
     defer pool.destroy(testing.allocator);
     var ctx: Ctx = .{ .pool = pool };
 
-    const core = try o.readFile(la, "src/clj/clz/core.clj");
+    const core = try corpus_lib.readFile(la, corpus_lib.CORE);
     const files = try collectFiles(la);
     try testing.expect(files.len > 0);
 
@@ -409,7 +409,7 @@ test "par_parse: borrow_source over core.clj equals sequential, no leak" {
     const pool = try WorkPool.create(a, 3);
     defer pool.destroy(a);
     var ctx: Ctx = .{ .pool = pool };
-    const core = try o.readFile(a, "src/clj/clz/core.clj");
+    const core = try corpus_lib.readFile(a, corpus_lib.CORE);
     defer a.free(core);
     const rep = try checkSource(&ctx, a, "core.clj borrow", core, .{ .borrow_source = true });
     try testing.expect(rep.seq_ok and rep.every_parallel);
@@ -545,7 +545,7 @@ fn sweep(src: []const u8, expect_fb: pp.Fallback) !usize {
 test "par_parse: allocation-failure sweep over core.clj (chunks = 7)" {
     // Full core.clj: each sweep step is one parallel parse, and the parallel
     // path makes only a few dozen caller-thread allocations.
-    const src = try o.readFile(testing.allocator, "src/clj/clz/core.clj");
+    const src = try corpus_lib.readFile(testing.allocator, corpus_lib.CORE);
     defer testing.allocator.free(src);
     // Every parallel-path allocation failure is absorbed (clz#476).
     try testing.expect(try sweep(src, .none) > 0);
@@ -735,7 +735,7 @@ test "parser: max_depth counts every recursive shape once per level" {
         defer t.deinit(a);
         var p = try Parser.initFromTape(a, a, t, .{});
         defer p.deinit();
-        try testing.expectEqual(clz.parser.MAX_DEPTH, p.opts.max_depth);
+        try testing.expectEqual(reader.parser.MAX_DEPTH, p.opts.max_depth);
         var tree = try p.parseAllAst();
         tree.deinit();
     }
@@ -769,36 +769,6 @@ test "parser: input nested 100k and 1M deep is a syntax error, not a stack overf
     }
 }
 
-test "parser: a form nested exactly MAX_DEPTH parses, lowers, prints, compares and hashes (clz#540)" {
-    // The limit is only as good as the stack every consumer of a value that
-    // deep needs: this runs each of them at the limit on the test thread.
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const CljVal = clz.value.CljVal;
-    // `x` innermost; `#foo` has no reader, `#_` and `#?@` yield no value of
-    // that depth, `#(` nests fn literals (their own bound applies).
-    for ([_]DeepShape{ deep_shapes[0], deep_shapes[1], deep_shapes[2], deep_shapes[3], deep_shapes[5], deep_shapes[6], deep_shapes[7], deep_shapes[8], deep_shapes[9], deep_shapes[10], deep_shapes[11], deep_shapes[14], deep_shapes[16] }) |sh| {
-        const src = try deepForms(a, sh, clz.parser.MAX_DEPTH, 1);
-        var vals: [2]CljVal = undefined;
-        for (&vals) |*v| {
-            var p = try Parser.init(a, src, .{});
-            v.* = try clz.datum.parseForm(&p);
-        }
-        var w: std.Io.Writer.Allocating = .init(a);
-        try vals[0].prValue(.{ .alloc = a }, null, &w.writer);
-        // Metadata chains and `#?` print as their innermost form.
-        try testing.expect(w.written().len >= 1);
-        try testing.expect(vals[0].eql(vals[1]));
-        // `put` hashes the key; `get` hashes and compares it.
-        const m = try clz.value.PersistentHashMap.empty.put(a, vals[0], .nil);
-        try testing.expect(m.get(vals[1]) != null);
-        // One level more is rejected.
-        const over = try deepForms(a, sh, clz.parser.MAX_DEPTH + 1, 1);
-        try expectTooDeep(a, over);
-    }
-}
-
 /// `n` top-level copies of `sh`, each nested to exactly `need` frames.
 fn deepForms(a: Allocator, sh: DeepShape, need: u32, n: usize) ![]u8 {
     // Frames grow by a fixed step per level: solve for the level count.
@@ -824,7 +794,7 @@ fn deepForms(a: Allocator, sh: DeepShape, need: u32, n: usize) ![]u8 {
 test "par_parse: chunks nested to MAX_CHUNK_DEPTH parse in parallel on production-size worker stacks" {
     const a = testing.allocator;
     // The production pool: `STACK_SIZE` workers, `defaultWorkers()` of them.
-    const n = clz.work_pool.defaultWorkers();
+    const n = reader.work_pool.defaultWorkers();
     if (n == 0) return error.SkipZigTest;
     const pool = try WorkPool.create(a, n);
     defer pool.destroy(a);
@@ -860,7 +830,7 @@ test "par_parse: a chunk nested past MAX_CHUNK_DEPTH falls back to the sequentia
 // ---------------------------------------------------------------------------
 // (i) two allocators and planned slabs (clz#489, clz#481; ADR 0002)
 
-const alloc_lib = @import("reader_alloc_lib.zig");
+const alloc_lib = @import("alloc_lib.zig");
 
 /// `src` parsed in parallel with the AST in `long` and transient state in a
 /// counting scratch; returns the fallback. The outcome must equal the

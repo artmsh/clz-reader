@@ -1,16 +1,16 @@
 //! Allocation shape of the sequential stage 1 (clz#567): `Tape.buildScratch`
 //! counts first and allocates each column once at its final size, so a fresh
 //! arena holds the tape and little else; transient block indexes stay on the
-//! stack or in the scratch (ADR 0002 in clz-reader/docs/adr).
+//! stack or in the scratch (ADR 0002 in docs/adr).
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
-const clz = @import("clz");
-const tape = clz.tape;
+const reader = @import("clz_reader");
+const tape = reader.tape;
 const Tape = tape.Tape;
-const ti = clz.tape_index;
-const o = @import("reader_grammar_oracle_lib.zig");
-const alloc_lib = @import("reader_alloc_lib.zig");
+const ti = reader.tape_index;
+const corpus_lib = @import("corpus_lib.zig");
+const alloc_lib = @import("alloc_lib.zig");
 
 const SSSE3 = ti.Classifier.ssse3;
 const CLASSIFIERS = .{ ti.Classifier.portable, ti.Classifier.native } ++ if (SSSE3 != void) .{SSSE3} else .{};
@@ -21,14 +21,14 @@ fn runs(comptime C: type) bool {
 
 /// Bytes the four columns of `t` hold.
 fn columnBytes(t: Tape) usize {
-    return t.tags.len * (@sizeOf(clz.lexer.TokenTag) + 2 * @sizeOf(u32)) + t.newlines.len * @sizeOf(u32);
+    return t.tags.len * (@sizeOf(reader.lexer.TokenTag) + 2 * @sizeOf(u32)) + t.newlines.len * @sizeOf(u32);
 }
 
 /// Bytes `Out.initSized` asks for when building `src` into `t`: every column
 /// at its count plus `SLACK`; for a source of one block, built uncounted, at
 /// the worst case (a token and a newline per byte) plus `SLACK`.
 fn reservedBytes(t: Tape, src: []const u8) usize {
-    const token = @sizeOf(clz.lexer.TokenTag) + 2 * @sizeOf(u32);
+    const token = @sizeOf(reader.lexer.TokenTag) + 2 * @sizeOf(u32);
     const slack = ti.SLACK * (token + @sizeOf(u32));
     if (blocksOf(src) > 1) return columnBytes(t) + slack;
     return (src.len + 1) * token + src.len * @sizeOf(u32) + slack;
@@ -39,7 +39,7 @@ fn blocksOf(src: []const u8) usize {
 }
 
 fn expectEqualTapes(want: Tape, got: Tape) !void {
-    try testing.expectEqualSlices(clz.lexer.TokenTag, want.tags, got.tags);
+    try testing.expectEqualSlices(reader.lexer.TokenTag, want.tags, got.tags);
     try testing.expectEqualSlices(u32, want.starts, got.starts);
     try testing.expectEqualSlices(u32, want.ends, got.ends);
     try testing.expectEqualSlices(u32, want.newlines, got.newlines);
@@ -165,8 +165,8 @@ fn appendCb(ctx: *CorpusBuf, _: Allocator, _: []const u8, src: []const u8) anyer
 /// The bench corpus: every file of both roots, each followed by `'\n'`.
 fn loadCorpus(a: Allocator) ![]const u8 {
     var ctx: CorpusBuf = .{ .a = a };
-    _ = try o.walkCorpusWith(a, "src/clj", &ctx, appendCb);
-    _ = try o.walkCorpusWith(a, "test/clojure", &ctx, appendCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, &ctx, appendCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, &ctx, appendCb);
     return ctx.buf.items;
 }
 
@@ -213,7 +213,7 @@ test "tape alloc: presize alone decides the node: without it the same columns ta
 test "tape alloc: a fresh arena holds at most 1.3x the tape after a sequential build (core.clj, corpus)" {
     var src_arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer src_arena.deinit();
-    const core = try o.readFile(src_arena.allocator(), "src/clj/clz/core.clj");
+    const core = try corpus_lib.readFile(src_arena.allocator(), corpus_lib.CORE);
     const corpus = try loadCorpus(src_arena.allocator());
     // core.clj is the boot build and must stay on the stack path; the corpus
     // takes its block indexes from the scratch.

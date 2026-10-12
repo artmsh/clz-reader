@@ -3,12 +3,12 @@
 //! walked cursor, and `payloadTable` classifies every node tag.
 const std = @import("std");
 const testing = std.testing;
-const clz = @import("clz");
-const ast = clz.ast;
-const Tape = clz.tape.Tape;
-const LineCursor = clz.tape.LineCursor;
-const Parser = clz.parser.Parser;
-const o = @import("reader_grammar_oracle_lib.zig");
+const reader = @import("clz_reader");
+const ast = reader.ast;
+const Tape = reader.tape.Tape;
+const LineCursor = reader.tape.LineCursor;
+const Parser = reader.parser.Parser;
+const corpus_lib = @import("corpus_lib.zig");
 
 /// Range-parse every consecutive boundary pair and compare each root's span
 /// with the sequential tree. Sources the sequential parser rejects are skipped.
@@ -42,7 +42,7 @@ fn checkRanges(a: std.mem.Allocator, src: []const u8) !bool {
 
 test "LineCursor.at equals a walked cursor at every token start (core.clj)" {
     const a = testing.allocator;
-    const src = try o.readFile(a, "src/clj/clz/core.clj");
+    const src = try corpus_lib.readFile(a, corpus_lib.CORE);
     defer a.free(src);
     var t = try Tape.build(a, src);
     defer t.deinit(a);
@@ -56,7 +56,7 @@ test "LineCursor.at equals a walked cursor at every token start (core.clj)" {
 
 test "topLevelBoundaries: ascending, starts at 0, ends at eof (core.clj)" {
     const a = testing.allocator;
-    const src = try o.readFile(a, "src/clj/clz/core.clj");
+    const src = try corpus_lib.readFile(a, corpus_lib.CORE);
     defer a.free(src);
     var t = try Tape.build(a, src);
     defer t.deinit(a);
@@ -73,7 +73,7 @@ test "topLevelBoundaries: ascending, starts at 0, ends at eof (core.clj)" {
 
 test "range parse equals sequential between top-level boundaries (core.clj)" {
     const a = testing.allocator;
-    const src = try o.readFile(a, "src/clj/clz/core.clj");
+    const src = try corpus_lib.readFile(a, corpus_lib.CORE);
     defer a.free(src);
     try testing.expect(try checkRanges(a, src));
 }
@@ -88,8 +88,8 @@ test "range parse equals sequential for every corpus file" {
     defer arena.deinit();
     const a = arena.allocator();
     var checked: usize = 0;
-    _ = try o.walkCorpusWith(a, "src/clj", &checked, rangeCb);
-    _ = try o.walkCorpusWith(a, "test/clojure", &checked, rangeCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, &checked, rangeCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, &checked, rangeCb);
     try testing.expect(checked > 0);
 }
 

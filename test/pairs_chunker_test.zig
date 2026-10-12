@@ -3,17 +3,17 @@
 //! boundary (checked against `Parser.topLevelBoundaries`).
 const std = @import("std");
 const testing = std.testing;
-const clz = @import("clz");
-const Tape = clz.tape.Tape;
-const Parser = clz.parser.Parser;
-const pairs_mod = clz.pairs;
-const chunker = clz.chunker;
-const WorkPool = clz.work_pool.WorkPool;
-const o = @import("reader_grammar_oracle_lib.zig");
+const reader = @import("clz_reader");
+const Tape = reader.tape.Tape;
+const Parser = reader.parser.Parser;
+const pairs_mod = reader.pairs;
+const chunker = reader.chunker;
+const WorkPool = reader.work_pool.WorkPool;
+const corpus_lib = @import("corpus_lib.zig");
 
 const RANGE_COUNTS = [_]u32{ 1, 2, 3, 7, 64 };
 
-fn isOpener(tag: clz.tape.TokenTag) bool {
+fn isOpener(tag: reader.tape.TokenTag) bool {
     return switch (tag) {
         .lparen, .hash_fn, .lbracket, .lbrace, .hash_set => true,
         else => false,
@@ -44,7 +44,7 @@ fn parityCb(pool: ?*WorkPool, a: std.mem.Allocator, _: []const u8, src: []const 
 
 test "pairs: buildRanges equals build (core.clj)" {
     const a = testing.allocator;
-    const src = try o.readFile(a, "src/clj/clz/core.clj");
+    const src = try corpus_lib.readFile(a, corpus_lib.CORE);
     defer a.free(src);
     try checkParity(a, src, null);
 }
@@ -53,8 +53,8 @@ test "pairs: buildRanges equals build for every corpus file" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const n = try o.walkCorpusWith(a, "src/clj", @as(?*WorkPool, null), parityCb);
-    const m = try o.walkCorpusWith(a, "test/clojure", @as(?*WorkPool, null), parityCb);
+    const n = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, @as(?*WorkPool, null), parityCb);
+    const m = try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, @as(?*WorkPool, null), parityCb);
     try testing.expect(n > 0 and m > 0);
 }
 
@@ -62,7 +62,7 @@ test "pairs: buildRanges on a 3-worker pool equals build" {
     const a = testing.allocator;
     const pool = try WorkPool.create(a, 3);
     defer pool.destroy(a);
-    const src = try o.readFile(a, "src/clj/clz/core.clj");
+    const src = try corpus_lib.readFile(a, corpus_lib.CORE);
     defer a.free(src);
     try testing.expect(pool.tryAcquire());
     defer pool.release();
@@ -177,7 +177,7 @@ fn splitCb(c: *SplitCount, a: std.mem.Allocator, _: []const u8, src: []const u8)
 
 test "chunker: cuts are legal boundaries (core.clj)" {
     const a = testing.allocator;
-    const src = try o.readFile(a, "src/clj/clz/core.clj");
+    const src = try corpus_lib.readFile(a, corpus_lib.CORE);
     defer a.free(src);
     try testing.expect(try checkSplit(a, src));
 }
@@ -187,8 +187,8 @@ test "chunker: cuts are legal boundaries for every corpus file" {
     defer arena.deinit();
     const a = arena.allocator();
     var c: SplitCount = .{};
-    _ = try o.walkCorpusWith(a, "src/clj", &c, splitCb);
-    _ = try o.walkCorpusWith(a, "test/clojure", &c, splitCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, &c, splitCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, &c, splitCb);
     try testing.expect(c.checked > 0);
     try testing.expectEqual(c.total, c.checked); // corpus is all balanced/err-free
 }
@@ -234,7 +234,7 @@ test "chunker: prefix and reader-conditional probes" {
 
 test "chunker: min_chunk respected except last" {
     const a = testing.allocator;
-    const src = try o.readFile(a, "src/clj/clz/core.clj");
+    const src = try corpus_lib.readFile(a, corpus_lib.CORE);
     defer a.free(src);
     var t = try Tape.build(a, src);
     defer t.deinit(a);

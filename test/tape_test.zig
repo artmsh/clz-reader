@@ -1,10 +1,10 @@
 const std = @import("std");
 const testing = std.testing;
-const clz = @import("clz");
-const tape = clz.tape;
-const Lexer = clz.lexer.Lexer;
-const Parser = clz.parser.Parser;
-const o = @import("reader_grammar_oracle_lib.zig");
+const reader = @import("clz_reader");
+const tape = reader.tape;
+const Lexer = reader.lexer.Lexer;
+const Parser = reader.parser.Parser;
+const corpus_lib = @import("corpus_lib.zig");
 
 const EDGE_CASES = [_][]const u8{
     "",
@@ -216,7 +216,7 @@ fn checkTape(a: std.mem.Allocator, src: []const u8) !void {
     const n = t.len();
     try testing.expect(n >= 1);
     // T3: exactly one eof, last, at source.len
-    try testing.expectEqual(clz.lexer.TokenTag.eof, t.tags[n - 1]);
+    try testing.expectEqual(reader.lexer.TokenTag.eof, t.tags[n - 1]);
     try testing.expectEqual(@as(u32, @intCast(src.len)), t.starts[n - 1]);
     try testing.expectEqual(@as(u32, @intCast(src.len)), t.ends[n - 1]);
     // T1/T2 + agreement with the lexer's own token stream
@@ -267,8 +267,8 @@ test "tape: whole corpus" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const n = try o.walkCorpusWith(a, "src/clj", {}, corpusCb) + try o.walkCorpusWith(a, "test/clojure", {}, corpusCb);
-    try testing.expectEqual(@as(usize, 94), n);
+    const n = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, {}, corpusCb) + try corpus_lib.walkCorpusWith(a, corpus_lib.TESTS, {}, corpusCb);
+    try testing.expectEqual(corpus_lib.FILES, n);
 }
 
 fn corpusCb(_: void, a: std.mem.Allocator, _: []const u8, src: []const u8) anyerror!void {
@@ -419,9 +419,9 @@ test "ast: every node span and every diagnostic line/col matches the naive refer
     {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        const corpus_n = try o.walkCorpusWith(arena.allocator(), "src/clj", &counts, astSpanCorpusCb) +
-            try o.walkCorpusWith(arena.allocator(), "test/clojure", &counts, astSpanCorpusCb);
-        try testing.expectEqual(@as(usize, 94), corpus_n);
+        const corpus_n = try corpus_lib.walkCorpusWith(arena.allocator(), corpus_lib.SRC, &counts, astSpanCorpusCb) +
+            try corpus_lib.walkCorpusWith(arena.allocator(), corpus_lib.TESTS, &counts, astSpanCorpusCb);
+        try testing.expectEqual(corpus_lib.FILES, corpus_n);
     }
 
     // Guard against a vacuous pass: this must actually have exercised both
@@ -440,7 +440,7 @@ test "tape: buildScalar is the reference build and matches build" {
         defer s.deinit(a);
         var t = try tape.Tape.build(a, src);
         defer t.deinit(a);
-        try testing.expectEqualSlices(clz.lexer.TokenTag, s.tags, t.tags);
+        try testing.expectEqualSlices(reader.lexer.TokenTag, s.tags, t.tags);
         try testing.expectEqualSlices(u32, s.starts, t.starts);
         try testing.expectEqualSlices(u32, s.ends, t.ends);
         try testing.expectEqualSlices(u32, s.newlines, t.newlines);
@@ -451,10 +451,10 @@ test "unpoisoned: alloc of zero items allocates nothing (an arena asserts len > 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const empty = try clz.unpoisoned.alloc(a, u32, 0);
+    const empty = try reader.unpoisoned.alloc(a, u32, 0);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
     a.free(empty);
-    const some = try clz.unpoisoned.alloc(a, u32, 3);
+    const some = try reader.unpoisoned.alloc(a, u32, 3);
     try std.testing.expectEqual(@as(usize, 3), some.len);
     a.free(some);
 }
@@ -466,12 +466,12 @@ test "tape: parallel parse into an arena with empty AST tables" {
     const a = arena.allocator();
     var src: std.ArrayListUnmanaged(u8) = .empty;
     for (0..3000) |_| try src.appendSlice(a, "(x y)\n");
-    const pool = try clz.work_pool.WorkPool.create(std.testing.allocator, 3);
+    const pool = try reader.work_pool.WorkPool.create(std.testing.allocator, 3);
     defer pool.destroy(std.testing.allocator);
-    const t = try clz.par_tape.build(a, a, src.items, pool);
-    var diag: ?clz.parser.Diagnostic = null;
-    var fb: clz.par_parse.Fallback = undefined;
-    const tree = try clz.par_parse.parseAllAstParTuned(a, a, t, .{}, pool, .{}, &diag, &fb);
-    try std.testing.expectEqual(clz.par_parse.Fallback.none, fb);
+    const t = try reader.par_tape.build(a, a, src.items, pool);
+    var diag: ?reader.parser.Diagnostic = null;
+    var fb: reader.par_parse.Fallback = undefined;
+    const tree = try reader.par_parse.parseAllAstParTuned(a, a, t, .{}, pool, .{}, &diag, &fb);
+    try std.testing.expectEqual(reader.par_parse.Fallback.none, fb);
     try std.testing.expectEqual(@as(usize, 3000), tree.roots().len);
 }

@@ -4,8 +4,9 @@
 //! waiting on a slow worker parks, and no wakeup is lost (clz#474).
 const std = @import("std");
 const testing = std.testing;
-const clz = @import("clz");
-const wp = clz.work_pool;
+const reader = @import("clz_reader");
+const os = @import("os_lib.zig");
+const wp = reader.work_pool;
 const WorkPool = wp.WorkPool;
 const Work = wp.Work;
 
@@ -132,10 +133,10 @@ const Watchdog = struct {
     fn loop(self: *Watchdog) void {
         var last_state = self.pool.state.load(.acquire);
         var last_done = self.pool.done.load(.acquire);
-        var since = clz.compat.nanoTimestamp();
+        var since = os.nanoTimestamp();
         while (!self.stopping.load(.acquire)) {
-            clz.compat.sleepNs(10 * std.time.ns_per_ms);
-            const now = clz.compat.nanoTimestamp();
+            os.sleepNs(10 * std.time.ns_per_ms);
+            const now = os.nanoTimestamp();
             const st = self.pool.state.load(.acquire);
             const d = self.pool.done.load(.acquire);
             if (st != last_state or d != last_done) {
@@ -147,7 +148,7 @@ const Watchdog = struct {
             const n = self.n.load(.acquire);
             if (n != 0 and d == (n | wp.PARKED) and now - since > 5 * std.time.ns_per_s) {
                 _ = self.lost.fetchAdd(1, .monotonic);
-                clz.compat.currentIo().futexWake(u32, &self.pool.done.raw, 1);
+                testing.io.futexWake(u32, &self.pool.done.raw, 1);
                 since = now;
             }
             if (now - since > 30 * std.time.ns_per_s) {
@@ -160,10 +161,10 @@ const Watchdog = struct {
 
 /// Waits (bounded) until every worker is parked in `cond.wait`.
 fn waitAllAsleep(pool: *WorkPool) !void {
-    const deadline = clz.compat.nanoTimestamp() + 5 * std.time.ns_per_s;
+    const deadline = os.nanoTimestamp() + 5 * std.time.ns_per_s;
     while (pool.sleepers.load(.monotonic) < pool.threads.len) {
-        if (clz.compat.nanoTimestamp() > deadline) return error.WorkersNeverSlept;
-        clz.compat.sleepNs(std.time.ns_per_ms);
+        if (os.nanoTimestamp() > deadline) return error.WorkersNeverSlept;
+        os.sleepNs(std.time.ns_per_ms);
     }
 }
 
@@ -177,9 +178,9 @@ const Rendezvous = struct {
 
     fn meet(self: *Rendezvous, _: u32) void {
         _ = self.arrived.fetchAdd(1, .acq_rel);
-        const deadline = clz.compat.nanoTimestamp() + 5 * std.time.ns_per_s;
+        const deadline = os.nanoTimestamp() + 5 * std.time.ns_per_s;
         while (self.arrived.load(.acquire) < self.p) {
-            if (clz.compat.nanoTimestamp() > deadline) {
+            if (os.nanoTimestamp() > deadline) {
                 self.timed_out.store(true, .monotonic);
                 return;
             }
@@ -292,11 +293,11 @@ const SlowWorker = struct {
         if (std.Thread.getCurrentId() != self.caller) {
             _ = self.worker_items.fetchAdd(1, .monotonic);
             if (self.long_taken.cmpxchgStrong(false, true, .monotonic, .monotonic) == null) {
-                clz.compat.sleepNs(self.long_ns);
+                os.sleepNs(self.long_ns);
                 return;
             }
         }
-        clz.compat.sleepNs(self.short_ns);
+        os.sleepNs(self.short_ns);
     }
 };
 
@@ -314,11 +315,11 @@ test "work_pool: a caller waiting on a slow worker parks instead of spinning" {
     const long_ns: u64 = 100 * std.time.ns_per_ms;
     var sw: SlowWorker = .{ .caller = std.Thread.getCurrentId(), .short_ns = std.time.ns_per_ms, .long_ns = long_ns };
     var w: Work = .{ .run = wp.typed(SlowWorker, SlowWorker.item), .ctx = &sw, .n = 4 * pool.parallelism() };
-    const t0 = clz.compat.nanoTimestamp();
+    const t0 = os.nanoTimestamp();
     const c0 = threadCpuNs();
     pool.run(&w);
     const cpu = threadCpuNs() - c0;
-    const wall: u64 = @intCast(clz.compat.nanoTimestamp() - t0);
+    const wall: u64 = @intCast(os.nanoTimestamp() - t0);
 
     try testing.expect(sw.long_taken.load(.monotonic));
     try testing.expect(sw.worker_items.load(.monotonic) > 0);
@@ -358,7 +359,7 @@ const Jitter = struct {
                 var k: u32 = @intCast((r >> 8) % self.spin_max);
                 while (k > 0) : (k -= 1) std.atomic.spinLoopHint();
             },
-            else => clz.compat.sleepNs(((r >> 8) % 200) * std.time.ns_per_us),
+            else => os.sleepNs(((r >> 8) % 200) * std.time.ns_per_us),
         }
     }
 };
@@ -372,7 +373,7 @@ test "work_pool: park/wake stress, no lost wakeup (watchdog)" {
     const max_n: u32 = 200;
     const counts = try a.alloc(std.atomic.Value(u32), max_n);
     defer a.free(counts);
-    const seed: u64 = @truncate(@as(u128, @bitCast(@as(i128, clz.compat.nanoTimestamp()))));
+    const seed: u64 = @truncate(@as(u128, @bitCast(@as(i128, os.nanoTimestamp()))));
     errdefer std.debug.print("work_pool stress seed = {d}\n", .{seed});
 
     var wd: Watchdog = .{ .pool = pool };

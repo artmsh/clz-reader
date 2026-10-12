@@ -5,12 +5,11 @@
 //! differs on purpose, the case says so.
 const std = @import("std");
 const testing = std.testing;
-const clz = @import("clz");
-const ft = clz.form_tracker;
-const Tape = clz.tape.Tape;
-const session = clz.session;
-const helpers = @import("test_helpers.zig");
-const o = @import("reader_grammar_oracle_lib.zig");
+const reader = @import("clz_reader");
+const os = @import("os_lib.zig");
+const ft = reader.form_tracker;
+const Tape = reader.tape.Tape;
+const corpus_lib = @import("corpus_lib.zig");
 
 const S = ft.Status;
 
@@ -177,14 +176,14 @@ test "incremental feed avoids O(n^2) rescanning on a large multi-line form" {
     for (0..3000) |_| try buf.appendSlice(a, line);
     const full = buf.items;
 
-    const naive_start = clz.compat.nanoTimestamp();
+    const naive_start = os.nanoTimestamp();
     var end: usize = 1;
     while (end < full.len) : (end = @min(end + line.len, full.len)) {
         _ = try ft.bracketStatus(a, full[0..end]);
     }
-    const naive_ns = clz.compat.nanoTimestamp() - naive_start;
+    const naive_ns = os.nanoTimestamp() - naive_start;
 
-    const incr_start = clz.compat.nanoTimestamp();
+    const incr_start = os.nanoTimestamp();
     var t: ft.FormTracker = .{};
     defer t.deinit(a);
     var last: S = .balanced;
@@ -193,7 +192,7 @@ test "incremental feed avoids O(n^2) rescanning on a large multi-line form" {
         last = (try t.feed(a, full[0..end])).status;
     }
     last = (try t.feed(a, full)).status;
-    const incr_ns = clz.compat.nanoTimestamp() - incr_start;
+    const incr_ns = os.nanoTimestamp() - incr_start;
 
     try testing.expectEqual(S{ .incomplete = 0 }, last);
     try testing.expect(incr_ns * 5 < naive_ns);
@@ -207,7 +206,7 @@ test "incremental feed avoids O(n^2) rescanning on a large multi-line form" {
 fn expectPairsAgree(a: std.mem.Allocator, src: []const u8) !void {
     var tape = try Tape.build(a, src);
     defer tape.deinit(a);
-    var pt = try clz.pairs.build(a, tape);
+    var pt = try reader.pairs.build(a, tape);
     defer pt.deinit(a);
     var t: ft.FormTracker = .{};
     defer t.deinit(a);
@@ -223,7 +222,7 @@ test "agrees with Tape + PairTable (corpus and seeded random)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    _ = try o.walkCorpusWith(a, "src/clj", {}, pairsCorpusCb);
+    _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, {}, pairsCorpusCb);
     var prng = std.Random.DefaultPrng.init(0x480);
     const r = prng.random();
     const alpha = "()[]{}\"\\;#?_@'~^`:e+-1a \n,x\xcf";
@@ -549,7 +548,7 @@ fn deepAt(a: std.mem.Allocator, src: []const u8) !?u32 {
 /// The parse a reader makes at the candidate fails, and not for want of
 /// input: it throws there instead of waiting for more.
 fn expectRejected(a: std.mem.Allocator, src: []const u8) !void {
-    var p = try clz.parser.Parser.init(a, src, .{});
+    var p = try reader.parser.Parser.init(a, src, .{});
     if (p.parseAllAst()) |_| return error.TestUnexpectedResult else |_| {}
     try testing.expect(!p.failedAtEnd());
 }
@@ -572,7 +571,7 @@ test "boundary: every nesting shape reaches the limit candidate, where the parse
         .{ .head = "{:k ", .unit = "#:a{:k " },
     }) |s| {
         errdefer std.debug.print("shape {s}{s}...\n", .{ s.head, s.unit });
-        const src = try shape(a, s.head, s.unit, 2 * clz.parser.MAX_DEPTH, "");
+        const src = try shape(a, s.head, s.unit, 2 * reader.parser.MAX_DEPTH, "");
         const end = try deepAt(a, src) orelse return error.TestUnexpectedResult;
         try expectRejected(a, src[0..end]);
     }
@@ -609,28 +608,6 @@ test "boundary: the limit candidate never comes while the parser still accepts (
     try testing.expect(fired > 50);
 }
 
-// --- Clojure builtin smoke tests ---
-
-fn expectEval(src: []const u8, want: []const u8) !void {
-    const Capture = helpers.Capture(256);
-    var cap: Capture = .{};
-    const s = try session.create(&Capture.writeFn, &cap);
-    defer session.destroy(s);
-    try testing.expectEqual(@as(i32, 0), session.eval(s, src));
-    try testing.expectEqualStrings(want, cap.get());
-}
-
-test "clz/bracket-state builtin" {
-    try expectEval("(clz/bracket-state \"(+ 1 2)\")", "=> :balanced\n");
-    try expectEval("(clz/bracket-state \"(let [x\")", "=> :incomplete\n");
-    try expectEval("(clz/bracket-state \"(]\")", "=> :invalid\n");
-    try expectEval("(clz/bracket-state \"(str \\\\\\\")\")", "=> :balanced\n");
-}
-
-test "clz/parinfer-indent builtin" {
-    try expectEval("(clz/parinfer-indent \"(+ 1 2\")", "=> \"(+ 1 2)\"\n");
-}
-
 test "recovery boundaries agree with the parser through conditional prefixes (clz#599)" {
     for ([_][]const u8{
         "#?(:cljs 1) x",                      "#?(:clj 1)",                                 "#?(:clj #?(:cljs 1)) x",
@@ -640,11 +617,11 @@ test "recovery boundaries agree with the parser through conditional prefixes (cl
     }) |body| {
         const src = try std.mem.concat(testing.allocator, u8, &.{ "'", body, " :next " });
         defer testing.allocator.free(src);
-        var p = try clz.parser.Parser.init(testing.allocator, src, .{ .read_cond = .allow });
+        var p = try reader.parser.Parser.init(testing.allocator, src, .{ .read_cond = .allow });
         defer p.deinit();
         _ = try p.parseFormAst();
         const want = p.consumedEnd();
-        var skip = try clz.form_skip.FormSkip.init(testing.allocator, "'");
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'");
         defer skip.deinit();
         const end = for (src[1..], 1..) |b, i| {
             if (try skip.feed(b)) |past| break i + 1 - past.len;
