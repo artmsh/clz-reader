@@ -1,6 +1,5 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const value_mod = @import("../data/value.zig");
 const unpoisoned = @import("unpoisoned.zig");
 
 pub const NodeId = u32;
@@ -102,6 +101,13 @@ pub const Node = struct {
     payload: u32 = no_payload,
 };
 
+/// An exact `n/d`. The reader produces it reduced, with `denominator` > 1
+/// (a literal that reduces to an integer reads as one).
+pub const Ratio = struct {
+    numerator: i128,
+    denominator: u128,
+};
+
 const ChildRange = struct {
     start: u32,
     len: u32,
@@ -117,7 +123,7 @@ pub const Ast = struct {
     booleans: std.ArrayListUnmanaged(bool) = .empty,
     strings: std.ArrayListUnmanaged([]const u8) = .empty,
     regexes: std.ArrayListUnmanaged([]const u8) = .empty,
-    ratios: std.ArrayListUnmanaged(value_mod.Ratio) = .empty,
+    ratios: std.ArrayListUnmanaged(Ratio) = .empty,
     big_ints: std.ArrayListUnmanaged([]const u8) = .empty,
     big_decimals: std.ArrayListUnmanaged([]const u8) = .empty,
     symbols: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -148,7 +154,7 @@ pub const Ast = struct {
         unpoisoned.deinitList(a, bool, &self.booleans);
         unpoisoned.deinitList(a, []const u8, &self.strings);
         unpoisoned.deinitList(a, []const u8, &self.regexes);
-        unpoisoned.deinitList(a, value_mod.Ratio, &self.ratios);
+        unpoisoned.deinitList(a, Ratio, &self.ratios);
         unpoisoned.deinitList(a, []const u8, &self.big_ints);
         unpoisoned.deinitList(a, []const u8, &self.big_decimals);
         unpoisoned.deinitList(a, []const u8, &self.symbols);
@@ -212,7 +218,7 @@ pub const Ast = struct {
         return self.regexes.items[n.payload];
     }
 
-    pub fn ratioValue(self: *const Ast, id: NodeId) value_mod.Ratio {
+    pub fn ratioValue(self: *const Ast, id: NodeId) Ratio {
         const n = self.node(id);
         std.debug.assert(n.tag == .ratio);
         return self.ratios.items[n.payload];
@@ -312,7 +318,7 @@ pub const Ast = struct {
         return self.appendNode(.{ .tag = .regex, .span = span, .payload = payload });
     }
 
-    pub fn appendRatio(self: *Ast, value: value_mod.Ratio, span: Span) Allocator.Error!NodeId {
+    pub fn appendRatio(self: *Ast, value: Ratio, span: Span) Allocator.Error!NodeId {
         const payload: u32 = @intCast(self.ratios.items.len);
         try self.ratios.append(self.allocator, value);
         return self.appendNode(.{ .tag = .ratio, .span = span, .payload = payload });

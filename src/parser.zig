@@ -5,10 +5,7 @@ const lexer_mod = @import("lexer.zig");
 const Token = lexer_mod.Token;
 const tape_mod = @import("tape.zig");
 const unpoisoned = @import("unpoisoned.zig");
-const datum = @import("datum.zig");
 const dup_keys = @import("dup_keys.zig");
-const value_mod = @import("../data/value.zig");
-const CljVal = value_mod.CljVal;
 
 /// Reader conditional features recognized at read time. Source order within a
 /// `#?` form determines first-match precedence; this set just tells us which
@@ -50,9 +47,10 @@ pub fn fnArgIndex(name: []const u8) ?u32 {
     return n;
 }
 
-// Grammar: src/zig/reader/grammar.edn is the grammar of record (executable EDN,
-// scannerless CFG). test/reader_grammar_oracle_test.zig checks this parser
-// against it on the corpus and fixtures (clz#456). Read-time rewrites done here
+// Grammar: grammar.edn at the package root is the grammar of record
+// (executable EDN, scannerless CFG). clz's Earley oracle
+// (test/reader_grammar_oracle_test.zig there) checks this parser against it
+// on the corpus and fixtures (clz#456). Read-time rewrites done here
 // and not expressible in the grammar: #_ discard, #?/#?@ feature selection,
 // #(...) → (fn [%...] (...)), map/#? pairing checks.
 
@@ -395,9 +393,9 @@ pub const Parser = struct {
         return err;
     }
 
-    /// Releases parser-owned AST and scratch storage. Values returned by
-    /// `parseForm`/`parseAll` are allocated in `allocator` without aliasing the
-    /// AST, so they outlive `deinit`. The parser must not parse after `deinit`.
+    /// Releases parser-owned AST and scratch storage. A tree handed out by
+    /// `parseAllAst`/`parseRangeAst` is the caller's and outlives `deinit`.
+    /// The parser must not parse after `deinit`.
     pub fn deinit(self: *Parser) void {
         if (self.owns_tape) {
             self.tape.deinit(self.allocator);
@@ -566,7 +564,7 @@ pub const Parser = struct {
     /// (slice view into parser's AST child_ids table — do not hold across
     /// further parse calls that mutate the tree). Empty slice if no branch
     /// matched. Winning branch MUST be a list or vector.
-    fn parseReaderCondSplice(self: *Parser) ParseError![]const ast.NodeId {
+    pub fn parseReaderCondSplice(self: *Parser) ParseError![]const ast.NodeId {
         if (self.opts.read_cond == .reject or self.opts.dialect == .edn) return self.failMsg("Conditional read not allowed");
         _ = self.bump(); // consume .hash_cond_splice
         if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
@@ -599,43 +597,6 @@ pub const Parser = struct {
         } else if (try self.parseFormAstOpt()) |form| {
             self.child_stack.append(self.scratch, form) catch return error.OutOfMemory;
         }
-    }
-
-    /// Parse all top-level forms until EOF. Returns slice of CljVals.
-    ///
-    /// AST state accumulates in `self.tree` during this call (string/symbol/keyword
-    /// side-table allocations). The caller must call `parser.deinit()` to release
-    /// those allocations — the tree is NOT reset after lowering. Callers using an
-    /// arena allocator may free the arena instead of calling deinit explicitly.
-    pub fn parseAll(self: *Parser) ParseError![]CljVal {
-        var forms: std.ArrayListUnmanaged(CljVal) = .empty;
-        while (self.current.tag != .eof) {
-            if (self.current.tag == .hash_cond_splice) {
-                const spliced = try self.parseReaderCondSplice();
-                for (spliced) |id| {
-                    const form = try self.lower(id);
-                    forms.append(self.allocator, form) catch return error.OutOfMemory;
-                }
-                continue;
-            }
-            if (try self.parseFormAstOpt()) |id| {
-                const form = try self.lower(id);
-                forms.append(self.allocator, form) catch return error.OutOfMemory;
-            }
-        }
-        return forms.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
-    }
-
-    /// Parse a single form.
-    pub fn parseForm(self: *Parser) ParseError!CljVal {
-        return self.lower(try self.parseFormAst());
-    }
-
-    /// Lower AST node `id` into `self.allocator` with no namespace context
-    /// (see `datum.ParserResolver`).
-    fn lower(self: *Parser, id: ast.NodeId) ParseError!CljVal {
-        var r = datum.ParserResolver{ .parser = self };
-        return datum.lower(datum.ParserResolver, &r, &self.tree, id, self.allocator);
     }
 
     fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
@@ -1044,7 +1005,7 @@ pub const IntLiteral = union(enum) {
     big_int: []const u8,
     /// A ratio that reduced to an integer outside i64.
     big_int_mag: BigMag,
-    ratio: value_mod.Ratio,
+    ratio: ast.Ratio,
     invalid,
 };
 

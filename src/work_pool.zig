@@ -1,10 +1,9 @@
 //! Pre-spawned worker threads for the reader's parallel phases (clz#456 part 5,
 //! spec §3). One pool per session; `run` hands an index space [0, n) to the
 //! workers plus the calling thread and returns when every item is done.
-const worker_policy = @import("../runtime/worker_policy.zig");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const compat = @import("../compat.zig");
+const sync = @import("sync.zig");
 
 /// Idle-worker spin iterations before sleeping on the condition. The spike
 /// measured spin 100–20000 within noise; short spin keeps idle sessions off-CPU.
@@ -45,6 +44,12 @@ pub const PARKED: u32 = 1 << 31;
 /// rather than 144 MiB at the 16 MiB default: the pool stays on under a
 /// finite `RLIMIT_AS` (Linux `clz --max-memory`).
 pub const STACK_SIZE: usize = 2 << 20;
+
+/// Runs on every worker thread before it takes work: the owner's scheduling
+/// policy (a QoS class, affinity, a thread name). Workers otherwise inherit
+/// whatever the thread that created the pool had, and a lazy pool's creator is
+/// whichever caller came first. Must not touch the pool.
+pub const WorkerStart = *const fn () void;
 
 /// Work item runner: `run(ctx, i)` for every i in [0, n). The caller owns
 /// the `Work` and it must outlive `run`.
@@ -122,8 +127,8 @@ pub fn defaultWorkers() u32 {
 /// - `in_use`: try-lock over `run`; acquire on take, release on give back.
 pub const WorkPool = struct {
     threads: []std.Thread,
-    mutex: compat.Mutex = .{},
-    cond: compat.Condition = .{},
+    mutex: sync.Mutex = .{},
+    cond: sync.Condition = .{},
     state: std.atomic.Value(u64) = .init(0),
     work: ?*Work = null,
     done: std.atomic.Value(u32) = .init(0),
@@ -133,6 +138,8 @@ pub const WorkPool = struct {
     /// try-lock orders successive holders); for tests and diagnostics.
     parks: u64 = 0,
     sleepers: std.atomic.Value(u32) = .init(0),
+    /// Immutable after `createWith`; read by each worker once, on entry.
+    on_start: ?WorkerStart = null,
     shutdown: std.atomic.Value(bool) = .init(false),
     in_use: std.atomic.Value(bool) = .init(false),
 
@@ -149,11 +156,16 @@ pub const WorkPool = struct {
     /// Spawns `n_workers` threads. On a failed spawn, joins the threads
     /// already spawned and frees everything.
     pub fn create(allocator: Allocator, n_workers: u32) error{ OutOfMemory, ThreadSpawnFailed }!*WorkPool {
+        return createWith(allocator, n_workers, null);
+    }
+
+    /// `create`, with `on_start` run on each worker before it takes work.
+    pub fn createWith(allocator: Allocator, n_workers: u32, on_start: ?WorkerStart) error{ OutOfMemory, ThreadSpawnFailed }!*WorkPool {
         const self = try allocator.create(WorkPool);
         errdefer allocator.destroy(self);
         const threads = try allocator.alloc(std.Thread, n_workers);
         errdefer allocator.free(threads);
-        self.* = .{ .threads = threads };
+        self.* = .{ .threads = threads, .on_start = on_start };
         for (threads, 0..) |*th, i| {
             th.* = std.Thread.spawn(.{ .stack_size = STACK_SIZE }, loop, .{self}) catch {
                 self.stopAndJoin(threads[0..i]);
@@ -219,7 +231,7 @@ pub const WorkPool = struct {
             const prev = self.done.fetchAdd(1, .release);
             if (prev & PARKED != 0 and (prev & ~PARKED) + 1 == nOf(st)) {
                 // Address-only; the pool outlives every worker (see `done`).
-                compat.currentIo().futexWake(u32, &self.done.raw, 1);
+                sync.futexWake(u32, &self.done.raw, 1);
             }
         }
     }
@@ -237,13 +249,13 @@ pub const WorkPool = struct {
         self.parks += 1;
         while (cur & ~PARKED != n) {
             // Returns at once if `done` is no longer `cur`; spurious wakes loop.
-            compat.currentIo().futexWaitUncancelable(u32, &self.done.raw, cur);
+            sync.futexWait(u32, &self.done.raw, cur);
             cur = self.done.load(.acquire);
         }
     }
 
     fn loop(self: *WorkPool) void {
-        worker_policy.apply();
+        if (self.on_start) |start| start();
         var seen: u32 = 0;
         while (true) {
             var spins: u32 = 0;
@@ -295,7 +307,10 @@ pub const WorkPool = struct {
 /// always match.
 pub const LazyWorkPool = struct {
     allocator: Allocator,
-    mutex: compat.Mutex = .{},
+    /// Handed to the pool's workers (`WorkPool.createWith`). Set before the
+    /// first `get`; later writes have no effect.
+    on_start: ?WorkerStart = null,
+    mutex: sync.Mutex = .{},
     state: enum { unset, ready, off } = .unset,
     pool: ?*WorkPool = null,
 
@@ -316,7 +331,7 @@ pub const LazyWorkPool = struct {
         self.state = .off;
         const n = defaultWorkers();
         if (n == 0) return null;
-        self.pool = WorkPool.create(self.allocator, n) catch return null;
+        self.pool = WorkPool.createWith(self.allocator, n, self.on_start) catch return null;
         self.state = .ready;
         return self.pool;
     }

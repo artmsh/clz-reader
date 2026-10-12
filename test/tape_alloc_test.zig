@@ -1,7 +1,7 @@
 //! Allocation shape of the sequential stage 1 (clz#567): `Tape.buildScratch`
 //! counts first and allocates each column once at its final size, so a fresh
 //! arena holds the tape and little else; transient block indexes stay on the
-//! stack or in the scratch (ADR 0002 in src/zig/reader/docs/adr).
+//! stack or in the scratch (ADR 0002 in clz-reader/docs/adr).
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;

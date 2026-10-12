@@ -1,4 +1,3 @@
-// src/zig/reader/parinfer.zig
 const std = @import("std");
 
 const ScanState = enum { normal, in_string, escaped, in_comment };

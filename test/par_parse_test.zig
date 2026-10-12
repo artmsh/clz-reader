@@ -783,7 +783,7 @@ test "parser: a form nested exactly MAX_DEPTH parses, lowers, prints, compares a
         var vals: [2]CljVal = undefined;
         for (&vals) |*v| {
             var p = try Parser.init(a, src, .{});
-            v.* = try p.parseForm();
+            v.* = try clz.datum.parseForm(&p);
         }
         var w: std.Io.Writer.Allocating = .init(a);
         try vals[0].prValue(.{ .alloc = a }, null, &w.writer);
