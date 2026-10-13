@@ -26,6 +26,12 @@ pub fn isActiveFeature(keyword_name: []const u8) bool {
 /// same bound.
 pub const MAX_FN_ARG: u32 = 20;
 const FN_ARG_TOO_LARGE = std.fmt.comptimePrint("arg literal exceeds %{d}", .{MAX_FN_ARG});
+/// `Diagnostic.msg` of a `#(` inside a `#(` and of a symbol of one that
+/// starts with `%` and is no parameter, the JVM reader's wording.
+pub const NESTED_FN_LITERAL = "Nested #()s are not allowed";
+pub const BAD_FN_ARG = "arg literal must be %, %& or %integer";
+/// Most bytes of a synthesized parameter name: `rest__4294967295#`.
+pub const FN_ARG_NAME_MAX = "rest__".len + 10 + 1;
 /// `Diagnostic.msg` of a number token with no value (`08`, `37r1`, `3/0`),
 /// the JVM reader's wording.
 pub const INVALID_NUMBER = "Invalid number";
@@ -102,6 +108,10 @@ pub const Options = struct {
     /// fit a `WorkPool` worker's stack, and a capped chunk falls back to the
     /// sequential parse.
     max_depth: u32 = MAX_DEPTH,
+    /// Where the source starts in the text the caller reads: a `#()` at byte
+    /// `n` names its parameters `p1__<fn_id_base + n>#`, so a caller that
+    /// parses a text in pieces gets the names of one parse over all of it.
+    fn_id_base: u32 = 0,
 };
 
 /// Deepest nesting any read accepts (clz#540): source files, `require`,
@@ -179,6 +189,8 @@ pub const Parser = struct {
     current: struct { tag: lexer_mod.TokenTag },
     tree: ast.Ast,
     child_stack: std.ArrayListUnmanaged(ast.NodeId),
+    /// True while the body of a `#(` is parsed: a `#(` there is an error.
+    in_fn_literal: bool = false,
     /// Set by the first `fail()` call. Deepest failing frame wins because outer
     /// frames only propagate via `try`; they never call `fail()` themselves.
     diag: ?Diagnostic = null,
@@ -857,8 +869,16 @@ pub const Parser = struct {
         return self.tree.appendChildren(.meta, &children, self.spanFromTokenToNode(tok.span, target)) catch return error.OutOfMemory;
     }
 
+    /// `#(f % %2 %&)` as the JVM reader hands it on:
+    /// `(fn* [p1__N# p2__N# & rest__N#] (f p1__N# p2__N# rest__N#))`. `%` and
+    /// `%1` are one parameter. N is the byte offset of the literal's `#`, so
+    /// no two literals of a source share a name and a parse is repeatable;
+    /// the JVM draws N from a process-wide counter.
     fn parseFnLiteralAst(self: *Parser) ParseError!ast.NodeId {
         const open = self.bump(); // consume '#('
+        if (self.in_fn_literal) return self.failMsgAt(open.span, NESTED_FN_LITERAL);
+        self.in_fn_literal = true;
+        defer self.in_fn_literal = false;
         // '#(' already consumed the opening paren. Parse all forms until ')' and
         // wrap them into a single list node: #(f x y) → body list = (f x y).
         const scratch_start = self.child_stack.items.len;
@@ -876,39 +896,37 @@ pub const Parser = struct {
         const body_list = self.tree.appendChildren(.list, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(scratch_start);
 
-        // Walk the body list to collect param info. `max_n` <= MAX_FN_ARG:
-        // a larger `%N` fails here, before any parameter is synthesized.
+        // Walk the body for the largest `%N` and for `%&`. `max_n` <=
+        // MAX_FN_ARG: a larger `%N` fails here, before any name is made.
         var max_n: u32 = 0;
-        var has_percent: bool = false; // bare `%`
         var has_rest: bool = false;
-        try self.collectFnLiteralArgs(body_list, &max_n, &has_percent, &has_rest);
+        try self.collectFnLiteralArgs(body_list, &max_n, &has_rest);
 
-        // If bare `%` was seen, it counts as position 1.
-        if (has_percent and max_n < 1) max_n = 1;
-
-        // Build param symbols and the params vector [%1 %2 ... %N] (or [% ...]).
-        // scratch_start == self.child_stack.items.len here since we just shrunk.
+        // Slot 0 is the rest parameter's name, slot N the Nth parameter's.
+        var names: [MAX_FN_ARG + 1][]const u8 = undefined;
         var pi: u32 = 1;
-        while (pi <= max_n) : (pi += 1) {
-            // Use `%` for position 1 if that's what the body uses, otherwise `%1`.
-            const pname: []const u8 = if (pi == 1 and has_percent)
-                "%"
-            else
-                try self.owned(std.fmt.allocPrint(self.allocator, "%{d}", .{pi}) catch return error.OutOfMemory);
+        const id = self.opts.fn_id_base +% open.span.start;
+        while (pi <= max_n) : (pi += 1) names[pi] = try self.fnArgName(pi, id);
+        if (has_rest) names[0] = try self.fnArgName(0, id);
+        self.renameFnLiteralArgs(body_list, &names);
+
+        // The params vector [p1 p2 ... & rest].
+        // scratch_start == self.child_stack.items.len here since we just shrunk.
+        for (names[1 .. max_n + 1]) |pname| {
             const sym = self.tree.appendSymbol(pname, span) catch return error.OutOfMemory;
             self.child_stack.append(self.scratch, sym) catch return error.OutOfMemory;
         }
         if (has_rest) {
             const amp = self.tree.appendSymbol("&", span) catch return error.OutOfMemory;
             self.child_stack.append(self.scratch, amp) catch return error.OutOfMemory;
-            const rest_sym = self.tree.appendSymbol("%&", span) catch return error.OutOfMemory;
+            const rest_sym = self.tree.appendSymbol(names[0], span) catch return error.OutOfMemory;
             self.child_stack.append(self.scratch, rest_sym) catch return error.OutOfMemory;
         }
         const params_vec = self.tree.appendChildren(.vector, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(scratch_start);
 
-        // Build (fn params body) list using the scratch area.
-        const fn_sym = self.tree.appendSymbol("fn", span) catch return error.OutOfMemory;
+        // Build (fn* params body) list using the scratch area.
+        const fn_sym = self.tree.appendSymbol("fn*", span) catch return error.OutOfMemory;
         self.child_stack.append(self.scratch, fn_sym) catch return error.OutOfMemory;
         self.child_stack.append(self.scratch, params_vec) catch return error.OutOfMemory;
         self.child_stack.append(self.scratch, body_list) catch return error.OutOfMemory;
@@ -918,26 +936,66 @@ pub const Parser = struct {
         return fn_list;
     }
 
-    fn collectFnLiteralArgs(self: *Parser, node_id: ast.NodeId, max_n: *u32, has_percent: *bool, has_rest: *bool) ParseError!void {
+    /// The name of parameter `index` (0: the rest parameter) of the literal
+    /// `id` (`Options.fn_id_base` plus the offset of its `#`): `p2__17#`,
+    /// `rest__17#`. Owned by the tree;
+    /// at most `FN_ARG_NAME_MAX` bytes.
+    fn fnArgName(self: *Parser, index: u32, id: u32) ParseError![]const u8 {
+        var buf: [FN_ARG_NAME_MAX]u8 = undefined;
+        const name = (if (index == 0)
+            std.fmt.bufPrint(&buf, "rest__{d}#", .{id})
+        else
+            std.fmt.bufPrint(&buf, "p{d}__{d}#", .{ index, id })) catch unreachable; // FN_ARG_NAME_MAX fits both
+        return self.owned(self.allocator.dupe(u8, name) catch return error.OutOfMemory);
+    }
+
+    /// Which parameter the symbol `name`, which starts with `%`, stands for
+    /// inside a `#()`: 0 for `%&`, N for `%N`, 1 for `%`; null for any other.
+    fn fnArgSlot(name: []const u8) ?u32 {
+        if (std.mem.eql(u8, name, "%")) return 1;
+        if (std.mem.eql(u8, name, "%&")) return 0;
+        // `%0`, and `%01`, which the JVM reads as a number it then refuses.
+        if (name.len > 1 and name[1] == '0') return null;
+        return fnArgIndex(name);
+    }
+
+    fn collectFnLiteralArgs(self: *Parser, node_id: ast.NodeId, max_n: *u32, has_rest: *bool) ParseError!void {
         const n = self.tree.node(node_id);
         switch (n.tag) {
             .symbol => {
                 const name = self.tree.symbolName(node_id);
-                if (std.mem.eql(u8, name, "%")) {
-                    has_percent.* = true;
-                } else if (std.mem.eql(u8, name, "%&")) {
+                if (name.len == 0 or name[0] != '%') return;
+                const slot = fnArgSlot(name) orelse return self.failMsgAt(n.span, BAD_FN_ARG);
+                if (slot == 0) {
                     has_rest.* = true;
-                } else if (fnArgIndex(name)) |n_val| {
-                    if (n_val > MAX_FN_ARG) return self.failMsgAt(n.span, FN_ARG_TOO_LARGE);
-                    if (n_val > max_n.*) max_n.* = n_val;
+                    return;
                 }
+                if (slot > MAX_FN_ARG) return self.failMsgAt(n.span, FN_ARG_TOO_LARGE);
+                if (slot > max_n.*) max_n.* = slot;
             },
-            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta => {
+            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta, .namespaced_map, .tagged_literal => {
                 for (self.tree.children(node_id)) |child_id| {
-                    try self.collectFnLiteralArgs(child_id, max_n, has_percent, has_rest);
+                    try self.collectFnLiteralArgs(child_id, max_n, has_rest);
                 }
             },
-            else => {},
+            .nil, .boolean, .integer, .float, .character, .string, .ratio, .big_int, .big_decimal, .regex, .keyword, .auto_keyword => {},
+        }
+    }
+
+    /// Gives every arg literal `collectFnLiteralArgs` accepted the name of
+    /// its parameter. O(nodes of the body).
+    fn renameFnLiteralArgs(self: *Parser, node_id: ast.NodeId, names: *const [MAX_FN_ARG + 1][]const u8) void {
+        const n = self.tree.node(node_id);
+        switch (n.tag) {
+            .symbol => {
+                const name = self.tree.symbolName(node_id);
+                if (name.len == 0 or name[0] != '%') return;
+                if (fnArgSlot(name)) |slot| self.tree.symbols.items[n.payload] = names[slot];
+            },
+            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta, .namespaced_map, .tagged_literal => {
+                for (self.tree.children(node_id)) |child_id| self.renameFnLiteralArgs(child_id, names);
+            },
+            .nil, .boolean, .integer, .float, .character, .string, .ratio, .big_int, .big_decimal, .regex, .keyword, .auto_keyword => {},
         }
     }
 

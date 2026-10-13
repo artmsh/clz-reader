@@ -670,7 +670,6 @@ const deep_shapes = [_]DeepShape{
     .{ .open = "[", .close = "]" },
     .{ .open = "{:k ", .close = "}" },
     .{ .open = "#{", .close = "}" },
-    .{ .open = "#(", .close = ")" },
     .{ .open = "'" },
     .{ .open = "`" },
     .{ .open = "~" },
@@ -741,6 +740,81 @@ test "parser: max_depth counts every recursive shape once per level" {
     }
 }
 
+/// `id` and what is under it as text: lists, vectors, symbols and integers.
+fn writeForm(tree: *const reader.ast.Ast, id: reader.ast.NodeId, out: *std.ArrayListUnmanaged(u8), a: Allocator) !void {
+    switch (tree.node(id).tag) {
+        .symbol => try out.appendSlice(a, tree.symbolName(id)),
+        .integer => try out.print(a, "{d}", .{tree.integerValue(id)}),
+        .list, .vector => |tag| {
+            try out.append(a, if (tag == .list) '(' else '[');
+            for (tree.children(id), 0..) |kid, i| {
+                if (i > 0) try out.append(a, ' ');
+                try writeForm(tree, kid, out, a);
+            }
+            try out.append(a, if (tag == .list) ')' else ']');
+        },
+        else => try out.append(a, '?'),
+    }
+}
+
+test "parser: `#()` reads as the JVM's `fn*` form, named by the literal's offset" {
+    const a = testing.allocator;
+    for ([_][2][]const u8{
+        .{ "#(inc %)", "(fn* [p1__0#] (inc p1__0#))" },
+        // `%` and `%1` are one parameter.
+        .{ "#(+ % %1)", "(fn* [p1__0#] (+ p1__0# p1__0#))" },
+        .{ " #(f %2 %&)", "(fn* [p1__1# p2__1# & rest__1#] (f p2__1# rest__1#))" },
+        .{ "#(g)", "(fn* [] (g))" },
+        .{ "#(g [% (h %3)])", "(fn* [p1__0# p2__0# p3__0#] (g [p1__0# (h p3__0#)]))" },
+        // Each literal of a source has its own names.
+        .{ "[#(%) #(%)]", "[(fn* [p1__1#] (p1__1#)) (fn* [p1__6#] (p1__6#))]" },
+        // Outside a `#()` the symbols are ordinary.
+        .{ "(% %1 %&)", "(% %1 %&)" },
+    }) |case| {
+        var p = try Parser.init(a, case[0], .{});
+        defer p.deinit();
+        var tree = try p.parseAllAst();
+        defer tree.deinit();
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(a);
+        try writeForm(&tree, tree.roots()[0], &out, a);
+        try testing.expectEqualStrings(case[1], out.items);
+    }
+    // A caller that parses a piece of a text names the literal as a parse of
+    // all of it would (`Options.fn_id_base`).
+    var p = try Parser.init(a, "#(inc %)", .{ .fn_id_base = 57 });
+    defer p.deinit();
+    var tree = try p.parseAllAst();
+    defer tree.deinit();
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(a);
+    try writeForm(&tree, tree.roots()[0], &out, a);
+    try testing.expectEqualStrings("(fn* [p1__57#] (inc p1__57#))", out.items);
+}
+
+test "parser: a nested `#()` and a `%` symbol that is no parameter are errors" {
+    const a = testing.allocator;
+    for ([_][2][]const u8{
+        .{ "#(a #(b))", reader.parser.NESTED_FN_LITERAL },
+        .{ "#(a [#(%)])", reader.parser.NESTED_FN_LITERAL },
+        .{ "#(%0)", reader.parser.BAD_FN_ARG },
+        .{ "#(%01)", reader.parser.BAD_FN_ARG },
+        .{ "#(%a)", reader.parser.BAD_FN_ARG },
+        .{ "#(%&&)", reader.parser.BAD_FN_ARG },
+        .{ "#(f '%x)", reader.parser.BAD_FN_ARG },
+    }) |case| {
+        var p = try Parser.init(a, case[0], .{});
+        defer p.deinit();
+        try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+        try testing.expectEqualStrings(case[1], p.diag.?.msg.?);
+    }
+    // A literal after a closed one is not nested.
+    var p = try Parser.init(a, "[#(%) #(a)]", .{});
+    defer p.deinit();
+    var tree = try p.parseAllAst();
+    tree.deinit();
+}
+
 /// The default parse of `src` fails with "Nesting too deep", away from the
 /// end of input (so a value read reports it instead of waiting for more).
 fn expectTooDeep(a: Allocator, src: []const u8) !void {
@@ -801,9 +875,8 @@ test "par_parse: chunks nested to MAX_CHUNK_DEPTH parse in parallel on productio
     var tuning = DIFF_TUNING;
     tuning.chunks = 4 * pool.parallelism();
     // The deepest frames per level (Debug: `#?@(:clj [` ~5.6 KiB, `#:a{:k`
-    // ~4.2 KiB, `#?(:clj` ~3.9 KiB). Not `#(`: nested `#()` overruns the
-    // chunk's slab reservation and falls back regardless of depth.
-    for ([_]DeepShape{ deep_shapes[15], deep_shapes[16], deep_shapes[14], deep_shapes[0] }) |sh| {
+    // ~4.2 KiB, `#?(:clj` ~3.9 KiB).
+    for ([_]DeepShape{ deep_shapes[14], deep_shapes[15], deep_shapes[13], deep_shapes[0] }) |sh| {
         const src = try deepForms(a, sh, pp.MAX_CHUNK_DEPTH, 64);
         defer a.free(src);
         try expectFallback(src, pool, tuning, .none);
@@ -900,17 +973,10 @@ test "par_parse: plans cover big numbers, ratios, `#()` and `(Object.)` without 
     for ([_]u32{ 0, 7, 64 }) |nc| {
         try testing.expectEqual(pp.Fallback.none, try parseTwoAlloc(a, buf.items, pool, .{ .chunks = nc }));
     }
-    // Up to the reader's `%N` bound (`parser.MAX_FN_ARG`, 20) a `#(` is
-    // planned; past `MAX_FN_NEST` (8) open `#(` the chunk runs sequentially.
-    for ([_]struct { []const u8, pp.Fallback }{
-        .{ "#(+ %1 %20)", .none },
-        .{ "#(#(#(#(#(#(#(#(%1))))))))", .none },
-        .{ "#(#(#(#(#(#(#(#(#(%1)))))))))", .chunk_failed },
-    }) |case| {
-        const many = try manyForms(a, case[0], 2000);
-        defer a.free(many);
-        try testing.expectEqual(case[1], try parseTwoAlloc(a, many, pool, .{}));
-    }
+    // Up to the reader's `%N` bound (`parser.MAX_FN_ARG`, 20) a `#(` is planned.
+    const many = try manyForms(a, "#(+ %1 %20)", 2000);
+    defer a.free(many);
+    try testing.expectEqual(pp.Fallback.none, try parseTwoAlloc(a, many, pool, .{}));
 }
 
 /// `form` repeated `n` times at top level, space-separated.
@@ -940,9 +1006,9 @@ test "par_parse: plans cover dense top-level forms that add nodes, bytes or root
     defer pool.destroy(a);
     const forms = [_][]const u8{
         // A `#(` adds `%N + 4` nodes past its `#(`/`)` pair and PARAM_BYTES per `%N` name.
-        "#(%7)",    "#(%8)",    "#(%9)",    "#(%19)",    "#(%20)",
-        "#(%5 %&)", "#(%8 %&)", "#(%9 %&)", "#(%20 %&)",
-        "#(vector % %2 %20 %&)", "#(+ #(%9) 1)", // the outer `#(` takes the nested one's `%9`
+        "#(%7)",        "#(%8)",    "#(%9)",    "#(%19)",    "#(%20)",
+        "#(%5 %&)",     "#(%8 %&)", "#(%9 %&)", "#(%20 %&)", "#(vector % %2 %20 %&)",
+        "#(+ % %1 %&)",
         "#inst \"x\"", "#t x", // a tag token yields two nodes
         "#?@(:clj [a b c])", // one item, several roots
         "3N", "99999999999999999999", // bigs
@@ -983,7 +1049,7 @@ test "par_parse: a `%N` past the reader's bound declines the plan; the sequentia
     const a = testing.allocator;
     const pool = try WorkPool.create(a, 3);
     defer pool.destroy(a);
-    for ([_][]const u8{ "#(%21)", "#(%4000000000)", "#(%99999999999999999999)", "#(a #(%21))" }) |head| {
+    for ([_][]const u8{ "#(%21)", "#(%4000000000)", "#(%99999999999999999999)", "#(a [%21])" }) |head| {
         const src = try manyForms(a, head, 2000);
         defer a.free(src);
         var t = try Tape.build(a, src);

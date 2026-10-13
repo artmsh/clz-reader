@@ -133,9 +133,9 @@ fn target(tree: *const ast.Ast, id: ast.NodeId) ast.NodeId {
     return cur;
 }
 
-/// True for the `(fn [%1 ...] body)` list the parser builds from `#(...)`:
-/// its synthesized `fn` head carries the whole literal's span, which no
-/// written list's first element can.
+/// True for the `(fn* [p1__N# ...] body)` list the parser builds from
+/// `#(...)`: its synthesized `fn*` head carries the whole literal's span,
+/// which no written list's first element can.
 fn isFnLiteral(tree: *const ast.Ast, id: ast.NodeId) bool {
     const kids = tree.children(id);
     if (kids.len != 3 or tree.node(kids[0]).tag != .symbol) return false;

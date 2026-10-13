@@ -337,12 +337,8 @@ const IS_ATOM = blk: {
 /// a larger one runs sequentially, where the parser rejects it (clz#583).
 /// Bounds the plan's arithmetic and its reservations.
 const MAX_FN_PARAM: u32 = parser_mod.MAX_FN_ARG;
-/// `#(` literals open at once that a plan tracks (clz reads a nested `#(`;
-/// the outer literal's parameters include the inner one's).
-const MAX_FN_NEST = 8;
-/// Slab bytes per synthesized `%N` name: `allocPrint` starts at the format's
-/// length (`"%{d}"`, 4 bytes) and shrinks in place.
-const PARAM_BYTES: usize = 8;
+/// Slab bytes per synthesized parameter name (`p3__120#`, `rest__120#`).
+const PARAM_BYTES: usize = parser_mod.FN_ARG_NAME_MAX;
 /// Slab bytes per chunk past the planned ones: transient growth, such as a
 /// ratio's reduced digits growing in `allocPrint` before it shrinks them.
 const CHUNK_SLACK: usize = 1024;
@@ -389,11 +385,9 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     var big_decimals: u32 = 0; // `M`-suffixed floats
     var shims: u32 = 0; // `Object.` symbols: `(Object.)` adds a `clz/sentinel` symbol
     var atom_bytes: usize = 0;
-    // Open `#(` literals: each one's closer and largest `%N` so far. A closed
-    // literal adds its largest `%N` to `params` and passes it to the
-    // enclosing literal, whose body walk counts the nested parameters.
-    var open: [MAX_FN_NEST]struct { close: u32, max: u32 } = undefined;
-    var depth: usize = 0;
+    // The open `#(` literal: its closer and largest `%N` so far. A `#(`
+    // inside one is an error, which the sequential parse reports.
+    var open: ?struct { close: u32, max: u32 } = null;
     var params: u64 = 0; // Σ over `#(` of its synthesized `%N` count
     var fits = true;
     // Most tokens inside one `{}` / `#{}`: at least its key count, which
@@ -406,18 +400,13 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
         if (tag == .lbrace or tag == .hash_set) {
             max_keys = @max(max_keys, job.pairs[i] - i - 1);
         } else if (tag == .hash_fn) {
-            if (depth == MAX_FN_NEST) {
-                fits = false;
-            } else {
-                open[depth] = .{ .close = job.pairs[i], .max = 0 };
-                depth += 1;
+            if (open != null) fits = false else open = .{ .close = job.pairs[i], .max = 0 };
+        } else if (open) |literal| {
+            if (tag == .rparen and literal.close == i) {
+                if (literal.max > MAX_FN_PARAM) fits = false;
+                params += literal.max;
+                open = null;
             }
-        } else if (tag == .rparen and depth > 0 and open[depth - 1].close == i) {
-            depth -= 1;
-            const m = open[depth].max;
-            if (m > MAX_FN_PARAM) fits = false;
-            params += m;
-            if (depth > 0) open[depth - 1].max = @max(open[depth - 1].max, m);
         }
         if (!IS_ATOM[@intFromEnum(tag)]) continue;
         const lx = t.source[t.starts[i]..t.ends[i]];
@@ -431,7 +420,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
             .float => big_decimals += @intFromBool(lx[lx.len - 1] == 'M'),
             .symbol => {
                 shims += @intFromBool(std.mem.eql(u8, lx, "Object."));
-                if (depth > 0) open[depth - 1].max = @max(open[depth - 1].max, @min(fnParam(lx), MAX_FN_PARAM + 1));
+                if (open) |*literal| literal.max = @max(literal.max, @min(fnParam(lx), MAX_FN_PARAM + 1));
             },
             else => {},
         }
@@ -440,18 +429,19 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     const toks: u64 = c.hi - c.lo;
 
     // Nodes: one per token, plus what has no token of its own. A `#(` adds
-    // its `%N` symbols, `&` and `%&`, `fn`, and the body, parameter and
-    // `(fn …)` collections, while its `#(` and `)` carry no node: at most
-    // `%N + 4` past its two tokens. A tagged literal's token yields its tag
+    // its parameter symbols, `&` and the rest parameter, `fn*`, and the body,
+    // parameter and `(fn* …)` collections, while its `#(` and `)` carry no
+    // node: at most `%N + 4` past its two tokens. A tagged literal's token yields its tag
     // symbol and the literal. `(Object.)`'s extra symbol takes the node its
     // `)` leaves unused.
     var pl: Plan = .{
         .cap = narrow(toks + 1 + params + 4 * fns + counts[@intFromEnum(TokenTag.tagged_literal)], &fits),
-        .owned = narrow(@as(u64, tagCount(&counts, &ATOM_TAGS)) + params, &fits),
+        // A `#(` owns a name per parameter and one for its rest parameter.
+        .owned = narrow(@as(u64, tagCount(&counts, &ATOM_TAGS)) + params + fns, &fits),
         // A top-level `#?@` splices any number of roots, at most one per token.
         .roots = narrow(@as(u64, c.items) + 16 + if (counts[@intFromEnum(TokenTag.hash_cond_splice)] > 0) toks else 0, &fits),
     };
-    // `#()` adds `fn`, `&`, `%&` and its `%N` symbols.
+    // `#()` adds `fn*`, `&`, the rest parameter and its `%N` parameters.
     const symbols = narrow(@as(u64, tagCount(&counts, &.{ .symbol, .tagged_literal, .namespaced_map })) + params + 3 * fns + shims, &fits);
     const ranges = narrow(@as(u64, tagCount(&counts, &.{ .lparen, .lbracket, .lbrace, .hash_set, .quote, .backtick, .unquote, .splice_unquote, .deref, .var_quote, .meta, .tagged_literal, .namespaced_map })) + 3 * fns, &fits);
     if (!fits) {
@@ -472,7 +462,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     setTable(&pl, "ranges", ranges);
 
     // `params` <= `pl.cap`, a u32 here.
-    var bytes: usize = CHUNK_SLACK + atom_bytes + PARAM_BYTES * @as(usize, @intCast(params));
+    var bytes: usize = CHUNK_SLACK + atom_bytes + PARAM_BYTES * @as(usize, @intCast(params + fns));
     bytes += reservation(ast.Node, pl.cap) + 2 * reservation(ast.NodeId, pl.cap);
     inline for (TABLE_FIELDS) |name| bytes += reservation(Elem(name), pl.tables[@intFromEnum(@field(PayloadTable, name))]);
     bytes += reservation([]const u8, pl.owned) + reservation(ast.NodeId, pl.roots);
