@@ -35,6 +35,33 @@ pub const FN_ARG_NAME_MAX = "rest__".len + 10 + 1;
 /// `Diagnostic.msg` of a number token with no value (`08`, `37r1`, `3/0`),
 /// the JVM reader's wording.
 pub const INVALID_NUMBER = "Invalid number";
+/// `Diagnostic.msg` of the other atoms with no value, in the JVM reader's
+/// words. The comment names the `Detail` each comes with.
+pub const INVALID_TOKEN = "Invalid token"; // lexeme
+pub const UNKNOWN_SYMBOLIC_VALUE = "Unknown symbolic value"; // lexeme
+pub const UNSUPPORTED_ESCAPE = "Unsupported escape character"; // lexeme: `\q`
+pub const INVALID_UNICODE_ESCAPE = "Invalid unicode escape"; // lexeme: `\ug`
+pub const UNSUPPORTED_CHARACTER = "Unsupported character"; // lexeme
+pub const INVALID_UNICODE_CHARACTER = "Invalid unicode character"; // lexeme
+pub const INVALID_CHARACTER_CONSTANT = "Invalid character constant: \\u"; // hex
+pub const INVALID_DIGIT = "Invalid digit"; // lexeme: the character
+pub const OCTAL_RANGE = "Octal escape sequence must be in range [0, 377].";
+pub const OCTAL_LENGTH = "Invalid octal escape sequence length"; // decimal
+/// Forms the JVM reader rejects by their shape, in its words.
+pub const ODD_MAP = "Map literal must contain an even number of forms";
+pub const NS_MAP_NO_MAP = "Namespaced map must specify a map";
+pub const COND_ODD = "read-cond requires an even number of forms.";
+pub const COND_FEATURE = "Feature should be a keyword"; // lexeme
+pub const COND_NO_LIST = "read-cond body must be a list";
+pub const COND_SPLICE_NO_LIST = "Spliced form list in read-cond-splicing must implement java.util.List";
+/// A ratio with a zero denominator: the JVM's `ArithmeticException`.
+pub const DIVIDE_BY_ZERO = "Divide by zero";
+/// By the number of hex digits a string's `\u` has (1 to 3).
+pub const UNICODE_LENGTH = [_][]const u8{
+    "Invalid character length: 1, should be: 4",
+    "Invalid character length: 2, should be: 4",
+    "Invalid character length: 3, should be: 4",
+};
 
 /// `Diagnostic.msg` of a form nested past `Options.max_depth`. Callers tell
 /// this failure from the others by the slice's identity (`msg.ptr`).
@@ -145,8 +172,45 @@ pub const Diagnostic = struct {
     /// Only `failMsgAt`, used by datum lowering, may pass a parser-allocator-
     /// owned message (valid until the parser's `deinit`).
     msg: ?[]const u8 = null,
+    /// What completes `msg` (`writeMessage`).
+    detail: Detail = .none,
     /// Tape index of the failing token.
     pos: u32 = 0,
+
+    /// `msg` with what completes it, the JVM reader's wording: `Invalid
+    /// number: 1x`, `Unsupported escape character: \q`. Nothing if `msg` is
+    /// null.
+    pub fn writeMessage(self: Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(self.msg orelse return);
+        switch (self.detail) {
+            .none => {},
+            .lexeme => try w.print(": {s}", .{self.lexeme}),
+            .decimal => |n| try w.print(": {d}", .{n}),
+            .hex => |n| try w.print("{x}", .{n}),
+        }
+    }
+};
+
+/// What completes a `Diagnostic.msg`.
+pub const Detail = union(enum) {
+    /// `msg` is whole.
+    none,
+    /// `msg`, `: ` and `Diagnostic.lexeme`.
+    lexeme,
+    /// `msg`, `: ` and the number in decimal.
+    decimal: u32,
+    /// `msg` and the number in lowercase hex.
+    hex: u32,
+};
+
+/// Why an atom has no value: the fields of the same names in the
+/// `Diagnostic`. `part`, if set, is the diagnostic's lexeme in place of the
+/// whole atom (a slice of it). `msg` stays null for what the JVM reads and
+/// clz cannot hold (a lone surrogate in a string).
+pub const Fault = struct {
+    msg: ?[]const u8 = null,
+    detail: Detail = .none,
+    part: ?[]const u8 = null,
 };
 
 /// Whole-source parses this process has started: each `Parser.parseAllAst`,
@@ -382,6 +446,12 @@ pub const Parser = struct {
         return err;
     }
 
+    /// `failMsg`, where the current token is the wrong one; at the end of
+    /// the input nothing is wrong yet, only missing, and no message says so.
+    fn failUnlessEof(self: *Parser, msg: []const u8) ParseError {
+        return if (self.current.tag == .eof) self.fail(error.UnexpectedToken) else self.failMsg(msg);
+    }
+
     /// Like `failMsg`, but at a source `span` (a lowering failure found after
     /// the form was parsed, e.g. a duplicate key). First failure wins.
     pub fn failMsgAt(self: *Parser, span: ast.Span, msg: []const u8) ParseError {
@@ -398,6 +468,29 @@ pub const Parser = struct {
             };
         }
         return error.UnexpectedToken;
+    }
+
+    /// `failMsgAt` for a message that names the source text at `span`
+    /// (`Detail.lexeme`).
+    fn failNaming(self: *Parser, span: ast.Span, msg: []const u8) ParseError {
+        const first = self.diag == null;
+        const err = self.failMsgAt(span, msg);
+        if (first) self.diag.?.detail = .lexeme;
+        return err;
+    }
+
+    /// The failure of the consumed atom `tok` that `fault` describes.
+    fn failAtom(self: *Parser, tok: SpannedToken, fault: Fault) ParseError {
+        const first = self.diag == null;
+        const err = self.failSpanned(error.UnexpectedToken, tok);
+        if (first) {
+            const d = &self.diag.?;
+            // All of the atom: a keyword token's lexeme has no `:`.
+            d.lexeme = fault.part orelse self.tape.source[tok.span.start..tok.span.end];
+            d.msg = fault.msg;
+            d.detail = fault.detail;
+        }
+        return err;
     }
 
     fn orderU32(a: u32, b: u32) std.math.Order {
@@ -574,10 +667,19 @@ pub const Parser = struct {
         var winner: ?ast.NodeId = null;
         while (self.current.tag != .rparen) {
             if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
-            if (self.current.tag != .keyword) return self.fail(error.UnexpectedToken);
+            if (self.current.tag != .keyword) {
+                // A closer that closes nothing here is that error, not this
+                // one: the JVM's "Unmatched delimiter".
+                if (self.current.tag == .rbracket or self.current.tag == .rbrace) return self.fail(error.UnexpectedToken);
+                const first = self.diag == null;
+                const err = self.failMsg(COND_FEATURE);
+                if (first) self.diag.?.detail = .lexeme;
+                return err;
+            }
             const kw = self.bump();
             const is_match = !picked and self.featureActive(kw.token.lexeme);
-            if (self.current.tag == .rparen or self.current.tag == .eof) return self.fail(error.UnexpectedToken);
+            if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
+            if (self.current.tag == .rparen) return self.failMsg(COND_ODD);
             const form_opt = try self.parseFormAstOpt();
             if (is_match) {
                 picked = true; // first-match latch — later matching keys are ignored
@@ -618,13 +720,13 @@ pub const Parser = struct {
             return &self.preserved;
         }
         _ = self.bump(); // consume .hash_cond_splice
-        if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
+        if (self.current.tag != .lparen) return self.failUnlessEof(COND_NO_LIST);
         _ = self.bump(); // consume '('
         const winner = try self.parseReaderCondPairs();
         if (winner) |id| {
             switch (self.tree.node(id).tag) {
                 .list, .vector => return self.tree.children(id),
-                else => return self.fail(error.UnexpectedToken),
+                else => return self.failMsg(COND_SPLICE_NO_LIST),
             }
         }
         return &[_]ast.NodeId{};
@@ -635,7 +737,7 @@ pub const Parser = struct {
         if (self.opts.read_cond == .reject or self.opts.dialect == .edn) return self.failMsg("Conditional read not allowed");
         if (self.opts.read_cond == .preserve) return try self.parsePreservedCond("?");
         _ = self.bump(); // consume .hash_cond
-        if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
+        if (self.current.tag != .lparen) return self.failUnlessEof(COND_NO_LIST);
         _ = self.bump(); // consume '('
         return self.parseReaderCondPairs();
     }
@@ -658,7 +760,7 @@ pub const Parser = struct {
             .big_int => |raw| self.tree.appendBigInt(try self.atom(raw), tok.span),
             .big_int_mag => |m| self.tree.appendBigInt(try self.owned(m.format(self.allocator) catch return error.OutOfMemory), tok.span),
             .ratio => |r| self.tree.appendRatio(r, tok.span),
-            .invalid => return self.failMsgAt(tok.span, INVALID_NUMBER),
+            .invalid => return self.failAtom(tok, invalidInteger(tok.token.lexeme)),
         };
         return id catch return error.OutOfMemory;
     }
@@ -668,14 +770,15 @@ pub const Parser = struct {
         const id = switch (decodeFloat(tok.token.lexeme)) {
             .float => |v| self.tree.appendFloat(v, tok.span),
             .big_decimal => |raw| self.tree.appendBigDecimal(try self.atom(raw), tok.span),
-            .invalid => return self.failMsgAt(tok.span, INVALID_NUMBER),
+            .invalid => return self.failAtom(tok, invalidFloat(tok.token.lexeme)),
         };
         return id catch return error.OutOfMemory;
     }
 
     fn parseCharacterAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        const ch = decodeCharacter(tok.token.lexeme) orelse return self.failSpanned(error.UnexpectedToken, tok);
+        var fault: Fault = .{};
+        const ch = characterOf(tok.token.lexeme, &fault) orelse return self.failAtom(tok, fault);
         return self.tree.appendCharacter(ch, tok.span) catch return error.OutOfMemory;
     }
 
@@ -683,12 +786,13 @@ pub const Parser = struct {
         const tok = self.bump();
         // Strip quotes and unescape once into the AST string side table.
         const raw = stringBody(tok.token.lexeme);
+        var fault: Fault = .{};
         const value = if (std.mem.indexOfScalar(u8, raw, '\\') == null)
             try self.atom(raw)
         else
-            try self.owned(unescape(self.allocator, raw) catch |e| switch (e) {
+            try self.owned(unescapeFault(self.allocator, raw, &fault) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.BadEscape => return self.failSpanned(error.UnexpectedToken, tok),
+                error.BadEscape => return self.failAtom(tok, fault),
             });
         return self.tree.appendString(value, tok.span) catch return error.OutOfMemory;
     }
@@ -703,12 +807,14 @@ pub const Parser = struct {
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
+        if (!isValidToken(tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
         const name = try self.atom(tok.token.lexeme);
         return self.tree.appendSymbol(name, tok.span) catch return error.OutOfMemory;
     }
 
     fn parseKeywordAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
+        if (!isValidToken(self.tape.source[tok.span.start..tok.span.end])) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
         const name = try self.atom(tok.token.lexeme);
         return switch (tok.token.tag) {
             .keyword => self.tree.appendKeyword(name, tok.span),
@@ -793,7 +899,10 @@ pub const Parser = struct {
 
     /// A map literal with an odd number of forms fails at its `close` brace.
     fn failOddMap(self: *Parser, close: SpannedToken) ParseError {
-        return self.failSpanned(error.UnexpectedToken, close);
+        const first = self.diag == null;
+        const err = self.failSpanned(error.UnexpectedToken, close);
+        if (first) self.diag.?.msg = ODD_MAP;
+        return err;
     }
 
     fn parseSetAst(self: *Parser) ParseError!ast.NodeId {
@@ -815,7 +924,7 @@ pub const Parser = struct {
     /// earlier one (`dup_keys`); every `stride`-th of `items` is a key.
     fn rejectDuplicateKey(self: *Parser, items: []const ast.NodeId, stride: usize) ParseError!void {
         const dup = (dup_keys.firstDuplicate(&self.tree, items, stride, self.scratch) catch return error.OutOfMemory) orelse return;
-        return self.failMsgAt(self.tree.node(dup).span, dup_keys.MESSAGE);
+        return self.failNaming(self.tree.node(dup).span, dup_keys.MESSAGE);
     }
 
     fn parseWrapperAst(self: *Parser, tag: ast.NodeTag) ParseError!ast.NodeId {
@@ -855,7 +964,7 @@ pub const Parser = struct {
         const spec_node = self.tree.appendSymbol(try self.atom(spec), tok.span) catch return error.OutOfMemory;
         // A map literal must follow. Namespace resolution + key qualification
         // happen at lowering (`datum.lower`, or the compiler's AST walk).
-        if (self.current.tag != .lbrace) return self.fail(error.UnexpectedToken);
+        if (self.current.tag != .lbrace) return self.failUnlessEof(NS_MAP_NO_MAP);
         const map_node = try self.parseMapAst();
         const children = [_]ast.NodeId{ spec_node, map_node };
         return self.tree.appendChildren(.namespaced_map, &children, self.spanFromTokenToNode(tok.span, map_node)) catch return error.OutOfMemory;
@@ -1038,65 +1147,128 @@ pub const Parser = struct {
         return fresh;
     }
 
-    /// The 4 hex digits at `raw[at..at+4]`, or null. std.fmt.parseInt alone
-    /// tolerates a leading '+'/'-' and '_' separators; `\u` wants exactly 4 hex digits.
-    fn hex4(raw: []const u8, at: usize) ?u16 {
-        if (at + 4 > raw.len) return null;
-        const digits = raw[at .. at + 4];
-        for (digits) |c| {
-            if (!std.ascii.isHex(c)) return null;
-        }
-        return std.fmt.parseInt(u16, digits, 16) catch null;
+    /// `unescapeFault` for a caller that only needs to know there is no
+    /// value. Shared with `direct.zig` (clz#466).
+    pub fn unescape(allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
+        var fault: Fault = .{};
+        return unescapeFault(allocator, raw, &fault);
     }
 
-    /// Decodes a string literal's body (`stringBody`): `\\n`-style escapes and
-    /// `\\uXXXX` (surrogate pairs joined; a lone half is `BadEscape`); an
-    /// unknown escape is kept verbatim. Shared with `direct.zig` (clz#466).
-    pub fn unescape(allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
+    /// Decodes a string literal's body (`stringBody`) as the JVM reader
+    /// does: `\n`-style escapes, `\uXXXX` (surrogate pairs joined) and octal
+    /// `\0` to `\377`. `BadEscape` sets `fault`: any other escape, a `\u`
+    /// without four hex digits, a one or two digit octal escape not followed
+    /// by whitespace or a macro character, and, clz's own, a lone surrogate
+    /// half (the JVM keeps it; UTF-8 has no encoding for it). O(raw).
+    pub fn unescapeFault(allocator: Allocator, raw: []const u8, fault: *Fault) error{ OutOfMemory, BadEscape }![]const u8 {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer buf.deinit(allocator);
-        // The result is never longer than `raw`.
+        // An escape is never shorter than what it stands for.
         try buf.ensureTotalCapacityPrecise(allocator, raw.len);
         var i: usize = 0;
         while (i < raw.len) {
-            if (raw[i] == '\\' and i + 1 < raw.len) {
+            if (raw[i] != '\\' or i + 1 == raw.len) {
+                buf.appendAssumeCapacity(raw[i]);
                 i += 1;
-                switch (raw[i]) {
-                    'n' => try buf.append(allocator, '\n'),
-                    't' => try buf.append(allocator, '\t'),
-                    'r' => try buf.append(allocator, '\r'),
-                    '\\' => try buf.append(allocator, '\\'),
-                    '"' => try buf.append(allocator, '"'),
-                    'b' => try buf.append(allocator, 0x08),
-                    'f' => try buf.append(allocator, 0x0c),
-                    'u' => {
-                        var cp: u21 = hex4(raw, i + 1) orelse return error.BadEscape;
-                        i += 4;
-                        // A high surrogate must pair with an immediately following
-                        // `\uDC00`-`\uDFFF`; lone halves (either order) are rejected.
-                        if (cp >= 0xDC00 and cp <= 0xDFFF) return error.BadEscape;
-                        if (cp >= 0xD800 and cp <= 0xDBFF) {
-                            if (i + 2 >= raw.len or raw[i + 1] != '\\' or raw[i + 2] != 'u') return error.BadEscape;
-                            const lo = hex4(raw, i + 3) orelse return error.BadEscape;
-                            if (lo < 0xDC00 or lo > 0xDFFF) return error.BadEscape;
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                            i += 6;
+                continue;
+            }
+            const esc = i;
+            i += 1;
+            switch (raw[i]) {
+                'n' => buf.appendAssumeCapacity('\n'),
+                't' => buf.appendAssumeCapacity('\t'),
+                'r' => buf.appendAssumeCapacity('\r'),
+                '\\' => buf.appendAssumeCapacity('\\'),
+                '"' => buf.appendAssumeCapacity('"'),
+                'b' => buf.appendAssumeCapacity(0x08),
+                'f' => buf.appendAssumeCapacity(0x0c),
+                'u' => {
+                    var cp: u21 = try stringHex4(raw, i + 1, fault);
+                    i += 4;
+                    // A high surrogate must pair with an immediately following
+                    // `\uDC00`-`\uDFFF`; lone halves (either order) are rejected.
+                    if (cp >= 0xDC00 and cp <= 0xDFFF) return error.BadEscape;
+                    if (cp >= 0xD800 and cp <= 0xDBFF) {
+                        if (i + 2 >= raw.len or raw[i + 1] != '\\' or raw[i + 2] != 'u') return error.BadEscape;
+                        const lo = try stringHex4(raw, i + 3, fault);
+                        if (lo < 0xDC00 or lo > 0xDFFF) return error.BadEscape;
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i += 6;
+                    }
+                    var enc: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(cp, &enc) catch return error.BadEscape;
+                    buf.appendSliceAssumeCapacity(enc[0..n]);
+                },
+                '0'...'9' => {
+                    // Up to three octal digits; fewer end at whitespace, a
+                    // macro character or the closing quote.
+                    var value: u32 = 0;
+                    var n: usize = 0;
+                    while (n < 3) : (n += 1) {
+                        const at = i + n;
+                        if (n > 0 and (at == raw.len or endsEscape(raw[at]))) break;
+                        if (raw[at] < '0' or raw[at] > '7') {
+                            fault.* = .{ .msg = INVALID_DIGIT, .detail = .lexeme, .part = charAt(raw, at) };
+                            return error.BadEscape;
                         }
-                        var enc: [4]u8 = undefined;
-                        const n = std.unicode.utf8Encode(cp, &enc) catch return error.BadEscape;
-                        try buf.appendSlice(allocator, enc[0..n]);
-                    },
-                    else => {
-                        try buf.append(allocator, '\\');
-                        try buf.append(allocator, raw[i]);
-                    },
-                }
-            } else {
-                try buf.append(allocator, raw[i]);
+                        value = value * 8 + (raw[at] - '0');
+                    }
+                    if (value > 0o377) {
+                        fault.* = .{ .msg = OCTAL_RANGE };
+                        return error.BadEscape;
+                    }
+                    i += n - 1;
+                    // `\200` and up are two bytes of UTF-8 for the four of the escape.
+                    var enc: [2]u8 = undefined;
+                    const len = std.unicode.utf8Encode(@intCast(value), &enc) catch unreachable; // value <= 0xFF
+                    buf.appendSliceAssumeCapacity(enc[0..len]);
+                },
+                else => {
+                    fault.* = .{ .msg = UNSUPPORTED_ESCAPE, .detail = .lexeme, .part = raw[esc .. i + charAt(raw, i).len] };
+                    return error.BadEscape;
+                },
             }
             i += 1;
         }
         return buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    }
+
+    /// The four hex digits of a string's `\u` at `raw[at..]`, or `BadEscape`
+    /// with the JVM's `fault` for what is there in their place.
+    fn stringHex4(raw: []const u8, at: usize, fault: *Fault) error{BadEscape}!u16 {
+        var value: u16 = 0;
+        var n: usize = 0;
+        while (n < 4) : (n += 1) {
+            const i = at + n;
+            if (i < raw.len and std.ascii.isHex(raw[i])) {
+                value = value * 16 + (std.fmt.charToDigit(raw[i], 16) catch unreachable); // isHex
+                continue;
+            }
+            fault.* = if (n == 0)
+                // The JVM names the closing quote when the string ends here.
+                .{ .msg = INVALID_UNICODE_ESCAPE, .detail = .lexeme, .part = if (i < raw.len) raw[at - 2 .. i + charAt(raw, i).len] else "\\u\"" }
+            else if (i == raw.len or endsEscape(raw[i]))
+                .{ .msg = UNICODE_LENGTH[n - 1] }
+            else
+                .{ .msg = INVALID_DIGIT, .detail = .lexeme, .part = charAt(raw, i) };
+            return error.BadEscape;
+        }
+        return value;
+    }
+
+    /// The UTF-8 sequence that starts at `raw[at]` (one byte if it is none).
+    fn charAt(raw: []const u8, at: usize) []const u8 {
+        const len = std.unicode.utf8ByteSequenceLength(raw[at]) catch 1;
+        return raw[at..@min(raw.len, at + len)];
+    }
+
+    /// Whether `c` ends a short escape in a string: the JVM reader's
+    /// whitespace (ASCII part) and macro characters.
+    fn endsEscape(c: u8) bool {
+        return switch (c) {
+            '\t'...'\r', 0x1c...0x1f, ' ', ',', '"', ';', '\'', '@', '^', '`', '~', '(', ')', '[', ']', '{', '}', '\\', '%', '#' => true,
+            else => false,
+        };
     }
 };
 
@@ -1298,19 +1470,138 @@ fn decimalShape(raw: []const u8) bool {
     return i == raw.len;
 }
 
-/// Decodes a `.character` lexeme (`\a`, `\newline`, `\uXXXX`); null if
-/// invalid. O(1).
+/// `characterOf` for a caller that only needs to know there is no value.
 pub fn decodeCharacter(lex: []const u8) ?u21 {
+    var fault: Fault = .{};
+    return characterOf(lex, &fault);
+}
+
+/// Decodes a `.character` lexeme as the JVM reader does: one character
+/// (`\a`), a name (`\newline`), `\uXXXX` (no surrogate half), octal `\o0` to
+/// `\o377`. Null sets `fault`. O(1).
+pub fn characterOf(lex: []const u8, fault: *Fault) ?u21 {
     const name = lex[1..];
-    if (name.len == 0) return null;
+    if (name.len == 1) return name[0];
     if (std.mem.eql(u8, name, "newline")) return '\n';
     if (std.mem.eql(u8, name, "space")) return ' ';
     if (std.mem.eql(u8, name, "tab")) return '\t';
     if (std.mem.eql(u8, name, "return")) return '\r';
     if (std.mem.eql(u8, name, "backspace")) return 0x08;
     if (std.mem.eql(u8, name, "formfeed")) return 0x0c;
-    if (name.len == 5 and name[0] == 'u') return if (Parser.hex4(name, 1)) |cp| cp else null;
-    if (name.len == 1) return name[0];
+    if (name.len > 1 and name[0] == 'u') {
+        if (name.len != 5) {
+            fault.* = .{ .msg = INVALID_UNICODE_CHARACTER, .detail = .lexeme };
+            return null;
+        }
+        const cp = digitsOf(name[1..], 16, fault) orelse return null;
+        if (cp >= 0xD800 and cp <= 0xDFFF) {
+            fault.* = .{ .msg = INVALID_CHARACTER_CONSTANT, .detail = .{ .hex = cp } };
+            return null;
+        }
+        return cp;
+    }
+    if (name.len > 1 and name[0] == 'o') {
+        if (name.len > 4) {
+            fault.* = .{ .msg = OCTAL_LENGTH, .detail = .{ .decimal = @intCast(@min(name.len - 1, std.math.maxInt(u32))) } };
+            return null;
+        }
+        const cp = digitsOf(name[1..], 8, fault) orelse return null;
+        if (cp > 0o377) {
+            fault.* = .{ .msg = OCTAL_RANGE };
+            return null;
+        }
+        return cp;
+    }
+    // Also a token of no bytes or of one non-ASCII character: the lexer
+    // reads neither as a character.
+    fault.* = .{ .msg = UNSUPPORTED_CHARACTER, .detail = .lexeme };
+    return null;
+}
+
+/// `digits` (at most four) read in `base`; null names the first that is no
+/// digit of it in `fault`.
+fn digitsOf(digits: []const u8, base: u8, fault: *Fault) ?u21 {
+    var value: u21 = 0;
+    for (digits, 0..) |c, i| {
+        const d = std.fmt.charToDigit(c, base) catch {
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            fault.* = .{ .msg = INVALID_DIGIT, .detail = .lexeme, .part = digits[i..@min(digits.len, i + len)] };
+            return null;
+        };
+        value = value * base + d;
+    }
+    return value;
+}
+
+/// What an `.integer` lexeme that is no number is: a ratio over zero (the
+/// JVM divides to reduce it), or a malformed number.
+fn invalidInteger(lex: []const u8) Fault {
+    const malformed: Fault = .{ .msg = INVALID_NUMBER, .detail = .lexeme };
+    const slash = std.mem.indexOfScalar(u8, lex, '/') orelse return malformed;
+    const sign = @intFromBool(lex[0] == '+' or lex[0] == '-');
+    const num = lex[sign..slash];
+    const den = lex[slash + 1 ..];
+    if (num.len == 0 or den.len == 0) return malformed;
+    for (num) |c| if (!std.ascii.isDigit(c)) return malformed;
+    for (den) |c| if (c != '0') return malformed;
+    return .{ .msg = DIVIDE_BY_ZERO };
+}
+
+/// What a `.float` lexeme that is no number is: a `##` name the reader has
+/// no value for, or a malformed number.
+fn invalidFloat(lex: []const u8) Fault {
+    if (!std.mem.startsWith(u8, lex, "##")) return .{ .msg = INVALID_NUMBER, .detail = .lexeme };
+    const name = lex[2..];
+    const sign = @intFromBool(name.len > 0 and (name[0] == '+' or name[0] == '-'));
+    // `##1`: the JVM reads a number there, and it wants a symbol.
+    const number = name.len > sign and std.ascii.isDigit(name[sign]);
+    if (number) return .{ .msg = INVALID_TOKEN, .detail = .lexeme };
+    // The name is read first, as any symbol is.
+    if (!isValidToken(name)) return .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = name };
+    return .{ .msg = UNKNOWN_SYMBOLIC_VALUE, .detail = .lexeme };
+}
+
+/// Whether the symbol or keyword `s` (a keyword with its colons) is one to
+/// the JVM reader: `LispReader.matchSymbol`, without the namespace lookup of
+/// `::alias/name`. The two patterns are matched as `java.util.regex` does,
+/// first match first, because what is rejected after depends on which
+/// match it was. O(s).
+pub fn isValidToken(s: []const u8) bool {
+    // symbolPat `[:]?([\D&&[^/]].*/)?(/|[\D&&[^/]][^/]*)`: the optional
+    // colon is tried taken, then not.
+    const taken = if (s.len > 0 and s[0] == ':') symbolParts(s[1..]) else null;
+    if (taken orelse symbolParts(s)) |parts| {
+        if (parts.ns) |ns| if (std.mem.endsWith(u8, ns, ":/")) return false;
+        if (std.mem.endsWith(u8, parts.name, ":")) return false;
+        return s.len < 2 or std.mem.indexOf(u8, s[1..], "::") == null;
+    }
+    // arraySymbolPat `([\D&&[^/:]].*)/([1-9])`: `String/2`.
+    return s.len >= 3 and s[s.len - 2] == '/' and s[s.len - 1] >= '1' and s[s.len - 1] <= '9' and
+        isNameStart(s[0]) and s[0] != ':';
+}
+
+/// `[\D&&[^/]]`.
+fn isNameStart(c: u8) bool {
+    return !std.ascii.isDigit(c) and c != '/';
+}
+
+const SymbolParts = struct { ns: ?[]const u8, name: []const u8 };
+
+/// The match of `([\D&&[^/]].*/)?(/|[\D&&[^/]][^/]*)` over all of `rest`:
+/// group 1 (with its slash) and group 2.
+fn symbolParts(rest: []const u8) ?SymbolParts {
+    if (rest.len == 0) return null;
+    const last = std.mem.lastIndexOfScalar(u8, rest, '/') orelse
+        return if (isNameStart(rest[0])) .{ .ns = null, .name = rest } else null;
+    if (last + 1 < rest.len) {
+        // Greedy group 1 ends at the last slash; an earlier one would leave
+        // a slash in the name.
+        if (last == 0 or !isNameStart(rest[0]) or !isNameStart(rest[last + 1])) return null;
+        return .{ .ns = rest[0 .. last + 1], .name = rest[last + 1 ..] };
+    }
+    // The name is the final slash.
+    if (rest.len == 1) return .{ .ns = null, .name = rest };
+    if (rest.len >= 3 and rest[rest.len - 2] == '/' and isNameStart(rest[0])) return .{ .ns = rest[0 .. rest.len - 1], .name = rest[rest.len - 1 ..] };
     return null;
 }
 

@@ -1144,3 +1144,125 @@ test "par_parse: a fallback frees the parallel attempt last-in-first-out and the
     }
     try testing.expect(i > 10);
 }
+
+/// The message of the first error in `src`, as `Diagnostic.writeMessage`
+/// words it; null if `src` parses.
+fn readError(a: std.mem.Allocator, src: []const u8, out: *std.Io.Writer.Allocating) !?[]const u8 {
+    var p = try Parser.init(a, src, .{});
+    defer p.deinit();
+    var tree = p.parseAllAst() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnexpectedToken, error.UnterminatedCollection => {
+            try p.diag.?.writeMessage(&out.writer);
+            return out.written();
+        },
+    };
+    tree.deinit();
+    return null;
+}
+
+test "parser: an atom the JVM reader rejects fails with its message" {
+    const a = testing.allocator;
+    // JVM 1.12.6 `(read-string src)`: the exception's message.
+    for ([_][2][]const u8{
+        .{ "1x", "Invalid number: 1x" },
+        .{ "[a 08]", "Invalid number: 08" },
+        .{ "1/0", "Divide by zero" },
+        .{ "-08/00", "Divide by zero" },
+        .{ "1/0N", "Invalid number: 1/0N" },
+        .{ "0x1/0", "Invalid number: 0x1/0" },
+        .{ "##Foo", "Unknown symbolic value: ##Foo" },
+        .{ "##1", "Invalid token: ##1" },
+        .{ "##a/", "Invalid token: a/" },
+        .{ "a/", "Invalid token: a/" },
+        .{ "/a", "Invalid token: /a" },
+        .{ "//", "Invalid token: //" },
+        .{ "a/10", "Invalid token: a/10" },
+        .{ "a/0", "Invalid token: a/0" },
+        .{ ":", "Invalid token: :" },
+        .{ "::", "Invalid token: ::" },
+        .{ ":a/", "Invalid token: :a/" },
+        .{ ":a/1", "Invalid token: :a/1" },
+        .{ "::/", "Invalid token: ::/" },
+        .{ "(f :/a)", "Invalid token: :/a" },
+        .{ "\"\\q\"", "Unsupported escape character: \\q" },
+        .{ "\"a\\\xc3\xa9\"", "Unsupported escape character: \\\xc3\xa9" },
+        .{ "\"\\ug\"", "Invalid unicode escape: \\ug" },
+        .{ "\"\\u\"", "Invalid unicode escape: \\u\"" },
+        .{ "\"\\u12\"", "Invalid character length: 2, should be: 4" },
+        .{ "\"\\u123 \"", "Invalid character length: 3, should be: 4" },
+        .{ "\"\\u12g4\"", "Invalid digit: g" },
+        .{ "\"\\8\"", "Invalid digit: 8" },
+        .{ "\"\\1a\"", "Invalid digit: a" },
+        .{ "\"\\400\"", "Octal escape sequence must be in range [0, 377]." },
+        .{ "\\ab", "Unsupported character: \\ab" },
+        .{ "\\u12", "Invalid unicode character: \\u12" },
+        .{ "\\u12g4", "Invalid digit: g" },
+        .{ "\\uD800", "Invalid character constant: \\ud800" },
+        .{ "\\udFFF", "Invalid character constant: \\udfff" },
+        .{ "\\o8", "Invalid digit: 8" },
+        .{ "\\o400", "Octal escape sequence must be in range [0, 377]." },
+        .{ "\\o1234", "Invalid octal escape sequence length: 4" },
+        .{ "{:a 1 :a 2}", "Duplicate key: :a" },
+        .{ "{:a}", "Map literal must contain an even number of forms" },
+        .{ "#:x 1", "Namespaced map must specify a map" },
+        .{ "#?(:clj)", "read-cond requires an even number of forms." },
+        .{ "#?(1 2)", "Feature should be a keyword: 1" },
+        // No message: a closer where a feature belongs is an unmatched
+        // delimiter, which the caller that tracks the brackets words.
+        .{ "#?(]", "" },
+        .{ "[#?(:clj 1 } 2)]", "" },
+        .{ "#?[1]", "read-cond body must be a list" },
+        .{ "[#?@(:clj 1)]", "Spliced form list in read-cond-splicing must implement java.util.List" },
+    }) |case| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        const got = try readError(a, case[0], &out) orelse {
+            std.debug.print("{s} parses\n", .{case[0]});
+            return error.TestExpectedError;
+        };
+        try testing.expectEqualStrings(case[1], got);
+    }
+}
+
+test "parser: atoms the JVM reader accepts" {
+    const a = testing.allocator;
+    for ([_][]const u8{
+        "/",       "a//",       "clojure.core//", "a/1",       "a/b/9",    "a/b/c",              "a/b//",
+        ":/",      ":1",        ":1/a",           ":a/b/c",    ":a//",     "::a",                "::a/b",
+        "\\o",     "\\u",       "\\o0",           "\\o377",    "\\u0041",  "\\uD7FF",            "\\uE000",
+        "\"\\0\"", "\"\\7 a\"", "\"\\12\\n\"",    "\"\\377\"", "\"\\1(\"", "\"\\uD83D\\uDE00\"",
+    }) |src| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        if (try readError(a, src, &out)) |msg| {
+            std.debug.print("{s}: {s}\n", .{ src, msg });
+            return error.TestUnexpectedError;
+        }
+    }
+    // A string's octal escape is the character of that code, in UTF-8.
+    var p = try Parser.init(a, "[\"\\101\\7 \\377\" \\o101 \\o377]", .{});
+    defer p.deinit();
+    var tree = try p.parseAllAst();
+    defer tree.deinit();
+    const kids = tree.children(tree.roots()[0]);
+    try testing.expectEqualStrings("A\x07 \xc3\xbf", tree.stringValue(kids[0]));
+    try testing.expectEqual(@as(u21, 'A'), tree.characterValue(kids[1]));
+    try testing.expectEqual(@as(u21, 0xff), tree.characterValue(kids[2]));
+}
+
+test "parser: a keyword's diagnostic lexeme has its colon; a lone surrogate has no message" {
+    const a = testing.allocator;
+    var p = try Parser.init(a, "(x\n  :a/)", .{});
+    defer p.deinit();
+    try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    const d = p.diag.?;
+    try testing.expectEqualStrings(":a/", d.lexeme);
+    try testing.expectEqual(@as(u32, 2), d.line);
+    try testing.expectEqual(@as(u32, 3), d.col);
+    // The JVM reads the half as a UTF-16 unit; clz has no string for it.
+    var q = try Parser.init(a, "\"\\uD800\"", .{});
+    defer q.deinit();
+    try testing.expectError(error.UnexpectedToken, q.parseAllAst());
+    try testing.expect(q.diag.?.msg == null);
+}

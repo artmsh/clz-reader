@@ -22,7 +22,9 @@
 ;;
 ;; Not encoded (checked by the hand parser after reading, pinned in
 ;; test/fixtures/reader/semantic/): map and #? pairing, radix 2..36, numeric
-;; overflow of hex/ratio parts, #?@ winner must be a list or vector.
+;; overflow of hex/ratio parts, #?@ winner must be a list or vector, a `#()`
+;; inside a `#()` and its `%` symbols, the two halves of a surrogate pair
+;; in a string (`"\uD83D\uDE00"`; one alone is no string).
 {:start :file
  :rules
  {;; ---- file and form sequences ----
@@ -98,16 +100,36 @@
   :meta/t [[:meta-head/c :after/t] [:meta-head/t :after-t/t]]
   :meta/c [[:meta-head/c :after/c] [:meta-head/t :after-t/c]]
 
-  ;; ---- symbols and keywords (ASCII, as lexer.zig isSymbolStart/isSymbolChar) ----
+  ;; ---- symbols and keywords (ASCII, as lexer.zig isSymbolStart/isSymbolChar;
+  ;; the slashes as parser.zig isValidToken, the JVM's LispReader.matchSymbol) ----
   ;; nil/true/false are symbols here; the oracle projects them by lexeme.
-  :symbol [[:sym-start-ns :sym-chars] [:sign] [:sign :sym-nd :sym-chars]]
-  :keyword [[":" :sym-char :sym-chars]]
-  :auto_keyword [["::" :sym-char :sym-chars]]
+  ;; A symbol is `/`, a head with no slash, or a head and anything, then
+  ;; `/name`, `//` or `/N` (an array class, N in 1..9). A name starts with no
+  ;; digit and has no slash. A sign before a digit starts a number.
+  :symbol [["/"] [:sym-head]
+           [:sym-ns "/" :sym-name]
+           [:sym-ns "//"]
+           [:sym-ns "/" :nonzero]]
+  ;; After its colons a keyword is text with no slash, or text (not none),
+  ;; then `/name` or `//`; `:/` is one too, `::/` is not.
+  :keyword [[":/"] [":" :sym-c :sym-ncs]
+            [":" :sym-char :sym-chars "/" :sym-name]
+            [":" :sym-char :sym-chars "//"]]
+  :auto_keyword [["::" :sym-c :sym-ncs]
+                 ["::" :sym-char :sym-chars "/" :sym-name]
+                 ["::" :sym-char :sym-chars "//"]]
+  :sym-head [[:sym-start :sym-ncs] [:sign] [:sign :sym-nd :sym-ncs]]
+  ;; What stands before the last slash: a head that may hold slashes.
+  :sym-ns [[:sym-start :sym-chars] [:sign] [:sign :sym-nd :sym-chars]
+           [:sign "/" :sym-chars]]
+  :sym-name [[:sym-nd :sym-ncs]]
   :sym-chars [[] [:sym-chars :sym-char]]
-  :sym-char [[:sym-start] [:digit] [[:in "#'"]]]
-  :sym-nd [[:sym-start] [[:in "#'"]]]
-  :sym-start [[:sym-start-ns] [:sign]]
-  :sym-start-ns [[[:range \a \z]] [[:range \A \Z]] [[:in "_*/!?.=<>&%$"]]]
+  :sym-char [[:sym-c] ["/"]]
+  ;; No slash: any such character, and the ones that are no digit.
+  :sym-ncs [[] [:sym-ncs :sym-c]]
+  :sym-c [[:sym-nd] [:digit]]
+  :sym-nd [[:sym-start] [:sign] [[:in "#'"]]]
+  :sym-start [[[:range \a \z]] [[:range \A \Z]] [[:in "_*!?.=<>&%$"]]]
   :tag-start [[[:range \a \z]] [[:range \A \Z]] [[:in "*/!.=<>&%$"]] [:sign]]
   :sign [["+"] ["-"]]
 
@@ -144,16 +166,32 @@
   :x [["x"] ["X"]]
   :r [["r"] ["R"]]
 
-  ;; ---- characters (parser.zig parseCharacterAst) ----
+  ;; ---- characters (parser.zig characterOf) ----
+  ;; `\uXXXX` is no surrogate half (D800..DFFF); octal is `\o0`..`\o377`.
   :character [["\\" :char-name]]
   :char-name [[[:range 0 127]]
               ["newline"] ["space"] ["tab"] ["return"] ["backspace"] ["formfeed"]
-              ["u" :hex :hex :hex :hex]]
+              ["u" :hex-not-d :hex :hex :hex] ["u" :hex-d :oct :hex :hex]
+              ["o" :oct] ["o" :oct :oct] ["o" [:range \0 \3] :oct :oct]]
+  :hex-not-d [[:digit] [[:in "abcefABCEF"]]]
+  :hex-d [["d"] ["D"]]
 
-  ;; ---- strings and regexes (lexer.zig readStringAs) ----
-  :string [["\"" :str-body "\""]]
-  :regex [["#\"" :str-body "\""]]
-  :str-body [[] [:str-body [:not-in "\"\\"]] [:str-body "\\" :any]]
+  ;; ---- strings and regexes (lexer.zig readStringAs; a string's escapes:
+  ;; parser.zig unescapeFault, the JVM's LispReader.StringReader) ----
+  ;; A regex body is raw. A string escapes `\b \t \n \f \r \" \\`, `\u` and
+  ;; four hex digits, and one to three octal digits up to `\377`. An octal
+  ;; escape of one or two digits ends at whitespace, a macro character or
+  ;; the closing quote: "/s" is a body that ends in such an escape.
+  :string [["\"" :str-body "\""] ["\"" :str-body/s "\""]]
+  :regex [["#\"" :regex-body "\""]]
+  :regex-body [[] [:regex-body [:not-in "\"\\"]] [:regex-body "\\" :any]]
+  :str-body [[] [:str-body [:not-in "\"\\"]] [:str-body :str-esc]
+             [:str-body/s :str-end] [:str-body/s :str-esc]]
+  :str-body/s [[:str-body "\\" :oct] [:str-body "\\" :oct :oct]
+               [:str-body/s "\\" :oct] [:str-body/s "\\" :oct :oct]]
+  :str-esc [["\\" [:in "btnfr\"\\"]] ["\\u" :hex :hex :hex :hex]
+            ["\\" [:range \0 \3] :oct :oct]]
+  :str-end [[[:in " ,;'@^`~()[]{}%#"]] [[:range 9 13]] [[:range 28 31]]]
   :any [[[:range 0 0x10FFFF]]]
 
   ;; ---- separators ----
