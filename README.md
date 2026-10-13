@@ -47,7 +47,7 @@ for (tree.roots()) |id| switch (tree.node(id).tag) {
 };
 ```
 
-`Options.dialect = .edn` rejects source-only syntax; `Options.read_cond` controls `#?`/`#?@`.
+`Options.dialect = .edn` rejects source-only syntax; `Options.read_cond` controls `#?`/`#?@` (`.preserve` keeps them as tagged nodes), `Options.features` adds reader-conditional features, and `Options.read_eval = .pass` hands `#=form` to the caller as a tagged node instead of failing.
 For large inputs build the tape with `par_tape.build` and parse it with
 `par_parse.parseAllAstPar`; both take an optional pool and are sequential below
 `par_tape.MIN_BYTES` and `par_parse.MIN_TOKENS`.

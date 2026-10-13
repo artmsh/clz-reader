@@ -73,12 +73,23 @@ pub const ParseError = error{
 pub const Dialect = enum { source, edn };
 
 /// Whether `#?(...)`/`#?@(...)` reader-conditional forms are read (`.allow`,
-/// default) or rejected outright (`.reject`).
-pub const ReadCond = enum { allow, reject };
+/// default), rejected outright (`.reject`), or kept unresolved (`.preserve`):
+/// a `.tagged_literal` node whose tag is the symbol `?` or `?@` and whose
+/// value is the list of everything between the parentheses.
+pub const ReadCond = enum { allow, reject, preserve };
+
+/// What `#=form` is: an error (`.reject`, default), or a `.tagged_literal`
+/// node with the tag symbol `=` for the caller to evaluate (`.pass`). The
+/// lexer reads `#=name` as one token, so there the value is the symbol `name`.
+pub const ReadEval = enum { reject, pass };
 
 pub const Options = struct {
     dialect: Dialect = .source,
     read_cond: ReadCond = .allow,
+    read_eval: ReadEval = .reject,
+    /// Reader-conditional features active besides the built-in ones, without
+    /// the leading `:`. Borrowed for the parser's lifetime.
+    features: []const []const u8 = &.{},
     /// AST atom payloads (symbols, keywords, unescape-free strings, regexes,
     /// big numbers) alias the source instead of being copied. Only for a
     /// caller that lowers the AST while the source is alive and keeps no AST
@@ -174,6 +185,9 @@ pub const Parser = struct {
     opts: Options,
     /// `parseFormAstOpt` frames currently on the stack (see `Options.max_depth`).
     depth: u32 = 0,
+    /// Where `parseReaderCondSplice` puts the one node it answers under
+    /// `ReadCond.preserve`; valid until its next call.
+    preserved: [1]ast.NodeId = undefined,
 
     /// Build the token tape (stage 1) in `allocator` and position on its first
     /// token. The parser owns the tape; `deinit` frees it. One allocator for
@@ -507,6 +521,8 @@ pub const Parser = struct {
             .hash_cond => self.parseReaderCond(),
             .hash_cond_splice => if (self.opts.read_cond == .reject or self.opts.dialect == .edn)
                 self.failMsg("Conditional read not allowed")
+            else if (self.opts.read_cond == .preserve)
+                @as(?ast.NodeId, try self.parsePreservedCond("?@"))
             else
                 self.fail(error.UnexpectedToken),
             .hash_discard => blk: {
@@ -548,7 +564,7 @@ pub const Parser = struct {
             if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
             if (self.current.tag != .keyword) return self.fail(error.UnexpectedToken);
             const kw = self.bump();
-            const is_match = !picked and isActiveFeature(kw.token.lexeme);
+            const is_match = !picked and self.featureActive(kw.token.lexeme);
             if (self.current.tag == .rparen or self.current.tag == .eof) return self.fail(error.UnexpectedToken);
             const form_opt = try self.parseFormAstOpt();
             if (is_match) {
@@ -560,12 +576,35 @@ pub const Parser = struct {
         return winner;
     }
 
+    fn featureActive(self: *const Parser, keyword_name: []const u8) bool {
+        if (isActiveFeature(keyword_name)) return true;
+        for (self.opts.features) |feature| if (std.mem.eql(u8, feature, keyword_name)) return true;
+        return false;
+    }
+
+    /// `#?(...)` or `#?@(...)` kept as written (`ReadCond.preserve`): a
+    /// `.tagged_literal` of the symbol `tag` and the list of the forms inside.
+    /// Precondition: the current token is the `#?` / `#?@`.
+    fn parsePreservedCond(self: *Parser, tag: []const u8) ParseError!ast.NodeId {
+        const tok = self.bump();
+        const tag_node = self.tree.appendSymbol(try self.atom(tag), tok.span) catch return error.OutOfMemory;
+        if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
+        const body = try self.parseListAst();
+        const children = [_]ast.NodeId{ tag_node, body };
+        return self.tree.appendChildren(.tagged_literal, &children, self.spanFromTokenToNode(tok.span, body)) catch return error.OutOfMemory;
+    }
+
     /// Read `#?@(:kw coll ...)`. Returns the winning branch's child NodeIds
     /// (slice view into parser's AST child_ids table — do not hold across
     /// further parse calls that mutate the tree). Empty slice if no branch
-    /// matched. Winning branch MUST be a list or vector.
+    /// matched. Winning branch MUST be a list or vector. Under
+    /// `ReadCond.preserve` it is the one preserved node instead.
     pub fn parseReaderCondSplice(self: *Parser) ParseError![]const ast.NodeId {
         if (self.opts.read_cond == .reject or self.opts.dialect == .edn) return self.failMsg("Conditional read not allowed");
+        if (self.opts.read_cond == .preserve) {
+            self.preserved[0] = try self.parsePreservedCond("?@");
+            return &self.preserved;
+        }
         _ = self.bump(); // consume .hash_cond_splice
         if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
         _ = self.bump(); // consume '('
@@ -582,6 +621,7 @@ pub const Parser = struct {
     /// Read `#?(:kw form ...)`. Returns the winning form's NodeId or null.
     fn parseReaderCond(self: *Parser) ParseError!?ast.NodeId {
         if (self.opts.read_cond == .reject or self.opts.dialect == .edn) return self.failMsg("Conditional read not allowed");
+        if (self.opts.read_cond == .preserve) return try self.parsePreservedCond("?");
         _ = self.bump(); // consume .hash_cond
         if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
         _ = self.bump(); // consume '('
@@ -775,7 +815,18 @@ pub const Parser = struct {
 
     fn parseTaggedLiteralAst(self: *Parser) ParseError!ast.NodeId {
         // `#=` is the JVM's read-eval dispatch; the lexer reads it as a tag.
-        if (std.mem.startsWith(u8, self.tape.lexeme(self.pos), "#=")) return self.failMsg("#= not supported");
+        if (std.mem.startsWith(u8, self.tape.lexeme(self.pos), "#=")) {
+            if (self.opts.read_eval == .reject or self.opts.dialect == .edn) return self.failMsg("#= not supported");
+            const eval_tok = self.bump();
+            const eval_tag = self.tree.appendSymbol(try self.atom("="), eval_tok.span) catch return error.OutOfMemory;
+            const glued = eval_tok.token.lexeme[2..];
+            const form = if (glued.len > 0)
+                self.tree.appendSymbol(try self.atom(glued), eval_tok.span) catch return error.OutOfMemory
+            else
+                try self.parseFormAst();
+            const pair = [_]ast.NodeId{ eval_tag, form };
+            return self.tree.appendChildren(.tagged_literal, &pair, self.spanFromTokenToNode(eval_tok.span, form)) catch return error.OutOfMemory;
+        }
         const tok = self.bump(); // consume `#<tag>` (lexeme includes leading '#')
         const tag_name = tok.token.lexeme[1..]; // strip '#'
         const tag_node = self.tree.appendSymbol(try self.atom(tag_name), tok.span) catch return error.OutOfMemory;

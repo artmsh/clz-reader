@@ -254,3 +254,82 @@ test "reader-cond splice error: EOF inside" {
     defer p.deinit();
     try testing.expectError(error.UnexpectedToken, p.parseFormAst());
 }
+
+test "reader-cond: a caller's feature is active beside the built-in ones" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "[#?(:foo 1 :clj 2) #?(:clj 3 :foo 4) #?@(:foo [5 6]) #?(:bar 7)]", .{ .features = &.{"foo"} });
+    defer p.deinit();
+    const items = p.tree.children(try p.parseFormAst());
+    try testing.expectEqual(@as(usize, 4), items.len);
+    try testing.expectEqual(@as(i64, 1), p.tree.integerValue(items[0]));
+    try testing.expectEqual(@as(i64, 3), p.tree.integerValue(items[1]));
+    try testing.expectEqual(@as(i64, 5), p.tree.integerValue(items[2]));
+    try testing.expectEqual(@as(i64, 6), p.tree.integerValue(items[3]));
+}
+
+test "reader-cond preserve: a conditional stays a tagged node of its whole body" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "[1 #?@(:clj [2 3]) #?(:cljs 4 :default [#?(:clj 5)])]", .{ .read_cond = .preserve });
+    defer p.deinit();
+    const items = p.tree.children(try p.parseFormAst());
+    try testing.expectEqual(@as(usize, 3), items.len);
+
+    try testing.expectEqual(ast.NodeTag.tagged_literal, p.tree.node(items[1]).tag);
+    const splice = p.tree.children(items[1]);
+    try testing.expectEqualStrings("?@", p.tree.symbolName(splice[0]));
+    try testing.expectEqual(ast.NodeTag.list, p.tree.node(splice[1]).tag);
+    try testing.expectEqual(@as(usize, 2), p.tree.children(splice[1]).len);
+
+    const plain = p.tree.children(items[2]);
+    try testing.expectEqualStrings("?", p.tree.symbolName(plain[0]));
+    const body = p.tree.children(plain[1]);
+    try testing.expectEqual(@as(usize, 4), body.len);
+    // The nested conditional is preserved too.
+    const nested = p.tree.children(body[3]);
+    try testing.expectEqual(@as(usize, 1), nested.len);
+    try testing.expectEqual(ast.NodeTag.tagged_literal, p.tree.node(nested[0]).tag);
+}
+
+test "reader-cond preserve: a splice alone is one top-level form" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "#?@(:clj [2 3]) 7", .{ .read_cond = .preserve });
+    defer p.deinit();
+    var tree = try p.parseAllAst();
+    defer tree.deinit();
+    try testing.expectEqual(@as(usize, 2), tree.roots().len);
+    try testing.expectEqualStrings("?@", tree.symbolName(tree.children(tree.roots()[0])[0]));
+    try testing.expectEqual(@as(i64, 7), tree.integerValue(tree.roots()[1]));
+}
+
+test "read-eval: rejected unless the caller asks for it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "#=(+ 1 2)", .{});
+    defer p.deinit();
+    try testing.expectError(error.UnexpectedToken, p.parseFormAst());
+    try testing.expectEqualStrings("#= not supported", p.diag.?.msg.?);
+
+    var edn = try Parser.init(arena.allocator(), "#=(+ 1 2)", .{ .dialect = .edn, .read_eval = .pass });
+    defer edn.deinit();
+    try testing.expectError(error.UnexpectedToken, edn.parseFormAst());
+}
+
+test "read-eval: passed on as a tagged node of the form that follows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "[#=(+ 1 2) #= (f) #=java.lang.String 9]", .{ .read_eval = .pass });
+    defer p.deinit();
+    const items = p.tree.children(try p.parseFormAst());
+    try testing.expectEqual(@as(usize, 4), items.len);
+    for (items[0..3]) |item| {
+        try testing.expectEqual(ast.NodeTag.tagged_literal, p.tree.node(item).tag);
+        try testing.expectEqualStrings("=", p.tree.symbolName(p.tree.children(item)[0]));
+    }
+    try testing.expectEqual(@as(usize, 3), p.tree.children(p.tree.children(items[0])[1]).len);
+    try testing.expectEqual(@as(usize, 1), p.tree.children(p.tree.children(items[1])[1]).len);
+    try testing.expectEqualStrings("java.lang.String", p.tree.symbolName(p.tree.children(items[2])[1]));
+    try testing.expectEqual(@as(i64, 9), p.tree.integerValue(items[3]));
+}
