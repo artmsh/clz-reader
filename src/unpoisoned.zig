@@ -11,7 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
-const POISON = builtin.mode == .Debug;
+const POISON = builtin.mode == .debug;
 
 /// `allocator.alloc(T, n)` without the poisoning memset outside Debug. For
 /// buffers written before they are read. O(1) outside Debug.
@@ -38,7 +38,7 @@ pub fn free(allocator: Allocator, comptime T: type, slice: []const T) void {
 pub fn reserve(allocator: Allocator, comptime T: type, list: *std.ArrayListUnmanaged(T), n: usize) Allocator.Error!void {
     std.debug.assert(list.capacity == 0);
     const buf = try alloc(allocator, T, n);
-    list.* = .{ .items = buf[0..0], .capacity = buf.len };
+    list.* = .{ .items = buf[0..0], .capacity = buf.len, .pointer_stability = .{} };
 }
 
 /// `list.deinit(allocator)` through `free`.

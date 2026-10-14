@@ -12,7 +12,7 @@ pub fn sleepNs(ns: u64) void {
 
 /// The variable's value, owned by the caller. Needs libc.
 pub fn getenvOwned(allocator: std.mem.Allocator, key: []const u8) (std.mem.Allocator.Error || error{EnvironmentVariableNotFound})![]u8 {
-    const key_z = try allocator.dupeZ(u8, key);
+    const key_z = try allocator.dupeSentinel(u8, key, 0);
     defer allocator.free(key_z);
     const value_z = std.c.getenv(key_z.ptr) orelse return error.EnvironmentVariableNotFound;
     return try allocator.dupe(u8, std.mem.span(value_z));

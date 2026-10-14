@@ -5,6 +5,7 @@ const tape = reader.tape;
 const Lexer = reader.lexer.Lexer;
 const Parser = reader.parser.Parser;
 const corpus_lib = @import("corpus_lib.zig");
+const alloc_lib = @import("alloc_lib.zig");
 
 const EDGE_CASES = [_][]const u8{
     "",
@@ -299,8 +300,8 @@ fn buildAndFreeTape(a: std.mem.Allocator, src: []const u8) !void {
 test "tape: build survives every allocation failure point" {
     // Token-dense (forces >1 TokenBuf.grow: cap starts at len/4+1) with a
     // leading comment, a string, and newlines mixed in.
-    const src = "; leading comment\n" ++ "\"a string\"\n" ++ ("()" ** 100);
-    try testing.checkAllAllocationFailures(testing.allocator, buildAndFreeTape, .{src});
+    const src = "; leading comment\n" ++ "\"a string\"\n" ++ (corpus_lib.strTimes("()", 100));
+    try alloc_lib.checkAllAllocationFailures(buildAndFreeTape, .{src});
 }
 
 test "tape: line cursor matches naive reference at every offset" {

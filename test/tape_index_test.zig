@@ -8,6 +8,7 @@ const os = @import("os_lib.zig");
 const tape = reader.tape;
 const ti = reader.tape_index;
 const corpus_lib = @import("corpus_lib.zig");
+const alloc_lib = @import("alloc_lib.zig");
 const qb = @import("quote_blocks_lib.zig");
 
 const SSSE3 = ti.Classifier.ssse3;
@@ -282,7 +283,7 @@ test "index: (f) quote-only block regimes, prefixes and suffixes (clz#470)" {
 }
 
 test "index: hard token at EOF" {
-    const CASES = [_][]const u8{ "-1", "#\"x", "1.5", "##Inf", "\\", "a -1", "x" ** 63 ++ "-1" };
+    const CASES = [_][]const u8{ "-1", "#\"x", "1.5", "##Inf", "\\", "a -1", corpus_lib.strTimes("x", 63) ++ "-1" };
     inline for (CLASSIFIERS) |C| {
         for (CASES) |src| try check(C, testing.allocator, src);
     }
@@ -290,8 +291,8 @@ test "index: hard token at EOF" {
 
 test "index: fallback resume skips blocks, newlines kept" {
     const CASES = [_][]const u8{
-        "-1 " ++ "\"" ++ ("ab\n" ** 60) ++ "\" z",
-        "#_" ++ (";c\n" ** 50) ++ "x",
+        "-1 " ++ "\"" ++ corpus_lib.strTimes("ab\n", 60) ++ "\" z",
+        "#_" ++ corpus_lib.strTimes(";c\n", 50) ++ "x",
     };
     inline for (CLASSIFIERS) |C| {
         for (CASES) |src| try check(C, testing.allocator, src);
@@ -299,14 +300,14 @@ test "index: fallback resume skips blocks, newlines kept" {
 }
 
 test "index: keyword prefilter false positives" {
-    const CASES = [_][]const u8{ "nils true? falsey nil true false (nil)", "x" ** 61 ++ " nil" ++ " truex" };
+    const CASES = [_][]const u8{ "nils true? falsey nil true false (nil)", corpus_lib.strTimes("x", 61) ++ " nil" ++ " truex" };
     inline for (CLASSIFIERS) |C| {
         for (CASES) |src| try check(C, testing.allocator, src);
     }
 }
 
 test "index: NUL and non-ASCII" {
-    const CASES = [_][]const u8{ "a\x00b", "\x00" ** 70, "\"\x00\"", "é", "aé b", "(:kλ)", "a" ** 63 ++ "é" ++ "b" };
+    const CASES = [_][]const u8{ "a\x00b", corpus_lib.strTimes("\x00", 70), "\"\x00\"", "é", "aé b", "(:kλ)", corpus_lib.strTimes("a", 63) ++ "é" ++ "b" };
     inline for (CLASSIFIERS) |C| {
         for (CASES) |src| try check(C, testing.allocator, src);
     }
@@ -318,10 +319,10 @@ fn buildAndFree(a: std.mem.Allocator, src: []const u8) !void {
 }
 
 test "index: survives every allocation failure point" {
-    try testing.checkAllAllocationFailures(testing.allocator, buildAndFree, .{"(defn f [x] \"s\" ;c\n -1 #\"r\" nil)"});
+    try alloc_lib.checkAllAllocationFailures(buildAndFree, .{"(defn f [x] \"s\" ;c\n -1 #\"r\" nil)"});
     // Token- and newline-dense: forces both column regrows past the initial
     // capacity.
-    try testing.checkAllAllocationFailures(testing.allocator, buildAndFree, .{("()" ** 100) ++ ("\n" ** 100) ++ "-1 x"});
+    try alloc_lib.checkAllAllocationFailures(buildAndFree, .{corpus_lib.strTimes("()", 100) ++ corpus_lib.strTimes("\n", 100) ++ "-1 x"});
 }
 
 /// Per-byte definition of every plane (spec §1); 0x00 is in no class.
@@ -355,7 +356,7 @@ test "index: classifier planes match per-byte class definitions" {
             for (0..64) |lane_i| {
                 if (!runs(C)) continue;
                 const lane: u6 = @intCast(lane_i);
-                var block = [_]u8{0} ** 64;
+                var block = @as([64]u8, @splat(0));
                 block[lane] = c;
                 const p = C.classify(&block);
                 expectPlanes(p, lane, c) catch |e| {
@@ -363,8 +364,8 @@ test "index: classifier planes match per-byte class definitions" {
                     return e;
                 };
                 // Only `lane` may be set: 0x00 is in no class.
-                inline for (@typeInfo(ti.Planes).@"struct".fields) |f| {
-                    try testing.expectEqual(@as(u64, 0), @field(p, f.name) & ~(@as(u64, 1) << lane));
+                inline for (@typeInfo(ti.Planes).@"struct".field_names) |name| {
+                    try testing.expectEqual(@as(u64, 0), @field(p, name) & ~(@as(u64, 1) << lane));
                 }
             }
         }
@@ -401,7 +402,7 @@ test "index: neon planes equal portable planes for every byte at every lane" {
     var b: usize = 0;
     while (b < 256) : (b += 1) {
         for (0..64) |lane| {
-            var block = [_]u8{'a'} ** 64;
+            var block = @as([64]u8, @splat('a'));
             block[lane] = @intCast(b);
             const p = ti.Classifier.portable.classify(&block);
             const n = ti.Classifier.neon.classify(&block);
@@ -495,7 +496,7 @@ test "index: ssse3 planes equal portable planes for every byte at every lane" {
         var b: usize = 0;
         while (b < 256) : (b += 1) {
             for (0..64) |lane| {
-                var block = [_]u8{fill} ** 64;
+                var block = @as([64]u8, @splat(fill));
                 block[lane] = @intCast(b);
                 const p = ti.Classifier.portable.classify(&block);
                 const n = SSSE3.classify(&block);

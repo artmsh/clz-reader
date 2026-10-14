@@ -242,12 +242,12 @@ fn sequential(allocator: Allocator, scratch: Allocator, t: Tape, opts: parser_mo
 /// Payload tables by `Ast` field name (every `PayloadTable` but `.none`; the
 /// names match the `Ast` fields).
 const TABLE_FIELDS = blk: {
-    const fields = @typeInfo(PayloadTable).@"enum".fields;
+    const fields = @typeInfo(PayloadTable).@"enum".field_names;
     var names: [fields.len - 1][]const u8 = undefined;
     var k: usize = 0;
-    for (fields) |f| {
-        if (std.mem.eql(u8, f.name, "none")) continue;
-        names[k] = f.name;
+    for (fields) |name| {
+        if (std.mem.eql(u8, name, "none")) continue;
+        names[k] = name;
         k += 1;
     }
     break :blk names;
@@ -255,7 +255,7 @@ const TABLE_FIELDS = blk: {
 const N_TABLES = TABLE_FIELDS.len;
 comptime {
     // `Sizes.tables` is indexed by `@intFromEnum(PayloadTable)`: `.none` must be last.
-    std.debug.assert(@intFromEnum(PayloadTable.none) == N_TABLES);
+    std.debug.assert(@backingInt(PayloadTable.none) == N_TABLES);
 }
 
 const Sizes = struct {
@@ -273,7 +273,7 @@ fn sizesOf(tree: *const ast.Ast) Sizes {
         .child_ids = @intCast(tree.child_ids.items.len),
     };
     inline for (TABLE_FIELDS) |name| {
-        s.tables[@intFromEnum(@field(PayloadTable, name))] = @intCast(@field(tree, name).items.len);
+        s.tables[@backingInt(@field(PayloadTable, name))] = @intCast(@field(tree, name).items.len);
     }
     return s;
 }
@@ -320,7 +320,7 @@ const ChunkJob = struct {
 
 fn tagCount(counts: []const u32, comptime tags: []const TokenTag) u32 {
     var s: u32 = 0;
-    inline for (tags) |tg| s += counts[@intFromEnum(tg)];
+    inline for (tags) |tg| s += counts[@backingInt(tg)];
     return s;
 }
 
@@ -329,7 +329,7 @@ fn tagCount(counts: []const u32, comptime tags: []const TokenTag) u32 {
 const ATOM_TAGS = [_]TokenTag{ .symbol, .keyword, .auto_keyword, .string, .regex, .tagged_literal, .namespaced_map, .integer, .float };
 const IS_ATOM = blk: {
     var lut: [std.enums.values(TokenTag).len]bool = @splat(false);
-    for (ATOM_TAGS) |tg| lut[@intFromEnum(tg)] = true;
+    for (ATOM_TAGS) |tg| lut[@backingInt(tg)] = true;
     break :blk lut;
 };
 
@@ -370,7 +370,7 @@ fn Elem(comptime name: []const u8) type {
 }
 
 fn setTable(pl: *Plan, comptime name: []const u8, n: u32) void {
-    pl.tables[@intFromEnum(@field(PayloadTable, name))] = n;
+    pl.tables[@backingInt(@field(PayloadTable, name))] = n;
 }
 
 /// Runs on a worker thread (or the caller). Writes only `states[ci]`; reads
@@ -396,7 +396,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     var max_keys: usize = 0;
     for (c.lo..c.hi) |i| {
         const tag = t.tags[i];
-        counts[@intFromEnum(tag)] += 1;
+        counts[@backingInt(tag)] += 1;
         if (tag == .lbrace or tag == .hash_set) {
             max_keys = @max(max_keys, job.pairs[i] - i - 1);
         } else if (tag == .hash_fn) {
@@ -408,7 +408,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
                 open = null;
             }
         }
-        if (!IS_ATOM[@intFromEnum(tag)]) continue;
+        if (!IS_ATOM[@backingInt(tag)]) continue;
         const lx = t.source[t.starts[i]..t.ends[i]];
         atom_bytes += lx.len;
         switch (tag) {
@@ -425,7 +425,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
             else => {},
         }
     }
-    const fns: u64 = counts[@intFromEnum(TokenTag.hash_fn)];
+    const fns: u64 = counts[@backingInt(TokenTag.hash_fn)];
     const toks: u64 = c.hi - c.lo;
 
     // Nodes: one per token, plus what has no token of its own. A `#(` adds
@@ -435,11 +435,11 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     // symbol and the literal. `(Object.)`'s extra symbol takes the node its
     // `)` leaves unused.
     var pl: Plan = .{
-        .cap = narrow(toks + 1 + params + 4 * fns + counts[@intFromEnum(TokenTag.tagged_literal)], &fits),
+        .cap = narrow(toks + 1 + params + 4 * fns + counts[@backingInt(TokenTag.tagged_literal)], &fits),
         // A `#(` owns a name per parameter and one for its rest parameter.
         .owned = narrow(@as(u64, tagCount(&counts, &ATOM_TAGS)) + params + fns, &fits),
         // A top-level `#?@` splices any number of roots, at most one per token.
-        .roots = narrow(@as(u64, c.items) + 16 + if (counts[@intFromEnum(TokenTag.hash_cond_splice)] > 0) toks else 0, &fits),
+        .roots = narrow(@as(u64, c.items) + 16 + if (counts[@backingInt(TokenTag.hash_cond_splice)] > 0) toks else 0, &fits),
     };
     // `#()` adds `fn*`, `&`, the rest parameter and its `%N` parameters.
     const symbols = narrow(@as(u64, tagCount(&counts, &.{ .symbol, .tagged_literal, .namespaced_map })) + params + 3 * fns + shims, &fits);
@@ -448,12 +448,12 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
         job.states[ci] = .{ .plan = .{ .fits = false }, .slab = &.{}, .out = undefined, .ok = false, .base = .{} };
         return;
     }
-    setTable(&pl, "integers", counts[@intFromEnum(TokenTag.integer)]);
-    setTable(&pl, "floats", counts[@intFromEnum(TokenTag.float)]);
-    setTable(&pl, "characters", counts[@intFromEnum(TokenTag.character)]);
+    setTable(&pl, "integers", counts[@backingInt(TokenTag.integer)]);
+    setTable(&pl, "floats", counts[@backingInt(TokenTag.float)]);
+    setTable(&pl, "characters", counts[@backingInt(TokenTag.character)]);
     setTable(&pl, "booleans", tagCount(&counts, &.{ .kw_true, .kw_false }));
-    setTable(&pl, "strings", counts[@intFromEnum(TokenTag.string)]);
-    setTable(&pl, "regexes", counts[@intFromEnum(TokenTag.regex)]);
+    setTable(&pl, "strings", counts[@backingInt(TokenTag.string)]);
+    setTable(&pl, "regexes", counts[@backingInt(TokenTag.regex)]);
     setTable(&pl, "ratios", ratios);
     setTable(&pl, "big_ints", ratios + bigs);
     setTable(&pl, "big_decimals", big_decimals);
@@ -464,7 +464,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     // `params` <= `pl.cap`, a u32 here.
     var bytes: usize = CHUNK_SLACK + atom_bytes + PARAM_BYTES * @as(usize, @intCast(params + fns));
     bytes += reservation(ast.Node, pl.cap) + 2 * reservation(ast.NodeId, pl.cap);
-    inline for (TABLE_FIELDS) |name| bytes += reservation(Elem(name), pl.tables[@intFromEnum(@field(PayloadTable, name))]);
+    inline for (TABLE_FIELDS) |name| bytes += reservation(Elem(name), pl.tables[@backingInt(@field(PayloadTable, name))]);
     bytes += reservation([]const u8, pl.owned) + reservation(ast.NodeId, pl.roots);
     bytes += dup_keys.scratchBytes(max_keys) + dup_keys.SCRATCH_ALIGN - 1;
     pl.slab = std.mem.alignForward(usize, bytes, 16);
@@ -492,7 +492,7 @@ fn parseChunk(job: *ChunkJob, ci: u32) void {
     var p = Parser.initRange(a, job.t, opts, c.lo, pl.cap) catch return;
     const tr = &p.tree;
     inline for (TABLE_FIELDS) |name| {
-        if (!reserve(a, tr, name, pl.tables[@intFromEnum(@field(PayloadTable, name))])) return;
+        if (!reserve(a, tr, name, pl.tables[@backingInt(@field(PayloadTable, name))])) return;
     }
     if (!reserve(a, tr, "owned", pl.owned)) return;
     if (!reserve(a, tr, "root_ids", pl.roots)) return;
@@ -520,16 +520,16 @@ fn mergeChunk(job: *MergeJob, ci: u32) void {
     for (s.nodes.items, d.nodes.items[nb..][0..s.nodes.items.len]) |nd, *out| {
         out.* = nd;
         const pt = ast.payloadTable(nd.tag);
-        if (pt != .none) out.payload = nd.payload + b.tables[@intFromEnum(pt)];
+        if (pt != .none) out.payload = nd.payload + b.tables[@backingInt(pt)];
     }
     for (s.root_ids.items, d.root_ids.items[b.roots..][0..s.root_ids.items.len]) |r, *out| out.* = r + nb;
     for (s.child_ids.items, d.child_ids.items[b.child_ids..][0..s.child_ids.items.len]) |r, *out| out.* = r + nb;
-    const rb = b.tables[@intFromEnum(PayloadTable.ranges)];
+    const rb = b.tables[@backingInt(PayloadTable.ranges)];
     for (s.ranges.items, d.ranges.items[rb..][0..s.ranges.items.len]) |r, *out| out.* = .{ .start = r.start + b.child_ids, .len = r.len };
     inline for (TABLE_FIELDS) |name| {
         if (comptime std.mem.eql(u8, name, "ranges")) continue;
         const src_items = @field(s, name).items;
-        const tb = b.tables[@intFromEnum(@field(PayloadTable, name))];
+        const tb = b.tables[@backingInt(@field(PayloadTable, name))];
         @memcpy(@field(d, name).items[tb..][0..src_items.len], src_items);
     }
 }
@@ -543,7 +543,7 @@ fn allocFinals(allocator: Allocator, tree: *ast.Ast, acc: Sizes) Allocator.Error
     try allocExact(allocator, tree, "root_ids", acc.roots);
     try allocExact(allocator, tree, "child_ids", acc.child_ids);
     inline for (TABLE_FIELDS) |name| {
-        try allocExact(allocator, tree, name, acc.tables[@intFromEnum(@field(PayloadTable, name))]);
+        try allocExact(allocator, tree, name, acc.tables[@backingInt(@field(PayloadTable, name))]);
     }
     try unpoisoned.reserve(allocator, []const u8, &tree.owned, 1);
 }

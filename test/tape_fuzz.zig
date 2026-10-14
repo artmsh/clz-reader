@@ -39,9 +39,9 @@ const SMALL: pt.Tuning = .{ .min_bytes = 0, .min_range = 64, .ranges = 0xFFFF, .
 const EVERY: pt.Tuning = .{ .min_bytes = 0, .min_range = 1, .ranges = 0xFFFF, .prefer_paren = false };
 
 const PLANE_NAMES = blk: {
-    const fields = @typeInfo(ti.Planes).@"struct".fields;
+    const fields = @typeInfo(ti.Planes).@"struct".field_names;
     var names: [fields.len][]const u8 = undefined;
-    for (fields, 0..) |f, i| names[i] = f.name;
+    for (fields, 0..) |name, i| names[i] = name;
     break :blk names;
 };
 
@@ -101,7 +101,7 @@ const Fuzzer = struct {
             return;
         }
         try self.checkOne(ti.Classifier.portable, a, want, src);
-        if (builtin.cpu.arch == .aarch64) try self.checkOne(ti.Classifier.neon, a, want, src);
+        if (builtin.target.cpu.arch == .aarch64) try self.checkOne(ti.Classifier.neon, a, want, src);
         if (ti.Classifier.ssse3 != void and ti.hasSsse3()) try self.checkOne(ti.Classifier.ssse3, a, want, src);
     }
 
@@ -252,7 +252,7 @@ pub fn main(init: std.process.Init) !void {
     var f: Fuzzer = .{ .arena = .init(gpa), .rng = prng.random(), .pool = pool, .fault = fault };
     defer f.arena.deinit();
     var buf: [4096]u8 = undefined;
-    std.debug.print("fuzz-tape: seed 0x{x}, {d} cases, mode {t}, arch {t}{s}{s}\n", .{ seed, cases, builtin.mode, builtin.cpu.arch, if (fault != null) ", fault: drop plane " else "", if (fault) |i| PLANE_NAMES[i] else "" });
+    std.debug.print("fuzz-tape: seed 0x{x}, {d} cases, mode {t}, arch {t}{s}{s}\n", .{ seed, cases, builtin.mode, builtin.target.cpu.arch, if (fault != null) ", fault: drop plane " else "", if (fault) |i| PLANE_NAMES[i] else "" });
     while (f.st.cases < cases) {
         f.case(&buf) catch |err| switch (err) {
             error.Mismatch => {

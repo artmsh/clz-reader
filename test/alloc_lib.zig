@@ -101,3 +101,12 @@ pub const LifoCheck = struct {
         self.child.rawFree(m, al, ra);
     }
 };
+
+/// `std.testing.checkAllAllocationFailures` over `std.testing.allocator` with
+/// every resize and remap refused. Zig 0.17's testing allocator resizes in
+/// place only on some runs, so a `realloc` costs an allocation on one run and
+/// not the next, which the check reports as `NondeterministicMemoryUsage`.
+pub fn checkAllAllocationFailures(comptime test_fn: anytype, extra_args: anytype) !void {
+    var no_remap = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    return std.testing.checkAllAllocationFailures(no_remap.allocator(), test_fn, extra_args);
+}

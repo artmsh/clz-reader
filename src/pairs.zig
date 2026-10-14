@@ -95,7 +95,7 @@ const N_TAGS = std.enums.values(TokenTag).len;
 
 const tag_class: [N_TAGS]u8 = blk: {
     var lut: [N_TAGS]u8 = @splat(0);
-    for (std.enums.values(TokenTag)) |tg| lut[@intFromEnum(tg)] = switch (tg) {
+    for (std.enums.values(TokenTag)) |tg| lut[@backingInt(tg)] = switch (tg) {
         .lparen, .hash_fn, .lbracket, .lbrace, .hash_set => 1,
         .rparen, .rbracket, .rbrace => 2,
         .err => 4,
@@ -108,7 +108,7 @@ const tag_class: [N_TAGS]u8 = blk: {
 const expect_closer: [N_TAGS]u8 = blk: {
     var lut: [N_TAGS]u8 = @splat(0xFF);
     for (std.enums.values(TokenTag)) |tg| {
-        if (closerFor(tg)) |c| lut[@intFromEnum(tg)] = @intFromEnum(c);
+        if (closerFor(tg)) |c| lut[@backingInt(tg)] = @backingInt(c);
     }
     break :blk lut;
 };
@@ -128,7 +128,7 @@ fn pairRange(job: *PairJob, ri: u32) void {
     var i = r.lo;
     while (i < r.hi) : (i += 1) {
         const tag = tags[i];
-        const cl = tag_class[@intFromEnum(tag)];
+        const cl = tag_class[@backingInt(tag)];
         cls_or |= cl;
         if (cl == 1) {
             stack[sp] = i;
@@ -140,7 +140,7 @@ fn pairRange(job: *PairJob, ri: u32) void {
             } else {
                 sp -= 1;
                 const top = stack[sp];
-                bad = bad or expect_closer[@intFromEnum(tags[top])] != @intFromEnum(tag);
+                bad = bad or expect_closer[@backingInt(tags[top])] != @backingInt(tag);
                 pairs[top] = i;
             }
         }
@@ -160,7 +160,7 @@ fn stitch(allocator: Allocator, tags: []const TokenTag, pairs: []u32, ranges: []
         if (r.bad) return false;
         for (r.unc) |c| {
             const top = st.pop() orelse return false;
-            if (expect_closer[@intFromEnum(tags[top])] != @intFromEnum(tags[c])) return false;
+            if (expect_closer[@backingInt(tags[top])] != @backingInt(tags[c])) return false;
             pairs[top] = c;
         }
         try st.appendSlice(allocator, r.open);

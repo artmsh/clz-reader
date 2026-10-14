@@ -55,15 +55,15 @@ pub fn build(b: *std.Build) void {
     const fuzz_mod = b.createModule(.{
         .root_source_file = b.path("test/tape_fuzz.zig"),
         .target = target,
-        .optimize = .ReleaseSafe,
+        .optimize = .safe,
     });
     fuzz_mod.addImport("clz_reader", b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .optimize = .ReleaseSafe,
+        .optimize = .safe,
     }));
     const fuzz_exe = b.addExecutable(.{ .name = "fuzz-tape", .root_module = fuzz_mod });
     const fuzz_run = b.addRunArtifact(fuzz_exe);
-    if (b.args) |args| fuzz_run.addArgs(args);
+    fuzz_run.addPassthruArgs();
     b.step("fuzz-tape", "Differential stage-1 fuzzer vs Tape.buildScalar (ReleaseSafe)").dependOn(&fuzz_run.step);
 }

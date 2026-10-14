@@ -38,7 +38,7 @@ const TokenTag = lexer.TokenTag;
 const Tape = tape.Tape;
 
 comptime {
-    if (builtin.cpu.arch.endian() != .little) {
+    if (builtin.target.cpu.arch.endian() != .little) {
         @compileError("tape_index: @bitCast(@Vector(64,bool)) and plane order assume bit i = byte i (little-endian)");
     }
 }
@@ -139,7 +139,7 @@ pub const Classifier = struct {
     /// 20 table instructions, 8 half shuffles and 3 x 4 delta swaps, about
     /// half the vector work of one `cmtst`+weights+`addp` reduction per
     /// plane (clz#471).
-    pub const neon = if (builtin.cpu.arch == .aarch64) struct {
+    pub const neon = if (builtin.target.cpu.arch == .aarch64) struct {
         pub inline fn classify(block: *const [BLOCK]u8) Planes {
             const v: [4]V16 = @bitCast(block.*);
             // x[j]: row j of table A in lanes 0..7, of table B in 8..15.
@@ -290,14 +290,14 @@ pub const Classifier = struct {
             const v: [4]V16 = @bitCast(block.*);
             const c: [4][NPLANES]u16 = .{ chunk(v[0]), chunk(v[1]), chunk(v[2]), chunk(v[3]) };
             var p: Planes = undefined;
-            inline for (@typeInfo(Planes).@"struct".fields, 0..) |f, i| {
-                @field(p, f.name) = @as(M, c[0][i]) | @as(M, c[1][i]) << 16 | @as(M, c[2][i]) << 32 | @as(M, c[3][i]) << 48;
+            inline for (@typeInfo(Planes).@"struct".field_names, 0..) |name, i| {
+                @field(p, name) = @as(M, c[0][i]) | @as(M, c[1][i]) << 16 | @as(M, c[2][i]) << 32 | @as(M, c[3][i]) << 48;
             }
             return p;
         }
 
         const V16 = @Vector(16, u8);
-        const NPLANES = @typeInfo(Planes).@"struct".fields.len;
+        const NPLANES = @typeInfo(Planes).@"struct".field_names.len;
 
         /// The plane masks of one chunk, in `Planes` field order.
         inline fn chunk(v: V16) [NPLANES]u16 {
@@ -410,12 +410,12 @@ pub const Classifier = struct {
     /// AVX2 the compiler's own `portable` code is the fastest measured: 20
     /// ns/block on Haswell, against 31 for `ssse3` and 45 for `portable` at
     /// SSE2. A baseline x86_64 build upgrades at run time: see `pick`.
-    pub const native = if (builtin.cpu.arch == .aarch64) neon else if (CT_SSSE3 and !CT_AVX) ssse3 else portable;
+    pub const native = if (builtin.target.cpu.arch == .aarch64) neon else if (CT_SSSE3 and !CT_AVX) ssse3 else portable;
 };
 
-const X86 = builtin.cpu.arch == .x86_64;
-const CT_SSSE3 = X86 and std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3);
-const CT_AVX = X86 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx);
+const X86 = builtin.target.cpu.arch == .x86_64;
+const CT_SSSE3 = X86 and std.Target.x86.featureSetHas(builtin.target.cpu.features, .ssse3);
+const CT_AVX = X86 and std.Target.x86.featureSetHas(builtin.target.cpu.features, .avx);
 const LLVM = builtin.zig_backend == .stage2_llvm;
 /// An x86_64 build without SSSE3: `-Dcpu=baseline` (SSE2), which is what
 /// nix and `dist` ship. Its builds pick `ssse3` at run time when the CPU has it.
@@ -734,7 +734,7 @@ fn isDelim(c: u8) bool {
 }
 
 fn tagByte(t: TokenTag) u8 {
-    return @intFromEnum(t);
+    return @backingInt(t);
 }
 
 /// Tag of a non-hard start, indexed by `(plus1 bit << 8) | first byte`.
@@ -744,7 +744,7 @@ fn tagByte(t: TokenTag) u8 {
 /// entries, so `emit` stores them with no tag-range check.
 const TAG_LUT: [512]TokenTag = blk: {
     @setEvalBranchQuota(10_000);
-    var t = [_]TokenTag{.err} ** 512;
+    var t: [512]TokenTag = @splat(.err);
     for (0..256) |i| {
         const c: u8 = @intCast(i);
         if (lexer.char_class[c] & lexer.SYMBOL_START != 0) t[i] = .symbol;
@@ -781,7 +781,7 @@ comptime {
 /// `READ_PAST`).
 inline fn patchTag(bp: [*]const u8, p: u32, plus1: M) ?TokenTag {
     return switch (bp[p]) {
-        '+', '-' => @enumFromInt(tagByte(.integer) + @as(u8, @intCast((plus1 >> @intCast(p)) & 1))),
+        '+', '-' => @fromBackingInt(@intCast(tagByte(.integer) + @as(u8, @intCast((plus1 >> @intCast(p)) & 1)))),
         '#' => if (bp[p + 1] == '#') .float else .regex,
         else => kwTag(bp, p),
     };

@@ -15,6 +15,18 @@ pub const TESTS = ROOT ++ "test/clojure";
 /// `.clj`/`.cljc` files under `SRC` and `TESTS` together.
 pub const FILES: usize = 94;
 
+/// `s` repeated `n` times, at comptime (Zig 0.17 removed `s ** n`).
+pub fn strTimes(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    const S = struct {
+        const v: [s.len * n]u8 = blk: {
+            var out: [s.len * n]u8 = undefined;
+            for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+            break :blk out;
+        };
+    };
+    return &S.v;
+}
+
 pub fn readFile(a: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(16 << 20));
 }

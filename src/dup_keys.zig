@@ -94,8 +94,9 @@ pub fn firstDuplicate(tree: *const ast.Ast, items: []const ast.NodeId, stride: u
         }
         return null;
     }
-    var on_stack = std.heap.stackFallback(STACK_SORT_BYTES, scratch);
-    const a = on_stack.get();
+    var stack_buf: [STACK_SORT_BYTES / @sizeOf(Entry)]Entry = undefined;
+    var on_stack: std.heap.BufferFirstAllocator = .init(std.mem.asBytes(&stack_buf), scratch);
+    const a = on_stack.allocator();
     const keys = try unpoisoned.alloc(a, Entry, n);
     defer unpoisoned.free(a, Entry, keys);
     for (keys, 0..) |*k, i| k.* = @as(Entry, sketch(tree, items[i * stride])) << 32 | (i * stride);
@@ -157,7 +158,7 @@ fn class(tree: *const ast.Ast, id: ast.NodeId) u8 {
         // `.meta`: `target` skipped it before any call.
         .nil, .boolean, .integer, .character, .string, .ratio, .big_int, .big_decimal, .symbol, .keyword, .auto_keyword, .vector, .map, .set, .quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta, .namespaced_map => false,
     };
-    return if (identity) IDENTITY else @intFromEnum(tag);
+    return if (identity) IDENTITY else @backingInt(tag);
 }
 
 /// A word that equal forms share (`order` `.eq` implies equal sketches),

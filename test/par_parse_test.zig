@@ -133,7 +133,7 @@ fn checkSource(ctx: *Ctx, a: Allocator, name: []const u8, src: []const u8, opts:
         var fb: pp.Fallback = .none;
         const par = pp.parseAllAstParTuned(a, a, t, opts, ctx.pool, tuning, &diag, &fb);
         ctx.runs += 1;
-        ctx.fallbacks[@intFromEnum(fb)] += 1;
+        ctx.fallbacks[@backingInt(fb)] += 1;
         if (fb == .none) {
             ctx.parallel += 1;
             rep.parallel += 1;
@@ -435,8 +435,8 @@ test "par_parse: no leak on the parallel path or any fallback" {
     for (inputs) |src| _ = try checkSource(&ctx, a, src, src, .{});
     reportFallbacks("leak inputs", &ctx);
     for ([_]pp.Fallback{ .none, .err_token, .unbalanced, .one_chunk, .chunk_failed }) |fb| {
-        if (ctx.fallbacks[@intFromEnum(fb)] == 0) std.debug.print("fallback never taken: {s}\n", .{@tagName(fb)});
-        try testing.expect(ctx.fallbacks[@intFromEnum(fb)] > 0);
+        if (ctx.fallbacks[@backingInt(fb)] == 0) std.debug.print("fallback never taken: {s}\n", .{@tagName(fb)});
+        try testing.expect(ctx.fallbacks[@backingInt(fb)] > 0);
     }
     try testing.expectEqual(@as(u64, 0), ctx.mismatches);
 }

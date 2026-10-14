@@ -84,11 +84,11 @@ pub const Coverage = struct {
     regex_quote: u64 = 0,
 
     pub fn add(self: *Coverage, o: Coverage) void {
-        inline for (@typeInfo(Coverage).@"struct".fields) |f| @field(self, f.name) += @field(o, f.name);
+        inline for (@typeInfo(Coverage).@"struct".field_names) |name| @field(self, name) += @field(o, name);
     }
 
     pub fn complete(self: Coverage) bool {
-        inline for (@typeInfo(Coverage).@"struct".fields) |f| if (@field(self, f.name) == 0) return false;
+        inline for (@typeInfo(Coverage).@"struct".field_names) |name| if (@field(self, name) == 0) return false;
         return true;
     }
 };

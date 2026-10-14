@@ -1,6 +1,6 @@
 # clz-reader
 
-A Clojure and EDN reader in Zig 0.16: source text in, an index-based syntax tree out. It is the
+A Clojure and EDN reader in Zig 0.17: source text in, an index-based syntax tree out. It is the
 reader of [clz](https://fg.jo/art/clz), carved out so that it can be built, tested and versioned
 without the interpreter around it. It has no dependency beyond `std` and knows nothing about a
 runtime value model; turning the tree into values is the embedder's job (in clz that is
@@ -69,7 +69,7 @@ module.addImport("clz_reader", b.dependency("clz_reader", .{
 }).module("clz_reader"));
 ```
 
-Optimize mode is per module: pass the consumer's, or a ReleaseSafe program will carry a Debug
+Optimize mode is per module: pass the consumer's, or a `safe` program will carry a `debug`
 reader.
 
 ## Threads

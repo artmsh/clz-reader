@@ -119,7 +119,7 @@ test "tape alloc: sources around the stack and scratch thresholds" {
 }
 
 test "tape alloc: tokens open at EOF and the empty source" {
-    for ([_][]const u8{ "", " ", "a", "(", "\"open", "#\"open", "\\", "; c", "abc\n\"x\ny", ("a " ** 40) ++ "\"open\n" }) |src| {
+    for ([_][]const u8{ "", " ", "a", "(", "\"open", "#\"open", "\\", "; c", "abc\n\"x\ny", corpus_lib.strTimes("a ", 40) ++ "\"open\n" }) |src| {
         try checkExactAll(src);
     }
 }
@@ -147,9 +147,9 @@ test "tape alloc: build survives every allocation failure point, stack and scrat
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.checkAllAllocationFailures(testing.allocator, buildAndFree, .{@as([]const u8, "(a \"s\" #(b) ;c\n 1.5)")});
-    try testing.checkAllAllocationFailures(testing.allocator, buildAndFree, .{@as([]const u8, try repeated(a, "(a #_b)\n", 64 * ti.STACK_SMALL + 100))});
-    try testing.checkAllAllocationFailures(testing.allocator, buildAndFree, .{@as([]const u8, try repeated(a, "(a #_b)\n", 64 * ti.STACK_LARGE + 100))});
+    try alloc_lib.checkAllAllocationFailures(buildAndFree, .{@as([]const u8, "(a \"s\" #(b) ;c\n 1.5)")});
+    try alloc_lib.checkAllAllocationFailures(buildAndFree, .{@as([]const u8, try repeated(a, "(a #_b)\n", 64 * ti.STACK_SMALL + 100))});
+    try alloc_lib.checkAllAllocationFailures(buildAndFree, .{@as([]const u8, try repeated(a, "(a #_b)\n", 64 * ti.STACK_LARGE + 100))});
 }
 
 const CorpusBuf = struct {

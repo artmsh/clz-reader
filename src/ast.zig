@@ -70,7 +70,7 @@ const payload_table_lut: [std.enums.values(NodeTag).len]PayloadTable = blk: {
     var lut: [std.enums.values(NodeTag).len]PayloadTable = undefined;
     for (std.enums.values(NodeTag)) |tag| {
         // No `else`: a new NodeTag must fail to compile until classified.
-        lut[@intFromEnum(tag)] = switch (tag) {
+        lut[@backingInt(tag)] = switch (tag) {
             .nil => .none,
             .boolean => .booleans,
             .integer => .integers,
@@ -92,7 +92,7 @@ const payload_table_lut: [std.enums.values(NodeTag).len]PayloadTable = blk: {
 /// The payload table a node of `tag` indexes with its `payload` field
 /// (`.none` for tags without one). O(1) comptime lookup.
 pub fn payloadTable(tag: NodeTag) PayloadTable {
-    return payload_table_lut[@intFromEnum(tag)];
+    return payload_table_lut[@backingInt(tag)];
 }
 
 pub const Node = struct {

@@ -117,9 +117,9 @@ const adversarial = [_][]const u8{
     "(re-find #\"a\n(b\n(c\" s)\n(d)\n",
     "#\"x\n\n\n\"\n(y)\n",
     // the same with its `#` at bit 63: a hard zone runs past the splits
-    (" " ** 63) ++ "#\"a\n(b\n(c\" s)\n(d)\n",
+    corpus_lib.strTimes(" ", 63) ++ "#\"a\n(b\n(c\" s)\n(d)\n",
     // a range starting at bit 63 with a regex hard zone
-    (" " ** 62) ++ "\n#\"s\n\n\"\n(b)\n",
+    corpus_lib.strTimes(" ", 62) ++ "\n#\"s\n\n\"\n(b)\n",
     // `\` + newline: a character literal (not a split)
     "(a \\\n)\n(b)\n",
     "\\\n(x)\n",
@@ -171,7 +171,7 @@ test "par_tape: adversarial splits inside strings, regexes, chars and hard zones
     // bit 63), at both split densities.
     t.add(try check(a, pool, try repeat(a, &.{ "\"", try repeat(a, &.{"(a)\n"}, 3000), "\"\n(b)\n" }, 1), SMALL));
     t.add(try check(a, pool, try repeat(a, &.{ "#\"", try repeat(a, &.{"x\n"}, 3000), "\"\n(z)\n" }, 1), SMALL));
-    const edge_regex = try repeat(a, &.{ " " ** 63 ++ "#\"", try repeat(a, &.{"x\n"}, 3000), "\"\n(z)\n" }, 1);
+    const edge_regex = try repeat(a, &.{ corpus_lib.strTimes(" ", 63) ++ "#\"", try repeat(a, &.{"x\n"}, 3000), "\"\n(z)\n" }, 1);
     t.add(try check(a, pool, edge_regex, SMALL));
     t.add(try check(a, pool, edge_regex, EVERY));
     // Dense tokens (1 per byte) overflow the speculative slab: redone.
@@ -200,7 +200,7 @@ test "par_tape: after a resumed range, clean splits keep their speculative range
     try testing.expectEqual(@as(u32, 2), r.resumed);
     // And after a regex hard zone (`#` at bit 63) running past two splits:
     // the first resumed range is passed through, the second relexed.
-    const z = try check(testing.allocator, pool, " " ** 63 ++ "#\"s\n\n\"\n(b)\n(c)\n(d)\n", EVERY);
+    const z = try check(testing.allocator, pool, corpus_lib.strTimes(" ", 63) ++ "#\"s\n\n\"\n(b)\n(c)\n(d)\n", EVERY);
     try testing.expectEqual(@as(u32, 1), z.resumed);
     try testing.expectEqual(@as(u32, 1), z.passed);
     try testing.expectEqual(@as(u32, 0), z.redone);
@@ -226,8 +226,8 @@ test "par_tape: transient state goes to the scratch, freed whole; a passed range
         }
     }.f;
     // Same ranges; the second's zone covers one more range whole.
-    const one = try run(pool, " " ** 63 ++ "#\"s\n\"\n(b)\n(c)\n(d)\n");
-    const two = try run(pool, " " ** 63 ++ "#\"s\n\n\"\n(b)\n(c)\n(d)\n");
+    const one = try run(pool, corpus_lib.strTimes(" ", 63) ++ "#\"s\n\"\n(b)\n(c)\n(d)\n");
+    const two = try run(pool, corpus_lib.strTimes(" ", 63) ++ "#\"s\n\n\"\n(b)\n(c)\n(d)\n");
     try testing.expectEqual(one.stats.passed + 1, two.stats.passed);
     try testing.expectEqual(one.stats.resumed, two.stats.resumed);
     // One more range, but no more allocations: passing it lexes nothing.

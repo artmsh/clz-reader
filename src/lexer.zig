@@ -197,7 +197,7 @@ pub const Lexer = struct {
 
     /// Index of the first '"' or '\\' in `src[from..]`, 16 bytes per step.
     fn findQuoteOrBackslash(src: []const u8, from: usize) ?usize {
-        comptime if (builtin.cpu.arch.endian() != .little) {
+        comptime if (builtin.target.cpu.arch.endian() != .little) {
             @compileError("findQuoteOrBackslash: @bitCast(@Vector(N,bool)) assumes lane 0 = LSB (little-endian)");
         };
         const V = @Vector(16, u8);
@@ -316,7 +316,7 @@ pub const SYMBOL_CHAR: u8 = 2;
 /// char: a symbol start, a digit, `#`, or `'`.
 pub const char_class: [256]u8 = blk: {
     @setEvalBranchQuota(10_000);
-    var t = [_]u8{0} ** 256;
+    var t: [256]u8 = @splat(0);
     for (0..256) |i| {
         const c: u8 = @intCast(i);
         const start = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or

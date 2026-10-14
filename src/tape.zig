@@ -192,7 +192,7 @@ pub const Tape = struct {
 /// vector compare yields a bitmask whose set bits are the newlines.
 /// O(n) time; O(lines) space.
 fn scanNewlines(allocator: Allocator, source: []const u8) Allocator.Error![]u32 {
-    comptime if (builtin.cpu.arch.endian() != .little) {
+    comptime if (builtin.target.cpu.arch.endian() != .little) {
         @compileError("scanNewlines: @bitCast(@Vector(N,bool)) assumes lane 0 = LSB (little-endian)");
     };
     const BLOCK = 64;
