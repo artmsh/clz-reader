@@ -1114,3 +1114,55 @@ test "parser syntax: metadata stays wrapped on names and other forms" {
     try testing.expectEqualStrings("dynamic", tree.keywordValue(children[0]));
     try testing.expectEqualStrings("x", tree.symbolName(children[1]));
 }
+
+test "parser syntax: scalar payloads match reader behavior" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "nil true false 42 \"hello\" \\a \\newline \\space \\tab \\return \\backspace \\formfeed \\u0041 2/3 7N 7M 0.0M ##NaN ##Inf ##-Inf #\"a*b\"", .{});
+    const tree = try p.parseAllAst();
+    const roots = tree.roots();
+    try testing.expectEqual(@as(usize, 21), roots.len);
+    try testing.expectEqual(ast.NodeTag.nil, tree.node(roots[0]).tag);
+    try testing.expect(tree.booleanValue(roots[1]));
+    try testing.expect(!tree.booleanValue(roots[2]));
+    try testing.expectEqual(@as(i64, 42), tree.integerValue(roots[3]));
+    try testing.expectEqualStrings("hello", tree.stringValue(roots[4]));
+    const chars = [_]u21{ 'a', '\n', ' ', '\t', '\r', 0x08, 0x0c, 'A' };
+    for (chars, 0..) |c, i| try testing.expectEqual(c, tree.characterValue(roots[5 + i]));
+    try testing.expectEqual(@as(i128, 2), tree.ratioValue(roots[13]).numerator);
+    try testing.expectEqual(@as(u128, 3), tree.ratioValue(roots[13]).denominator);
+    try testing.expectEqualStrings("7", tree.bigIntValue(roots[14]));
+    try testing.expectEqualStrings("7", tree.bigDecimalValue(roots[15]));
+    try testing.expectEqualStrings("0.0", tree.bigDecimalValue(roots[16]));
+    try testing.expect(std.math.isNan(tree.floatValue(roots[17])));
+    try testing.expect(std.math.isPositiveInf(tree.floatValue(roots[18])));
+    try testing.expect(std.math.isNegativeInf(tree.floatValue(roots[19])));
+    try testing.expectEqualStrings("a*b", tree.regexValue(roots[20]));
+}
+
+test "parser syntax: discard placement and dangling discard" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { src: []const u8, tag: ast.NodeTag, count: usize }{
+        .{ .src = "(a #_ b c)", .tag = .list, .count = 2 },
+        .{ .src = "[1 #_ 2 3]", .tag = .vector, .count = 2 },
+        .{ .src = "(a b #_ c)", .tag = .list, .count = 2 },
+        .{ .src = "[#_ #_ a b c]", .tag = .vector, .count = 1 },
+    };
+    for (cases) |case| {
+        var p = try Parser.init(arena.allocator(), case.src, .{});
+        const tree = try p.parseAllAst();
+        const root = tree.roots()[0];
+        try testing.expectEqual(case.tag, tree.node(root).tag);
+        try testing.expectEqual(case.count, tree.children(root).len);
+    }
+    var top = try Parser.init(arena.allocator(), "#_ x y", .{});
+    const top_tree = try top.parseAllAst();
+    try testing.expectEqual(@as(usize, 1), top_tree.roots().len);
+    try testing.expectEqualStrings("y", top_tree.symbolName(top_tree.roots()[0]));
+    var quote = try Parser.init(arena.allocator(), "'#_ a b", .{});
+    const quote_tree = try quote.parseAllAst();
+    try testing.expectEqualStrings("b", quote_tree.symbolName(quote_tree.children(quote_tree.roots()[0])[0]));
+    var dangling = try Parser.init(arena.allocator(), "#_", .{});
+    try testing.expectError(error.UnexpectedToken, dangling.parseAllAst());
+}
