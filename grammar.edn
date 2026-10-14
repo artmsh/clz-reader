@@ -5,6 +5,9 @@
 ;; test/reader_grammar_oracle_test.zig runs it through the Earley engine
 ;; (src/zig/reader/earley.zig) and checks it against the hand reader
 ;; (src/lexer.zig + src/parser.zig here) on every corpus file and fixture.
+;; This repository's .forgejo/workflows/ci.yml runs that oracle and the
+;; lowering/stream reader suites against the PR's tree before merge. The
+;; oracle fixtures live in clz's test/fixtures/reader/.
 ;;
 ;; Projection: a rule whose name minus a "/t" or "/c" suffix is an ast.NodeTag
 ;; becomes an oracle node; tag_symbol and ns_map_spec project to `symbol`;

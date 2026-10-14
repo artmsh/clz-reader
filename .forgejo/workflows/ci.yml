@@ -25,3 +25,22 @@ jobs:
       # default is 10M cases; this is the slice that fits a CI run.
       - name: zig build fuzz-tape
         run: zig build fuzz-tape -- --cases 200000
+
+  consumer:
+    name: clz grammar and reader gate
+    runs-on: nixos
+    steps:
+      - uses: actions/checkout@v4
+
+      # Advance this baseline deliberately after clz CI is green. A fixed
+      # commit keeps unrelated clz changes from changing a reader PR's result.
+      - name: Check out clz
+        run: |
+          git clone https://fg.jo/art/clz.git "$RUNNER_TEMP/clz"
+          git -C "$RUNNER_TEMP/clz" checkout 9a1b1d7519715ef4c90b5e650deb4afbcf6bc13f
+
+      - name: Test this reader in clz
+        run: |
+          cd "$RUNNER_TEMP/clz"
+          zig fetch --save=clz_reader "$GITHUB_WORKSPACE"
+          zig build oracle-reader test-reader

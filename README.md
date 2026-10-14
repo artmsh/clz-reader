@@ -85,6 +85,9 @@ sequential ones.
 
 `zig build test` runs the tests against `test/corpus/`, a frozen snapshot of clz's `.clj` sources.
 `zig build test-reader-behavior` runs the syntax-level lexer and parser cases ported from clz.
+CI also checks out the fixed clz commit in `.forgejo/workflows/ci.yml` and runs its
+`zig build oracle-reader test-reader` against the proposed reader tree. Advance that commit
+deliberately when clz's reader tests change.
 `test/corpus/SOURCE` records the exact clz commit and copied paths. Refresh the snapshot when clz
 adds reader-relevant syntax, and review it at least once per quarter. From a clean clz checkout,
 run `scripts/refresh-corpus.sh <path-to-clz-checkout>`. The script replaces both source trees,
