@@ -86,5 +86,5 @@ sequential ones.
 `zig build test` runs the tests against `test/corpus/`, a frozen snapshot of clz's `.clj` sources.
 `zig build test-work-pool` re-runs the pool's park/wake stress uncached, and
 `zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]` is the stage-1 differential fuzzer
-(ReleaseSafe). Issue numbers in comments and commit messages (`clz#NNN`) refer to the clz tracker,
+(built safe). Issue numbers in comments and commit messages (`clz#NNN`) refer to the clz tracker,
 where this code grew up; the history before the split is the clz history of these files.

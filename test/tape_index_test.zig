@@ -356,7 +356,7 @@ test "index: classifier planes match per-byte class definitions" {
             for (0..64) |lane_i| {
                 if (!runs(C)) continue;
                 const lane: u6 = @intCast(lane_i);
-                var block = @as([64]u8, @splat(0));
+                var block: [64]u8 = @splat(0);
                 block[lane] = c;
                 const p = C.classify(&block);
                 expectPlanes(p, lane, c) catch |e| {
@@ -402,7 +402,7 @@ test "index: neon planes equal portable planes for every byte at every lane" {
     var b: usize = 0;
     while (b < 256) : (b += 1) {
         for (0..64) |lane| {
-            var block = @as([64]u8, @splat('a'));
+            var block: [64]u8 = @splat('a');
             block[lane] = @intCast(b);
             const p = ti.Classifier.portable.classify(&block);
             const n = ti.Classifier.neon.classify(&block);
@@ -496,7 +496,7 @@ test "index: ssse3 planes equal portable planes for every byte at every lane" {
         var b: usize = 0;
         while (b < 256) : (b += 1) {
             for (0..64) |lane| {
-                var block = @as([64]u8, @splat(fill));
+                var block: [64]u8 = @splat(fill);
                 block[lane] = @intCast(b);
                 const p = ti.Classifier.portable.classify(&block);
                 const n = SSSE3.classify(&block);

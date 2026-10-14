@@ -49,7 +49,7 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Stage-1 differential fuzzer (clz#471). ReleaseSafe whatever `optimize`
+    // Stage-1 differential fuzzer (clz#471). Safe whatever `optimize`
     // says, and optimize is per module, so it gets its own reader module:
     // `zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]`.
     const fuzz_mod = b.createModule(.{
@@ -65,5 +65,5 @@ pub fn build(b: *std.Build) void {
     const fuzz_exe = b.addExecutable(.{ .name = "fuzz-tape", .root_module = fuzz_mod });
     const fuzz_run = b.addRunArtifact(fuzz_exe);
     fuzz_run.addPassthruArgs();
-    b.step("fuzz-tape", "Differential stage-1 fuzzer vs Tape.buildScalar (ReleaseSafe)").dependOn(&fuzz_run.step);
+    b.step("fuzz-tape", "Differential stage-1 fuzzer vs Tape.buildScalar (safe)").dependOn(&fuzz_run.step);
 }

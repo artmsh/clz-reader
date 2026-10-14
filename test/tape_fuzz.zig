@@ -1,6 +1,6 @@
 //! Differential fuzzer for stage 1 (clz#471): `tape_index.build` with every
 //! block classifier, and `par_tape.buildTuned` over small ranges, against
-//! `Tape.buildScalar` (tags, starts, ends, newlines), in ReleaseSafe.
+//! `Tape.buildScalar` (tags, starts, ends, newlines), in a safe build.
 //!
 //!   zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]
 //!
@@ -38,12 +38,7 @@ const BOUNDARY_LENS = [_]usize{ 63, 64, 65, 127, 128, 129, 191, 192, 193 };
 const SMALL: pt.Tuning = .{ .min_bytes = 0, .min_range = 64, .ranges = 0xFFFF, .prefer_paren = false };
 const EVERY: pt.Tuning = .{ .min_bytes = 0, .min_range = 1, .ranges = 0xFFFF, .prefer_paren = false };
 
-const PLANE_NAMES = blk: {
-    const fields = @typeInfo(ti.Planes).@"struct".field_names;
-    var names: [fields.len][]const u8 = undefined;
-    for (fields, 0..) |name, i| names[i] = name;
-    break :blk names;
-};
+const PLANE_NAMES = @typeInfo(ti.Planes).@"struct".field_names;
 
 /// `C` with plane `field` zeroed: the fault injection.
 fn Faulty(comptime C: type, comptime field: []const u8) type {

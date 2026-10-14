@@ -254,7 +254,7 @@ const TABLE_FIELDS = blk: {
 };
 const N_TABLES = TABLE_FIELDS.len;
 comptime {
-    // `Sizes.tables` is indexed by `@intFromEnum(PayloadTable)`: `.none` must be last.
+    // `Sizes.tables` is indexed by `@backingInt(PayloadTable)`: `.none` must be last.
     std.debug.assert(@backingInt(PayloadTable.none) == N_TABLES);
 }
 
@@ -262,7 +262,7 @@ const Sizes = struct {
     nodes: u32 = 0,
     roots: u32 = 0,
     child_ids: u32 = 0,
-    /// Indexed by `@intFromEnum(PayloadTable)`.
+    /// Indexed by `@backingInt(PayloadTable)`.
     tables: [N_TABLES]u32 = @splat(0),
 };
 
@@ -285,7 +285,7 @@ fn sizesOf(tree: *const ast.Ast) Sizes {
 const Plan = struct {
     /// Nodes, child ids and stack slots (`Parser.initRange`'s `cap`).
     cap: u32 = 0,
-    /// Indexed by `@intFromEnum(PayloadTable)`.
+    /// Indexed by `@backingInt(PayloadTable)`.
     tables: [N_TABLES]u32 = @splat(0),
     owned: u32 = 0,
     roots: u32 = 0,

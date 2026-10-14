@@ -300,7 +300,7 @@ fn buildAndFreeTape(a: std.mem.Allocator, src: []const u8) !void {
 test "tape: build survives every allocation failure point" {
     // Token-dense (forces >1 TokenBuf.grow: cap starts at len/4+1) with a
     // leading comment, a string, and newlines mixed in.
-    const src = "; leading comment\n" ++ "\"a string\"\n" ++ (corpus_lib.strTimes("()", 100));
+    const src = "; leading comment\n" ++ "\"a string\"\n" ++ corpus_lib.strTimes("()", 100);
     try alloc_lib.checkAllAllocationFailures(buildAndFreeTape, .{src});
 }
 

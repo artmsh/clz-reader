@@ -38,7 +38,7 @@ pub fn free(allocator: Allocator, comptime T: type, slice: []const T) void {
 pub fn reserve(allocator: Allocator, comptime T: type, list: *std.ArrayListUnmanaged(T), n: usize) Allocator.Error!void {
     std.debug.assert(list.capacity == 0);
     const buf = try alloc(allocator, T, n);
-    list.* = .{ .items = buf[0..0], .capacity = buf.len, .pointer_stability = .{} };
+    list.* = .initBuffer(buf);
 }
 
 /// `list.deinit(allocator)` through `free`.
