@@ -15,6 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Provision Zig 0.17 from clz's pinned nixpkgs
+        run: |
+          git clone https://fg.jo/art/clz.git "$RUNNER_TEMP/clz"
+          git -C "$RUNNER_TEMP/clz" checkout 9a1b1d7519715ef4c90b5e650deb4afbcf6bc13f
+          "$RUNNER_TEMP/clz/scripts/nix-zig-bin.sh"
+
       - name: zig fmt --check
         run: zig fmt --check build.zig src test
 
@@ -38,6 +44,9 @@ jobs:
         run: |
           git clone https://fg.jo/art/clz.git "$RUNNER_TEMP/clz"
           git -C "$RUNNER_TEMP/clz" checkout 9a1b1d7519715ef4c90b5e650deb4afbcf6bc13f
+
+      - name: Provision Zig 0.17 from clz's pinned nixpkgs
+        run: "$RUNNER_TEMP/clz/scripts/nix-zig-bin.sh"
 
       - name: Test this reader in clz
         run: |
