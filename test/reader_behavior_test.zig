@@ -1066,3 +1066,51 @@ test "parser syntax: valid function placeholders and invalid indices" {
         try testing.expectError(error.UnexpectedToken, p.parseAllAst());
     }
 }
+
+test "parser syntax: collection order, nesting, and consumed input" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "{:b 1 :a (+ 1 2)} #{1 (+ 1 2) :k} (def x (+ 1 2))", .{});
+    const tree = try p.parseAllAst();
+    const roots = tree.roots();
+    try testing.expectEqual(@as(usize, 3), roots.len);
+    try testing.expectEqual(ast.NodeTag.map, tree.node(roots[0]).tag);
+    const map = tree.children(roots[0]);
+    try testing.expectEqual(@as(usize, 4), map.len);
+    try testing.expectEqualStrings("b", tree.keywordValue(map[0]));
+    try testing.expectEqual(@as(i64, 1), tree.integerValue(map[1]));
+    try testing.expectEqualStrings("a", tree.keywordValue(map[2]));
+    try testing.expectEqual(ast.NodeTag.list, tree.node(map[3]).tag);
+    try testing.expectEqual(ast.NodeTag.set, tree.node(roots[1]).tag);
+    try testing.expectEqual(@as(usize, 3), tree.children(roots[1]).len);
+    try testing.expectEqual(ast.NodeTag.list, tree.node(roots[2]).tag);
+    try testing.expectEqual(@as(usize, 3), tree.children(roots[2]).len);
+    const again = try p.parseAllAst();
+    try testing.expectEqual(@as(usize, 0), again.roots().len);
+}
+
+test "parser syntax: metadata stays wrapped on names and other forms" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { src: []const u8, children: usize, meta_index: usize }{
+        .{ .src = "(def ^:dynamic x 1)", .children = 3, .meta_index = 1 },
+        .{ .src = "(def ^:dynamic *v* \"the docstring\" nil)", .children = 4, .meta_index = 1 },
+        .{ .src = "(def ^:dynamic ^:private x 1)", .children = 3, .meta_index = 1 },
+        .{ .src = "(def ^:dynamic x 1 ^:private y)", .children = 4, .meta_index = 3 },
+    };
+    for (cases) |case| {
+        var p = try Parser.init(arena.allocator(), case.src, .{});
+        const tree = try p.parseAllAst();
+        const list = tree.children(tree.roots()[0]);
+        try testing.expectEqual(case.children, list.len);
+        try testing.expectEqualStrings("def", tree.symbolName(list[0]));
+        try testing.expectEqual(ast.NodeTag.meta, tree.node(list[case.meta_index]).tag);
+    }
+    var top = try Parser.init(arena.allocator(), "^:dynamic x", .{});
+    const tree = try top.parseAllAst();
+    const root = tree.roots()[0];
+    try testing.expectEqual(ast.NodeTag.meta, tree.node(root).tag);
+    const children = tree.children(root);
+    try testing.expectEqualStrings("dynamic", tree.keywordValue(children[0]));
+    try testing.expectEqualStrings("x", tree.symbolName(children[1]));
+}
