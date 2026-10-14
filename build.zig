@@ -3,6 +3,7 @@ const std = @import("std");
 /// A new `test/*_test.zig` runs only once listed here.
 const test_files = [_][]const u8{
     "test/cond_test.zig",
+    "test/reader_behavior_test.zig",
     "test/tape_test.zig",
     "test/tape_index_test.zig",
     "test/tape_alloc_test.zig",
@@ -40,6 +41,9 @@ pub fn build(b: *std.Build) void {
         // The corpus is addressed relative to the package root.
         run_t.setCwd(b.path("."));
         test_step.dependOn(&run_t.step);
+        if (std.mem.eql(u8, test_file, "test/reader_behavior_test.zig")) {
+            b.step("test-reader-behavior", "Run syntax-level reader behavior tests").dependOn(&run_t.step);
+        }
         if (std.mem.eql(u8, test_file, "test/work_pool_test.zig")) {
             // Own run step, never cached: the park/wake stress is meant to be
             // re-run in a loop (clz#474).

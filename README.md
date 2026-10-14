@@ -84,6 +84,13 @@ sequential ones.
 ## Develop
 
 `zig build test` runs the tests against `test/corpus/`, a frozen snapshot of clz's `.clj` sources.
+`zig build test-reader-behavior` runs the syntax-level lexer and parser cases ported from clz.
+`test/corpus/SOURCE` records the exact clz commit and copied paths. Refresh the snapshot when clz
+adds reader-relevant syntax, and review it at least once per quarter. From a clean clz checkout,
+run `scripts/refresh-corpus.sh <path-to-clz-checkout>`. The script replaces both source trees,
+updates `corpus_lib.FILES` and `SOURCE`, and leaves the result as a reviewable diff. Run
+`zig build test` before and after the refresh, then commit the corpus change on its own.
+Keep non-clz adversarial fixtures outside `test/corpus/` so a refresh cannot overwrite them.
 `zig build test-work-pool` re-runs the pool's park/wake stress uncached, and
 `zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]` is the stage-1 differential fuzzer
 (built safe). Issue numbers in comments and commit messages (`clz#NNN`) refer to the clz tracker,

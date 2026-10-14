@@ -1,0 +1,1068 @@
+//! Syntax-level reader cases ported from art/clz test/reader_test.zig.
+const std = @import("std");
+const testing = std.testing;
+const reader = @import("clz_reader");
+const Lexer = reader.lexer.Lexer;
+const TokenTag = reader.lexer.TokenTag;
+const Parser = reader.parser.Parser;
+const ast = reader.ast;
+
+test "lexer: integers" {
+    var lex = Lexer.init("42 -7 0");
+    try testing.expectEqual(TokenTag.integer, lex.next().tag);
+    try testing.expectEqual(TokenTag.integer, lex.next().tag);
+    try testing.expectEqual(TokenTag.integer, lex.next().tag);
+    try testing.expectEqual(TokenTag.eof, lex.next().tag);
+}
+
+test "lexer: floats" {
+    var lex = Lexer.init("3.14 0.5");
+    const t1 = lex.next();
+    try testing.expectEqual(TokenTag.float, t1.tag);
+    try testing.expectEqualStrings("3.14", t1.lexeme);
+    try testing.expectEqual(TokenTag.float, lex.next().tag);
+}
+
+test "lexer: strings" {
+    var lex = Lexer.init("\"hello\" \"world\"");
+    const t1 = lex.next();
+    try testing.expectEqual(TokenTag.string, t1.tag);
+    try testing.expectEqualStrings("\"hello\"", t1.lexeme);
+}
+
+test "lexer: symbols and keywords" {
+    var lex = Lexer.init("foo bar :baz");
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+    try testing.expectEqual(TokenTag.keyword, lex.next().tag);
+}
+
+test "lexer: JVM-style symbols may contain dollar" {
+    var lex = Lexer.init("clojure.lang.Compiler$CompilerException");
+    const token = lex.next();
+    try testing.expectEqual(TokenTag.symbol, token.tag);
+    try testing.expectEqualStrings("clojure.lang.Compiler$CompilerException", token.lexeme);
+}
+
+test "lexer: special words" {
+    var lex = Lexer.init("nil true false");
+    try testing.expectEqual(TokenTag.kw_nil, lex.next().tag);
+    try testing.expectEqual(TokenTag.kw_true, lex.next().tag);
+    try testing.expectEqual(TokenTag.kw_false, lex.next().tag);
+}
+
+test "lexer: delimiters" {
+    var lex = Lexer.init("( ) [ ] { } #{");
+    try testing.expectEqual(TokenTag.lparen, lex.next().tag);
+    try testing.expectEqual(TokenTag.rparen, lex.next().tag);
+    try testing.expectEqual(TokenTag.lbracket, lex.next().tag);
+    try testing.expectEqual(TokenTag.rbracket, lex.next().tag);
+    try testing.expectEqual(TokenTag.lbrace, lex.next().tag);
+    try testing.expectEqual(TokenTag.rbrace, lex.next().tag);
+    try testing.expectEqual(TokenTag.hash_set, lex.next().tag);
+}
+
+test "lexer: comments" {
+    var lex = Lexer.init("42 ; this is a comment\n 99");
+    try testing.expectEqual(TokenTag.integer, lex.next().tag);
+    const t2 = lex.next();
+    try testing.expectEqual(TokenTag.integer, t2.tag);
+    try testing.expectEqualStrings("99", t2.lexeme);
+}
+
+fn tokenLineCol(src: []const u8, index: u32) !reader.tape.LineCol {
+    var t = try reader.tape.Tape.build(testing.allocator, src);
+    defer t.deinit(testing.allocator);
+    var cur: reader.tape.LineCursor = .{};
+    var i: u32 = 0;
+    while (i < index) : (i += 1) _ = t.span(i, &cur);
+    const sp = t.span(index, &cur);
+    return .{ .line = sp.start_line, .col = sp.start_col };
+}
+
+test "tape: line tracking — single line" {
+    try testing.expectEqual(@as(u32, 1), (try tokenLineCol("foo 42", 0)).line);
+    try testing.expectEqual(@as(u32, 1), (try tokenLineCol("foo 42", 1)).line);
+}
+
+test "tape: line tracking — multiline" {
+    try testing.expectEqual(@as(u32, 1), (try tokenLineCol("foo\nbar\nbaz", 0)).line);
+    try testing.expectEqual(@as(u32, 2), (try tokenLineCol("foo\nbar\nbaz", 1)).line);
+    try testing.expectEqual(@as(u32, 3), (try tokenLineCol("foo\nbar\nbaz", 2)).line);
+}
+
+test "tape: line tracking — after comment" {
+    try testing.expectEqual(@as(u32, 2), (try tokenLineCol("; comment\n42", 0)).line);
+}
+
+test "tape: col tracking — after comment on same line" {
+    const lc = try tokenLineCol("; abc\n(", 0);
+    try testing.expectEqual(@as(u32, 2), lc.line);
+    try testing.expectEqual(@as(u32, 1), lc.col);
+}
+
+test "lexer: commas as whitespace" {
+    var lex = Lexer.init("{:a 1, :b 2}");
+    try testing.expectEqual(TokenTag.lbrace, lex.next().tag);
+    try testing.expectEqual(TokenTag.keyword, lex.next().tag);
+    try testing.expectEqual(TokenTag.integer, lex.next().tag);
+    try testing.expectEqual(TokenTag.keyword, lex.next().tag);
+    try testing.expectEqual(TokenTag.integer, lex.next().tag);
+    try testing.expectEqual(TokenTag.rbrace, lex.next().tag);
+}
+
+// --- Parser ---
+
+test "lexer: delimiter character literals" {
+    const cases = [_]struct { src: []const u8, ch: u21 }{
+        .{ .src = "\\(", .ch = '(' },
+        .{ .src = "\\)", .ch = ')' },
+        .{ .src = "\\[", .ch = '[' },
+        .{ .src = "\\]", .ch = ']' },
+        .{ .src = "\\{", .ch = '{' },
+        .{ .src = "\\}", .ch = '}' },
+        .{ .src = "\\,", .ch = ',' },
+    };
+    for (cases) |c| {
+        var lex = Lexer.init(c.src);
+        const tok = lex.next();
+        try testing.expectEqual(TokenTag.character, tok.tag);
+        try testing.expectEqual(@as(usize, 2), tok.lexeme.len);
+        try testing.expectEqual(c.ch, @as(u21, tok.lexeme[1]));
+        try testing.expectEqual(TokenTag.eof, lex.next().tag);
+    }
+}
+
+test "lexer: named character literals" {
+    const cases = [_]struct { src: []const u8, lexeme: []const u8 }{
+        .{ .src = "\\space", .lexeme = "\\space" },
+        .{ .src = "\\newline", .lexeme = "\\newline" },
+        .{ .src = "\\tab", .lexeme = "\\tab" },
+        .{ .src = "\\a", .lexeme = "\\a" },
+    };
+    for (cases) |c| {
+        var lex = Lexer.init(c.src);
+        const tok = lex.next();
+        try testing.expectEqual(TokenTag.character, tok.tag);
+        try testing.expectEqualStrings(c.lexeme, tok.lexeme);
+        try testing.expectEqual(TokenTag.eof, lex.next().tag);
+    }
+}
+
+test "lexer: char literal boundary and EOF" {
+    // \( immediately followed by ) — two separate tokens
+    {
+        var lex = Lexer.init("\\()");
+        const t1 = lex.next();
+        try testing.expectEqual(TokenTag.character, t1.tag);
+        try testing.expectEqual(@as(usize, 2), t1.lexeme.len);
+        try testing.expectEqual(@as(u8, '('), t1.lexeme[1]);
+        const t2 = lex.next();
+        try testing.expectEqual(TokenTag.rparen, t2.tag);
+    }
+    // bare \ at EOF → .err token, not crash
+    {
+        var lex = Lexer.init("\\");
+        const tok = lex.next();
+        try testing.expectEqual(TokenTag.err, tok.tag);
+    }
+}
+
+test "reader ast: parseAllAst returns owned tree independent of parser cleanup" {
+    var p = try Parser.init(testing.allocator, "(+ 1 2)", .{});
+    var tree = try p.parseAllAst();
+    defer tree.deinit();
+    p.deinit();
+
+    const roots = tree.roots();
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    try testing.expectEqual(reader.ast.NodeTag.list, tree.node(roots[0]).tag);
+    const children = tree.children(roots[0]);
+    try testing.expectEqualStrings("+", tree.symbolName(children[0]));
+    try testing.expectEqual(@as(i64, 1), tree.integerValue(children[1]));
+    try testing.expectEqual(@as(i64, 2), tree.integerValue(children[2]));
+}
+
+test "lexer: backtick" {
+    var lex = Lexer.init("`x");
+    try testing.expectEqual(TokenTag.backtick, lex.next().tag);
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+}
+
+test "lexer: unquote" {
+    var lex = Lexer.init("~x");
+    try testing.expectEqual(TokenTag.unquote, lex.next().tag);
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+}
+
+test "lexer: splice unquote" {
+    var lex = Lexer.init("~@xs");
+    try testing.expectEqual(TokenTag.splice_unquote, lex.next().tag);
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+}
+
+test "lexer: backtick with list" {
+    var lex = Lexer.init("`(a ~b ~@c)");
+    try testing.expectEqual(TokenTag.backtick, lex.next().tag);
+    try testing.expectEqual(TokenTag.lparen, lex.next().tag);
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+    try testing.expectEqual(TokenTag.unquote, lex.next().tag);
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+    try testing.expectEqual(TokenTag.splice_unquote, lex.next().tag);
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+    try testing.expectEqual(TokenTag.rparen, lex.next().tag);
+}
+
+test "reader ast: scalar nodes keep lexeme-derived values and spans" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), " 42\n\"hi\" :kw sym", .{});
+    const tree = try p.parseAllAst();
+    const roots = tree.roots();
+
+    try testing.expectEqual(@as(usize, 4), roots.len);
+
+    const int_id = roots[0];
+    const int_node = tree.node(int_id);
+    try testing.expectEqual(ast.NodeTag.integer, int_node.tag);
+    try testing.expectEqual(@as(i64, 42), tree.integerValue(int_id));
+    try testing.expectEqual(@as(u32, 1), int_node.span.start);
+    try testing.expectEqual(@as(u32, 3), int_node.span.end);
+    try testing.expectEqual(@as(u32, 1), int_node.span.start_line);
+    try testing.expectEqual(@as(u32, 2), int_node.span.start_col);
+    try testing.expectEqual(@as(u32, 1), int_node.span.end_line);
+    try testing.expectEqual(@as(u32, 4), int_node.span.end_col);
+
+    const string_id = roots[1];
+    try testing.expectEqual(ast.NodeTag.string, tree.node(string_id).tag);
+    try testing.expectEqualStrings("hi", tree.stringValue(string_id));
+    try testing.expectEqual(@as(u32, 4), tree.node(string_id).span.start);
+    try testing.expectEqual(@as(u32, 8), tree.node(string_id).span.end);
+
+    const keyword_id = roots[2];
+    const keyword_node = tree.node(keyword_id);
+    try testing.expectEqual(ast.NodeTag.keyword, keyword_node.tag);
+    try testing.expectEqualStrings("kw", tree.keywordValue(keyword_id));
+    try testing.expectEqual(@as(u32, 9), keyword_node.span.start);
+    try testing.expectEqual(@as(u32, 12), keyword_node.span.end);
+    try testing.expectEqual(@as(u32, 2), keyword_node.span.start_line);
+    try testing.expectEqual(@as(u32, 6), keyword_node.span.start_col);
+
+    const symbol_id = roots[3];
+    try testing.expectEqual(ast.NodeTag.symbol, tree.node(symbol_id).tag);
+    try testing.expectEqualStrings("sym", tree.symbolName(symbol_id));
+}
+
+test "reader ast: preserves auto-resolved keyword syntax" {
+    var lex = Lexer.init("::alias/name");
+    const auto_token = lex.next();
+    try testing.expectEqual(TokenTag.auto_keyword, auto_token.tag);
+    try testing.expectEqualStrings("alias/name", auto_token.lexeme);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "::foo :foo", .{});
+    const tree = try p.parseAllAst();
+    const roots = tree.roots();
+    try testing.expectEqual(@as(usize, 2), roots.len);
+
+    const auto_node = tree.node(roots[0]);
+    try testing.expectEqual(ast.NodeTag.auto_keyword, auto_node.tag);
+    try testing.expectEqualStrings("foo", tree.keywordValue(roots[0]));
+    try testing.expectEqual(@as(u32, 0), auto_node.span.start);
+    try testing.expectEqual(@as(u32, 5), auto_node.span.end);
+    try testing.expectEqual(@as(u32, 1), auto_node.span.start_line);
+    try testing.expectEqual(@as(u32, 1), auto_node.span.start_col);
+    try testing.expectEqual(@as(u32, 1), auto_node.span.end_line);
+    try testing.expectEqual(@as(u32, 6), auto_node.span.end_col);
+
+    const keyword_id = roots[1];
+    try testing.expectEqual(ast.NodeTag.keyword, tree.node(keyword_id).tag);
+    try testing.expectEqualStrings("foo", tree.keywordValue(keyword_id));
+}
+
+// Line/col are derived from byte offsets via the tape's newline table
+// (clz#456 part 2), not tracked per byte by the lexer. A multi-line string
+// is still the case most likely to break, because it is the only token kind
+// whose bytes contain `\n`.
+test "reader ast: multi-line string span end position tracks embedded newlines" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "\"ab\ncd\nef\" :done", .{});
+    const tree = try p.parseAllAst();
+    const roots = tree.roots();
+    try testing.expectEqual(@as(usize, 2), roots.len);
+
+    const string_node = tree.node(roots[0]);
+    try testing.expectEqualStrings("ab\ncd\nef", tree.stringValue(roots[0]));
+    try testing.expectEqual(@as(u32, 1), string_node.span.start_line);
+    try testing.expectEqual(@as(u32, 1), string_node.span.start_col);
+    try testing.expectEqual(@as(u32, 3), string_node.span.end_line);
+    try testing.expectEqual(@as(u32, 4), string_node.span.end_col);
+
+    const kw_node = tree.node(roots[1]);
+    try testing.expectEqualStrings("done", tree.keywordValue(roots[1]));
+    try testing.expectEqual(@as(u32, 3), kw_node.span.start_line);
+    try testing.expectEqual(@as(u32, 5), kw_node.span.start_col);
+    try testing.expectEqual(@as(u32, 3), kw_node.span.end_line);
+    try testing.expectEqual(@as(u32, 10), kw_node.span.end_col);
+}
+
+test "reader ast: collection nodes preserve child order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "(a [1 2] {:b 3} #{x y})", .{});
+    const tree = try p.parseAllAst();
+    const root = tree.roots()[0];
+
+    try testing.expectEqual(ast.NodeTag.list, tree.node(root).tag);
+    const list_children = tree.children(root);
+    try testing.expectEqual(@as(usize, 4), list_children.len);
+    try testing.expectEqualStrings("a", tree.symbolName(list_children[0]));
+
+    const vector_children = tree.children(list_children[1]);
+    try testing.expectEqual(@as(i64, 1), tree.integerValue(vector_children[0]));
+    try testing.expectEqual(@as(i64, 2), tree.integerValue(vector_children[1]));
+
+    const map_children = tree.children(list_children[2]);
+    try testing.expectEqual(@as(usize, 2), map_children.len);
+    try testing.expectEqualStrings("b", tree.keywordValue(map_children[0]));
+    try testing.expectEqual(@as(i64, 3), tree.integerValue(map_children[1]));
+
+    const set_children = tree.children(list_children[3]);
+    try testing.expectEqual(@as(usize, 2), set_children.len);
+    try testing.expectEqualStrings("x", tree.symbolName(set_children[0]));
+    try testing.expectEqualStrings("y", tree.symbolName(set_children[1]));
+}
+
+test "reader ast: quote forms are wrapper nodes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "'foo `(a ~b ~@c) @d", .{});
+    const tree = try p.parseAllAst();
+    const roots = tree.roots();
+
+    try testing.expectEqual(@as(usize, 3), roots.len);
+
+    const quote_node = tree.node(roots[0]);
+    try testing.expectEqual(ast.NodeTag.quote, quote_node.tag);
+    const quoted = tree.children(roots[0]);
+    try testing.expectEqual(@as(usize, 1), quoted.len);
+    try testing.expectEqualStrings("foo", tree.symbolName(quoted[0]));
+
+    const syntax_node = tree.node(roots[1]);
+    try testing.expectEqual(ast.NodeTag.syntax_quote, syntax_node.tag);
+    const syntax_children = tree.children(roots[1]);
+    try testing.expectEqual(@as(usize, 1), syntax_children.len);
+    const list_children = tree.children(syntax_children[0]);
+    try testing.expectEqualStrings("a", tree.symbolName(list_children[0]));
+    try testing.expectEqual(ast.NodeTag.unquote, tree.node(list_children[1]).tag);
+    try testing.expectEqualStrings("b", tree.symbolName(tree.children(list_children[1])[0]));
+    try testing.expectEqual(ast.NodeTag.unquote_splicing, tree.node(list_children[2]).tag);
+    try testing.expectEqualStrings("c", tree.symbolName(tree.children(list_children[2])[0]));
+
+    const deref_node = tree.node(roots[2]);
+    try testing.expectEqual(ast.NodeTag.deref, deref_node.tag);
+    const derefed = tree.children(roots[2]);
+    try testing.expectEqual(@as(usize, 1), derefed.len);
+    try testing.expectEqualStrings("d", tree.symbolName(derefed[0]));
+}
+
+test "reader ast: metadata is generic source structure" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "(def ^:dynamic ^:private x 1)", .{});
+    const tree = try p.parseAllAst();
+    const root = tree.roots()[0];
+    const children = tree.children(root);
+
+    try testing.expectEqual(ast.NodeTag.list, tree.node(root).tag);
+    try testing.expectEqualStrings("def", tree.symbolName(children[0]));
+    try testing.expectEqual(ast.NodeTag.meta, tree.node(children[1]).tag);
+
+    const first_meta = tree.children(children[1]);
+    try testing.expectEqualStrings("dynamic", tree.keywordValue(first_meta[0]));
+    try testing.expectEqual(ast.NodeTag.meta, tree.node(first_meta[1]).tag);
+
+    const second_meta = tree.children(first_meta[1]);
+    try testing.expectEqualStrings("private", tree.keywordValue(second_meta[0]));
+    try testing.expectEqualStrings("x", tree.symbolName(second_meta[1]));
+    try testing.expectEqual(@as(i64, 1), tree.integerValue(children[2]));
+}
+
+test "lexer: hash-cond" {
+    var lex = Lexer.init("#?");
+    const t = lex.next();
+    try testing.expectEqual(TokenTag.hash_cond, t.tag);
+    try testing.expectEqualStrings("#?", t.lexeme);
+    try testing.expectEqual(TokenTag.eof, lex.next().tag);
+}
+
+test "lexer: hash-cond-splice" {
+    var lex = Lexer.init("#?@");
+    const t = lex.next();
+    try testing.expectEqual(TokenTag.hash_cond_splice, t.tag);
+    try testing.expectEqualStrings("#?@", t.lexeme);
+    try testing.expectEqual(TokenTag.eof, lex.next().tag);
+}
+
+test "lexer: hash-cond adjacent to paren" {
+    var lex = Lexer.init("#?(:clj 1)");
+    try testing.expectEqual(TokenTag.hash_cond, lex.next().tag);
+    try testing.expectEqual(TokenTag.lparen, lex.next().tag);
+    try testing.expectEqual(TokenTag.keyword, lex.next().tag);
+    try testing.expectEqual(TokenTag.integer, lex.next().tag);
+    try testing.expectEqual(TokenTag.rparen, lex.next().tag);
+}
+
+test "lexer: hash-cond-splice adjacent to paren" {
+    var lex = Lexer.init("#?@(:clj [1])");
+    try testing.expectEqual(TokenTag.hash_cond_splice, lex.next().tag);
+    try testing.expectEqual(TokenTag.lparen, lex.next().tag);
+}
+
+test "lexer: bare hash-question still hash_cond" {
+    var lex = Lexer.init("#? ");
+    try testing.expectEqual(TokenTag.hash_cond, lex.next().tag);
+}
+
+test "lexer: tagged literal #inst" {
+    var lex = Lexer.init("#inst \"2020-01-01T00:00:00Z\"");
+    const t = lex.next();
+    try testing.expectEqual(TokenTag.tagged_literal, t.tag);
+    try testing.expectEqualStrings("#inst", t.lexeme);
+    try testing.expectEqual(TokenTag.string, lex.next().tag);
+}
+
+test "lexer: tagged literal stops at brace" {
+    var lex = Lexer.init("#some.ns.Record{:a 1}");
+    const t = lex.next();
+    try testing.expectEqual(TokenTag.tagged_literal, t.tag);
+    try testing.expectEqualStrings("#some.ns.Record", t.lexeme);
+    try testing.expectEqual(TokenTag.lbrace, lex.next().tag);
+}
+
+test "lexer: namespaced map literals tokenize as .namespaced_map" {
+    var explicit = Lexer.init("#:foo{:a 1}");
+    const e = explicit.next();
+    try testing.expectEqual(TokenTag.namespaced_map, e.tag);
+    try testing.expectEqualStrings("#:foo", e.lexeme);
+    try testing.expectEqual(TokenTag.lbrace, explicit.next().tag);
+
+    var auto = Lexer.init("#::{:a 1}");
+    const a = auto.next();
+    try testing.expectEqual(TokenTag.namespaced_map, a.tag);
+    try testing.expectEqualStrings("#::", a.lexeme);
+    try testing.expectEqual(TokenTag.lbrace, auto.next().tag);
+
+    var alias = Lexer.init("#::str {:a 1}"); // space before brace is allowed
+    const al = alias.next();
+    try testing.expectEqual(TokenTag.namespaced_map, al.tag);
+    try testing.expectEqualStrings("#::str", al.lexeme);
+    try testing.expectEqual(TokenTag.lbrace, alias.next().tag);
+}
+
+test "lexer: explicit hash macros still take priority over tagged literal" {
+    // #_ #' ## #? must match before the generic tagged-literal branch.
+    var disc = Lexer.init("#_");
+    try testing.expectEqual(TokenTag.hash_discard, disc.next().tag);
+    var vq = Lexer.init("#'inc");
+    try testing.expectEqual(TokenTag.var_quote, vq.next().tag);
+    var sym = Lexer.init("##Inf");
+    try testing.expectEqual(TokenTag.float, sym.next().tag);
+}
+
+test "diag: stray close paren records token and location" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "  )", .{});
+    try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    const d = p.diag orelse return error.TestExpectedDiag;
+    try testing.expectEqual(error.UnexpectedToken, d.err);
+    try testing.expectEqualStrings(")", d.lexeme);
+    try testing.expectEqual(@as(u32, 1), d.line);
+    try testing.expectEqual(@as(u32, 3), d.col);
+}
+
+test "diag: unterminated list reports eof location" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "(foo bar", .{});
+    try testing.expectError(error.UnterminatedCollection, p.parseAllAst());
+    const d = p.diag orelse return error.TestExpectedDiag;
+    try testing.expectEqual(error.UnterminatedCollection, d.err);
+}
+
+test "diag: deepest token wins on second line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "(ok)\n(foo }", .{});
+    try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    const d = p.diag orelse return error.TestExpectedDiag;
+    try testing.expectEqualStrings("}", d.lexeme);
+    try testing.expectEqual(@as(u32, 2), d.line);
+}
+
+test "diag: clean parse leaves diag null" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "(foo bar)", .{});
+    var tree = try p.parseAllAst();
+    tree.deinit();
+    try testing.expect(p.diag == null);
+}
+
+test "lexer: hash-underscore is hash_discard" {
+    var lex = Lexer.init("#_x");
+    try testing.expectEqual(TokenTag.hash_discard, lex.next().tag);
+    try testing.expectEqual(TokenTag.symbol, lex.next().tag);
+}
+
+test "regex node span starts at '#'" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src = "x #\"a+\"";
+    var p = try Parser.init(arena.allocator(), src, .{});
+    const tree = try p.parseAllAst();
+    const re = tree.node(tree.roots()[1]);
+    try testing.expectEqual(ast.NodeTag.regex, re.tag);
+    try testing.expectEqual(@as(u32, 2), re.span.start);
+    try testing.expectEqual(@as(u32, 7), re.span.end);
+}
+
+test "parser: tape is freed by deinit (non-arena allocator)" {
+    var p = try Parser.init(testing.allocator, "(defn f [x] (+ x 1)) :k \"s\"", .{});
+    defer p.deinit();
+    var tree = try p.parseAllAst();
+    defer tree.deinit();
+    try testing.expectEqual(@as(usize, 3), tree.roots().len);
+}
+
+test "parser: initFromTape borrows the tape" {
+    var t = try reader.tape.Tape.build(testing.allocator, "[1 2]");
+    defer t.deinit(testing.allocator);
+    var p = try Parser.initFromTape(testing.allocator, testing.allocator, t, .{});
+    defer p.deinit();
+    var tree = try p.parseAllAst();
+    defer tree.deinit();
+    try testing.expectEqual(ast.NodeTag.vector, tree.node(tree.roots()[0]).tag);
+}
+
+test "string \\u escapes decode to UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Source bytes: "\u0041\u00e9\u20ac" — written with escaped backslashes so
+    // no tool decodes them before the parser sees them.
+    var p = try Parser.init(a, "\"\\u0041\\u00e9\\u20ac\"", .{});
+    const tree = try p.parseAllAst();
+    try std.testing.expectEqualStrings("A\xc3\xa9\xe2\x82\xac", tree.stringValue(tree.roots()[0]));
+}
+
+test "string \\b \\f escapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "\"a\\bb\\fc\"", .{});
+    const tree = try p.parseAllAst();
+    try std.testing.expectEqualStrings("a\x08b\x0cc", tree.stringValue(tree.roots()[0]));
+}
+
+test "bad unicode escapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "\"\\u12\"", "\"\\uZZZZ\"", "\"\\uD800\"", "\"\\u\"", "\"\\u+041\"", "\"\\u0_41\"" }) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try std.testing.expectError(error.UnexpectedToken, p.parseAllAst());
+        try std.testing.expect(p.diag != null);
+    }
+}
+
+test "string \\u surrogate pair decodes to one 4-byte codepoint" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // U+1F600 as the pair \uD83D\uDE00, between plain bytes.
+    var p = try Parser.init(arena.allocator(), "\"a\\uD83D\\uDE00b\"", .{});
+    const tree = try p.parseAllAst();
+    try std.testing.expectEqualStrings("a\xf0\x9f\x98\x80b", tree.stringValue(tree.roots()[0]));
+}
+
+test "lone or misordered surrogate escapes are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "\"\\uD83D\"", // lone high at end
+        "\"\\uD83Dx\"", // high then a plain byte
+        "\"\\uD83D\\n\"", // high then another escape
+        "\"\\uD83D\\u0041\"", // high then a BMP escape
+        "\"\\uD83D\\uD83D\"", // high then high
+        "\"\\uDE00\"", // lone low
+        "\"\\uDE00\\uD83D\"", // low then high
+        "\"\\uD83D\\uDE0\"", // truncated low
+    }) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try std.testing.expectError(error.UnexpectedToken, p.parseAllAst());
+        try std.testing.expect(p.diag != null);
+    }
+}
+
+test "character \\u literal wants exactly 4 hex digits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "\\u+041", "\\u0_41", "\\u-041", "\\uZZZZ" }) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try std.testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    }
+    var p = try Parser.init(arena.allocator(), "\\u00e9", .{});
+    const tree = try p.parseAllAst();
+    try std.testing.expectEqual(@as(u21, 0xe9), tree.characterValue(tree.roots()[0]));
+}
+
+test "ratio literals reduce" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "2/4 4/2 -3/6 0/5", .{});
+    const tree = try p.parseAllAst();
+    const r = tree.roots();
+    try std.testing.expectEqual(@as(i128, 1), tree.ratioValue(r[0]).numerator);
+    try std.testing.expectEqual(@as(u128, 2), tree.ratioValue(r[0]).denominator);
+    try std.testing.expectEqual(ast.NodeTag.integer, tree.node(r[1]).tag);
+    try std.testing.expectEqual(@as(i64, 2), tree.integerValue(r[1]));
+    try std.testing.expectEqual(@as(i128, -1), tree.ratioValue(r[2]).numerator);
+    try std.testing.expectEqual(@as(i64, 0), tree.integerValue(r[3]));
+}
+
+test "ratio reduction overflowing i64 becomes a big int with no leading plus" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "20000000000000000000/2", .{});
+    const tree = try p.parseAllAst();
+    try std.testing.expectEqualStrings("10000000000000000000", tree.bigIntValue(tree.roots()[0]));
+}
+
+test "ratio reduction with negative numerator overflowing i64 becomes a negative big int" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "-20000000000000000000/2", .{});
+    const tree = try p.parseAllAst();
+    try std.testing.expectEqualStrings("-10000000000000000000", tree.bigIntValue(tree.roots()[0]));
+}
+
+// Controller ruling R4: gcd(0, d) == d, and d can be maxInt(u128)-sized (2^127),
+// which does not fit i128 — must not panic on an unchecked cast. Also covers the
+// i128::min numerator whose magnitude (2^127) has no positive i128 representation.
+test "ratio reduction at i128 magnitude boundaries does not crash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "0/170141183460469231731687303715884105728 " ++
+        "-170141183460469231731687303715884105728/170141183460469231731687303715884105728 " ++
+        "-170141183460469231731687303715884105728/3", .{});
+    const tree = try p.parseAllAst();
+    const r = tree.roots();
+    try std.testing.expectEqual(ast.NodeTag.integer, tree.node(r[0]).tag);
+    try std.testing.expectEqual(@as(i64, 0), tree.integerValue(r[0]));
+    try std.testing.expectEqual(ast.NodeTag.integer, tree.node(r[1]).tag);
+    try std.testing.expectEqual(@as(i64, -1), tree.integerValue(r[1]));
+    try std.testing.expectEqual(ast.NodeTag.ratio, tree.node(r[2]).tag);
+    try std.testing.expectEqual(std.math.minInt(i128), tree.ratioValue(r[2]).numerator);
+    try std.testing.expectEqual(@as(u128, 3), tree.ratioValue(r[2]).denominator);
+}
+
+test "big literals strip leading plus" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "+12N +1.5M", .{});
+    const tree = try p.parseAllAst();
+    try std.testing.expectEqualStrings("12", tree.bigIntValue(tree.roots()[0]));
+    try std.testing.expectEqualStrings("1.5", tree.bigDecimalValue(tree.roots()[1]));
+}
+
+// --- Parser Options: dialect + read-cond (clz#456 part 3, T2) ---
+
+fn expectDialectError(src: []const u8, opts: reader.parser.Options, msg: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), src, opts);
+    try std.testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    try std.testing.expectEqualStrings(msg, p.diag.?.msg.?);
+}
+
+test "edn dialect rejects source-only syntax" {
+    const edn: reader.parser.Options = .{ .dialect = .edn, .read_cond = .reject };
+    try expectDialectError("'a", edn, "' not allowed in EDN");
+    try expectDialectError("`a", edn, "` not allowed in EDN");
+    try expectDialectError("~a", edn, "~ not allowed in EDN");
+    try expectDialectError("~@a", edn, "~@ not allowed in EDN");
+    try expectDialectError("@a", edn, "@ not allowed in EDN");
+    try expectDialectError("#'a", edn, "#' not allowed in EDN");
+    try expectDialectError("#(a)", edn, "#( not allowed in EDN");
+    try expectDialectError("#\"r\"", edn, "#\" not allowed in EDN");
+    try expectDialectError("::a", edn, "Invalid token: ::");
+    try expectDialectError("#::{:a 1}", edn, "Invalid token: ::");
+    try expectDialectError("#?(:clj 1)", edn, "Conditional read not allowed");
+}
+
+test "edn dialect accepts meta, nsmap, discard, symbolic, tags, sets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "^:a [1] #:x{:a 1} #_ 1 ##Inf #inst \"2020-01-01\" #{1}", .{ .dialect = .edn, .read_cond = .reject });
+    const tree = try p.parseAllAst();
+    try std.testing.expectEqual(@as(usize, 5), tree.roots().len);
+}
+
+test "source dialect read_cond reject" {
+    try expectDialectError("#?(:clj 1)", .{ .read_cond = .reject }, "Conditional read not allowed");
+    try expectDialectError("[#?@(:clj [1])]", .{ .read_cond = .reject }, "Conditional read not allowed");
+}
+
+test "failedAtEnd distinguishes incomplete from malformed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const incomplete = [_][]const u8{ "(a", "[1 2", "{:a", "'", "^:m", "#_", "#inst", "\"abc", "#\"ab", "#?(:clj", "`(a ~", "#:x{" };
+    for (incomplete) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        _ = p.parseFormAst() catch {
+            try std.testing.expect(p.failedAtEnd());
+            continue;
+        };
+        return error.TestExpectedError;
+    }
+    const malformed = [_][]const u8{ ")", "(a]", "{:a}", "#?(1 2)" };
+    for (malformed) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        _ = p.parseFormAst() catch {
+            try std.testing.expect(!p.failedAtEnd());
+            continue;
+        };
+        return error.TestExpectedError;
+    }
+}
+
+test "consumedEnd is the end of the last consumed token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Parser.init(arena.allocator(), "#?(:clj 1) :x", .{});
+    _ = try p.parseFormAst();
+    try std.testing.expectEqual(@as(u32, 10), p.consumedEnd());
+    var q = try Parser.init(arena.allocator(), "  abc def", .{});
+    _ = try q.parseFormAst();
+    try std.testing.expectEqual(@as(u32, 5), q.consumedEnd());
+}
+
+test "parser: #() rejects %N past MAX_FN_ARG before synthesizing parameters (clz#583)" {
+    // `%4000000000` fits a u32 and used to synthesize 4e9 symbols; the 20-digit
+    // one overflowed the parse and was silently read as a plain symbol.
+    const cases = [_]struct { src: []const u8, col: u32, lexeme: []const u8 }{
+        .{ .src = "#(%21)", .col = 3, .lexeme = "%21" },
+        .{ .src = "#(%4000000000)", .col = 3, .lexeme = "%4000000000" },
+        .{ .src = "#(%99999999999999999999)", .col = 3, .lexeme = "%99999999999999999999" },
+        .{ .src = "#(+ %1 [{:k '%4294967296}])", .col = 14, .lexeme = "%4294967296" },
+        .{ .src = "#(a [(%21)])", .col = 7, .lexeme = "%21" },
+    };
+    for (cases) |c| {
+        // A budget far below what one parameter per index would take.
+        var buf: [64 << 10]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        var p = try Parser.init(fba.allocator(), c.src, .{});
+        try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+        const d = p.diag.?;
+        try testing.expectEqualStrings("arg literal exceeds %20", d.msg.?);
+        try testing.expectEqualStrings(c.lexeme, d.lexeme);
+        try testing.expectEqual(@as(u32, 1), d.line);
+        try testing.expectEqual(c.col, d.col);
+        try testing.expect(!p.failedAtEnd());
+    }
+}
+
+test "parser: a map or set literal with a repeated key is a syntax error wherever it is read (clz#560)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // JVM 1.12.6 throws "Duplicate key: <key>" reading each of these.
+    const cases = [_]struct { src: []const u8, col: u32, key: []const u8 }{
+        .{ .src = "#{1 1}", .col = 5, .key = "1" },
+        .{ .src = "{:a 1 :a 2}", .col = 7, .key = ":a" },
+        .{ .src = "#{a a}", .col = 5, .key = "a" },
+        .{ .src = "{(f) 1 (f) 2}", .col = 8, .key = "(f)" },
+        .{ .src = "#{(rand) (rand)}", .col = 10, .key = "(rand)" },
+        .{ .src = "#{^:x a a}", .col = 9, .key = "a" },
+        .{ .src = "#{[^:x a] [a]}", .col = 11, .key = "[a]" },
+        // Metadata is no part of a key, on a collection literal either (clz#529).
+        .{ .src = "#{^:a {:k 1} {:k 1}}", .col = 14, .key = "{:k 1}" },
+        .{ .src = "{^:a {:k 1} 1 ^:b {:k 1} 2}", .col = 15, .key = "^:b {:k 1}" },
+        .{ .src = "#{^{:a 1} [1] ^{:b 2} [1]}", .col = 15, .key = "^{:b 2} [1]" },
+        .{ .src = "#{0.0 -0.0}", .col = 7, .key = "-0.0" },
+        .{ .src = "#{\"s\" \\c \"s\"}", .col = 10, .key = "\"s\"" },
+        .{ .src = "#{'a 'a}", .col = 6, .key = "'a" },
+        .{ .src = "#{@a @a}", .col = 6, .key = "@a" },
+        .{ .src = "#{{:k [1 #{2}]} {:k [1 #{2}]}}", .col = 17, .key = "{:k [1 #{2}]}" },
+        .{ .src = "#(#{% %})", .col = 7, .key = "%" },
+        // Never evaluated, read all the same.
+        .{ .src = "[#_#{1 1} 2]", .col = 8, .key = "1" },
+        .{ .src = "[#_{:a 1 :a 2}]", .col = 10, .key = ":a" },
+        .{ .src = "(comment {:a 1 :a 2})", .col = 16, .key = ":a" },
+        .{ .src = "#?(:cljs #{1 1} :clj 2)", .col = 14, .key = "1" },
+        .{ .src = "(when x #{1 1})", .col = 13, .key = "1" },
+        .{ .src = "`#{1 1}", .col = 6, .key = "1" },
+        .{ .src = "'{:a 1 :a 2}", .col = 8, .key = ":a" },
+        .{ .src = "#{1 2 3 4 5 6 7 8 9 10 11 12 [x] 14 [x]}", .col = 37, .key = "[x]" },
+        .{ .src = "{1 0 2 0 3 0 4 0 5 0 6 0 7 0 8 0 9 0 :k 0 11 0 :k 0}", .col = 48, .key = ":k" },
+        // Past PAIRWISE_MAX keys: the sorted path.
+        .{ .src = "#{0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 [x] 33 [x]}", .col = 96, .key = "[x]" },
+        .{ .src = "{0 0 1 0 2 0 3 0 4 0 5 0 6 0 7 0 8 0 9 0 10 0 11 0 12 0 13 0 14 0 15 0 16 0 17 0 18 0 19 0 20 0 21 0 22 0 23 0 24 0 25 0 26 0 27 0 28 0 29 0 30 0 31 0 :k 0 33 0 :k 0}", .col = 162, .key = ":k" },
+    };
+    for (cases) |c| {
+        var p = try Parser.init(a, c.src, .{});
+        try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+        const d = p.diag.?;
+        try testing.expectEqualStrings("Duplicate key", d.msg.?);
+        try testing.expectEqualStrings(c.key, d.lexeme);
+        try testing.expectEqual(@as(u32, 1), d.line);
+        try testing.expectEqual(c.col, d.col);
+        try testing.expect(!p.failedAtEnd());
+    }
+
+    // The JVM reads each of these: distinct forms, or forms that read as
+    // distinct values (a gensym per `#()` / `x#`, two regex patterns).
+    const reads = [_][]const u8{
+        "#{1 2}",                                                "{:a 1 :b 1}",  "#{a b}",            "#{:a ::a}",
+        "#{[a] [b]}",                                            "#{(f) (f 1)}", "#{\"1\" 1 \\1 :1}", "{:a {:a 1} :b {:a 1}}",
+        "#{#(inc %) #(inc %)}",                                  "#{`a# `a#}",   "#{#\"a\" #\"a\"}",  "#{[1 2] [2 1]}",
+        "#{nil false}",                                          "#{1 1.5}",     "#{a 'a}",           "#{}",
+        "#{1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20}",
+    };
+    for (reads) |src| {
+        var p = try Parser.init(a, src, .{});
+        _ = try p.parseAllAst();
+    }
+
+    // A `#(...)` is not the `(fn [%1] ...)` it reads as (the JVM gives it
+    // gensym parameters), on either side, pairwise or sorted (past
+    // `PAIRWISE_MAX` keys).
+    var filler: []const u8 = "";
+    var map_filler: []const u8 = "";
+    for (0..40) |k| {
+        filler = try std.fmt.allocPrint(a, "{s} {d}", .{ filler, k });
+        map_filler = try std.fmt.allocPrint(a, "{s} :k{d} 0", .{ map_filler, k });
+    }
+    for ([_][2][]const u8{
+        .{ "(fn [%1] (inc %1))", "#(inc %1)" },
+        .{ "(fn [%] (inc %))", "#(inc %)" },
+        .{ "(fn [%1 & %&] (f %1 %&))", "#(f %1 %&)" },
+        .{ "[(fn [%1] (inc %1))]", "[#(inc %1)]" },
+    }) |pair| {
+        for ([_][]const u8{ "", filler }) |more| {
+            for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |ix| {
+                const set = try std.mem.concat(a, u8, &.{ "#{", pair[ix[0]], " ", pair[ix[1]], more, "}" });
+                var ps = try Parser.init(a, set, .{});
+                _ = try ps.parseAllAst();
+                const map = try std.mem.concat(a, u8, &.{ "{", pair[ix[0]], " 1 ", pair[ix[1]], " 2", if (more.len > 0) map_filler else "", "}" });
+                var pm = try Parser.init(a, map, .{});
+                _ = try pm.parseAllAst();
+            }
+        }
+    }
+
+    // Several repeats: the first repeating key in source order, pairwise
+    // and sorted.
+    for ([_][]const u8{ "", filler }) |more| {
+        const src = try std.mem.concat(a, u8, &.{ "#{", more, " z y x w v b a b a}" });
+        var multi = try Parser.init(a, src, .{});
+        try testing.expectError(error.UnexpectedToken, multi.parseAllAst());
+        try testing.expectEqualStrings("b", multi.diag.?.lexeme);
+        try testing.expectEqual(@as(u32, @intCast(src.len - 3)), multi.diag.?.col);
+    }
+
+    // Past 128 keys the sort array moves from the stack to the scratch allocator.
+    var big: std.ArrayListUnmanaged(u8) = .empty;
+    try big.appendSlice(a, "#{");
+    for (0..1000) |i| try big.print(a, "k{d} ", .{i});
+    const distinct = try std.mem.concat(a, u8, &.{ big.items, "}" });
+    var ok = try Parser.init(a, distinct, .{});
+    _ = try ok.parseAllAst();
+    const repeated = try std.mem.concat(a, u8, &.{ big.items, "k500}" });
+    var bad = try Parser.init(a, repeated, .{});
+    try testing.expectError(error.UnexpectedToken, bad.parseAllAst());
+    try testing.expectEqualStrings("Duplicate key", bad.diag.?.msg.?);
+    try testing.expectEqualStrings("k500", bad.diag.?.lexeme);
+    try testing.expectEqual(@as(u32, @intCast(big.items.len + 1)), bad.diag.?.col);
+}
+
+/// Node pairs the duplicate-key check compares while parsing `src`.
+fn dupKeyWork(a: std.mem.Allocator, src: []const u8) !usize {
+    var p = try Parser.init(a, src, .{});
+    const before = reader.dup_keys.test_node_pairs;
+    _ = try p.parseAllAst();
+    return reader.dup_keys.test_node_pairs - before;
+}
+
+test "parser: the duplicate-key check's work is bounded on adversarial literals (clz#560)" {
+    // Wall time is not asserted; the count of node pairs compared is.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+
+    // 2,000 keys that collide in one bucket of the hash table an earlier
+    // version used (Wyhash, seed 0, tag byte 2 ++ i64; low 12 bits zero, so
+    // one slot of its 4,096): linear probing then, 1.8e9 probes at
+    // 60,000 keys. A sort has no bucket to aim at.
+    const n_flood = 2_000;
+    try src.appendSlice(a, "#_#{");
+    var found: usize = 0;
+    var i: i64 = 1;
+    while (found < n_flood) : (i += 1) {
+        var h = std.hash.Wyhash.init(0);
+        h.update(&.{2});
+        h.update(std.mem.asBytes(&i));
+        if (h.final() & 0xFFF != 0) continue;
+        try src.print(a, "{d} ", .{i});
+        found += 1;
+    }
+    try src.appendSlice(a, "}");
+    // n log2 n is 2.2e4; pdq stays within a small multiple of it.
+    try testing.expect(try dupKeyWork(a, src.items) < 40 * n_flood);
+
+    // 60,000 keys with one sketch (same class, length and ends): every
+    // comparison of the sort is a full one, and there are still O(n log n).
+    const n_tie = 60_000;
+    src.clearRetainingCapacity();
+    try src.appendSlice(a, "#{");
+    for (0..n_tie) |k| try src.print(a, "kkk{d:0>5}kkk ", .{k});
+    try src.appendSlice(a, "}");
+    try testing.expect(try dupKeyWork(a, src.items) < 40 * n_tie);
+
+    // A big key under 500 nested sets is not rewalked per level: each
+    // level's 9 keys differ at their first node.
+    const levels = 500;
+    const n_ints = 150_000;
+    src.clearRetainingCapacity();
+    for (0..levels) |_| try src.appendSlice(a, "#{0 1 2 3 4 5 6 7 ");
+    try src.appendSlice(a, "[");
+    for (0..n_ints) |k| try src.print(a, "{d} ", .{k});
+    try src.appendSlice(a, "]");
+    for (0..levels) |_| try src.appendSlice(a, "}");
+    // 9 keys with 9 sketches per level: no full comparison at all.
+    try testing.expectEqual(@as(usize, 0), try dupKeyWork(a, src.items));
+
+    // Up to PAIRWISE_MAX keys with one sketch (vectors of one length): every
+    // pair is compared in full, at most PAIRWISE_MAX^2 / 2 per literal.
+    const n_small = 2_000;
+    src.clearRetainingCapacity();
+    for (0..n_small) |_| {
+        try src.appendSlice(a, "#{");
+        for (0..32) |k| try src.print(a, "[0 1 2 3 {d}] ", .{k});
+        try src.appendSlice(a, "} ");
+    }
+    // One node pair for the vectors and one per element.
+    try testing.expectEqual(@as(usize, n_small * (32 * 31 / 2) * 6), try dupKeyWork(a, src.items));
+
+    // The remaining worst case: n keys sharing a long prefix cost
+    // O(n log n) comparisons of prefix length each, O(S log n) in all.
+    const n_keys = 20_000;
+    const prefix = 40;
+    src.clearRetainingCapacity();
+    try src.appendSlice(a, "#{");
+    for (0..n_keys) |k| {
+        try src.appendSlice(a, "[");
+        for (0..prefix) |j| try src.print(a, "{d} ", .{j});
+        try src.print(a, "{d}] ", .{k});
+    }
+    try src.appendSlice(a, "}");
+    // S = n_keys * (prefix + 2) nodes; log2 n is 14.3.
+    try testing.expect(try dupKeyWork(a, src.items) < 40 * n_keys * (prefix + 2));
+}
+
+test "literal decoders report values and malformed lexemes directly" {
+    const decodeInt = reader.parser.decodeInteger;
+    try testing.expectEqual(@as(i64, 15), decodeInt("017").integer);
+    try testing.expectEqual(@as(i64, 31), decodeInt("0x1f").integer);
+    try testing.expectEqual(@as(i64, 5), decodeInt("010/2").integer);
+    try testing.expectEqual(@as(i128, 1), decodeInt("2/4").ratio.numerator);
+    try testing.expectEqual(@as(u128, 2), decodeInt("2/4").ratio.denominator);
+    try testing.expect(decodeInt("08") == .invalid);
+    try testing.expect(decodeInt("3/0") == .invalid);
+
+    const decodeFloat = reader.parser.decodeFloat;
+    try testing.expectEqual(@as(f64, 3.5), decodeFloat("3.5").float);
+    try testing.expectEqualStrings("1.5", decodeFloat("+1.5M").big_decimal);
+    try testing.expect(std.math.isNan(decodeFloat("##NaN").float));
+    try testing.expect(decodeFloat("1e+") == .invalid);
+
+    try testing.expectEqual(@as(?u21, '\n'), reader.parser.decodeCharacter("\\newline"));
+    try testing.expectEqual(@as(?u21, 'A'), reader.parser.decodeCharacter("\\u0041"));
+    try testing.expectEqual(@as(?u21, null), reader.parser.decodeCharacter("\\uD800"));
+
+    const unescaped = try Parser.unescape(testing.allocator, "a\\nb");
+    defer testing.allocator.free(unescaped);
+    try testing.expectEqualStrings("a\nb", unescaped);
+    try testing.expectError(error.BadEscape, Parser.unescape(testing.allocator, "\\q"));
+}
+
+test "parser syntax: multiple forms, discards, and wrappers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { src: []const u8, tags: []const ast.NodeTag }{
+        .{ .src = "nil true false 42 \"s\"", .tags = &.{ .nil, .boolean, .boolean, .integer, .string } },
+        .{ .src = "#_ x y", .tags = &.{.symbol} },
+        .{ .src = "'#_ a b", .tags = &.{.quote} },
+        .{ .src = "(a #_ b c)", .tags = &.{.list} },
+        .{ .src = "[1 #_ 2 3]", .tags = &.{.vector} },
+        .{ .src = "{:a 1 :b 2} #{x y}", .tags = &.{ .map, .set } },
+        .{ .src = "#inst \"2020-01-01\" #:ns{:a 1}", .tags = &.{ .tagged_literal, .namespaced_map } },
+    };
+    for (cases) |case| {
+        var p = try Parser.init(arena.allocator(), case.src, .{});
+        const tree = try p.parseAllAst();
+        try testing.expectEqual(case.tags.len, tree.roots().len);
+        for (case.tags, tree.roots()) |tag, id| try testing.expectEqual(tag, tree.node(id).tag);
+    }
+    var p = try Parser.init(arena.allocator(), "(a #_ b c) [1 #_ 2 3] '#_ a b", .{});
+    const tree = try p.parseAllAst();
+    try testing.expectEqual(@as(usize, 2), tree.children(tree.roots()[0]).len);
+    try testing.expectEqual(@as(usize, 2), tree.children(tree.roots()[1]).len);
+    try testing.expectEqualStrings("b", tree.symbolName(tree.children(tree.roots()[2])[0]));
+}
+
+test "parser syntax: numeric spellings follow JVM octal, radix, and ratio rules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const good = [_]struct { src: []const u8, value: i64 }{
+        .{ .src = "0", .value = 0 },
+        .{ .src = "00", .value = 0 },
+        .{ .src = "-0", .value = 0 },
+        .{ .src = "017", .value = 15 },
+        .{ .src = "-017", .value = -15 },
+        .{ .src = "+017", .value = 15 },
+        .{ .src = "0777", .value = 511 },
+        .{ .src = "08/2", .value = 4 },
+        .{ .src = "010/2", .value = 5 },
+        .{ .src = "0x1F", .value = 31 },
+        .{ .src = "8r17", .value = 15 },
+        .{ .src = "36rZ", .value = 35 },
+        .{ .src = "2r1000000000000000000000000000000", .value = 1073741824 },
+    };
+    for (good) |case| {
+        var p = try Parser.init(arena.allocator(), case.src, .{});
+        const tree = try p.parseAllAst();
+        try testing.expectEqual(case.value, tree.integerValue(tree.roots()[0]));
+    }
+    for ([_][]const u8{ "08", "09", "-08", "+08", "018", "0178", "08N", "019N", "08r17", "0r0", "00r1", "37r1", "1r0", "3/0" }) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    }
+}
+
+test "parser syntax: valid function placeholders and invalid indices" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(@as(u32, 20), reader.parser.MAX_FN_ARG);
+    for ([_][]const u8{ "#(+ % %2 %&)", "#(%20)", "[ % %1 %& %x ]" }) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        const tree = try p.parseAllAst();
+        try testing.expectEqual(@as(usize, 1), tree.roots().len);
+    }
+    for ([_][]const u8{ "#(%x)", "#(%+1)", "#(%1_0)", "#(%-1)", "#(%0)", "#(%020)", "#(%&x)", "#(a %%)", "#(%21)" }) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    }
+}
