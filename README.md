@@ -1,65 +1,68 @@
-# clz-reader
+<h1 align="center">clz-reader</h1>
+<p align="center">Clojure and EDN reader for Zig programs: source text in, an index-based syntax tree with line and column out.</p>
+<p align="center">
+  <b>Stage:</b> beta · <b>Target:</b> personal · <b>License:</b> <a href="LICENSE">Apache-2.0</a>
+  <br>
+  <a href="#installation">Installation</a> · <a href="#usage">Usage</a> · <a href="#comparison">Comparison</a> · <a href="docs/DEVELOPMENT.md">Development</a>
+</p>
 
-A Clojure and EDN reader in Zig 0.17: source text in, an index-based syntax tree out. It is the
-reader of [clz](https://fg.jo/art/clz), carved out so that it can be built, tested and versioned
-without the interpreter around it. It has no dependency beyond `std` and knows nothing about a
-runtime value model; turning the tree into values is the embedder's job (in clz that is
-`src/zig/reader/datum.zig`).
-
-## Shape
-
-Reading is two stages with an explicit boundary between them, so that a caller can keep, share or
-parallelize either one.
-
-Stage 1 lexes the whole input into a token tape (`tape.Tape`): structure-of-arrays `tags`,
-`starts` and `ends` indexing into the source, plus newline offsets from which line and column are
-derived on demand. `tape_index` is its SIMD front end, checked against the scalar `lexer`, and
-`par_tape.build` produces the same tape on a `work_pool.WorkPool`.
-
-Stage 2 parses a tape into an `ast.Ast`: a node pool with side tables for payloads and child
-ranges, addressed by `NodeId`. `parser.Parser` is recursive descent with one function per grammar
-rule; `par_parse.parseAllAstPar` splits the tape at top-level boundaries (`pairs`, `chunker`) and
-returns a tree element-wise equal to the sequential one, falling back to it whenever the input
-does not split.
-
-Around those sit `form_tracker` (is this byte stream a complete form yet, for REPLs and stream
-reads), `form_skip` (drop the rest of a form a stream read rejected), `dup_keys` (duplicate map
-and set keys on the tree) and `parinfer` (closers inferred from indentation).
-
-`grammar.edn` is the grammar of record, an executable scannerless CFG. The Earley engine that
-runs it lives in clz, so the oracle that holds this parser to the grammar is clz's
-`zig build oracle-reader`.
-
-## Use
-
-```zig
-const reader = @import("clz_reader");
-
-var p = try reader.parser.Parser.init(arena, source, .{});
-const tree = p.parseAllAst() catch |err| {
-    const d = p.diag.?; // first error: token, 1-based line and column, message
-    return report(err, d);
-};
-for (tree.roots()) |id| switch (tree.node(id).tag) {
-    .list, .vector, .map, .set => walk(tree.children(id)),
-    .symbol => use(tree.symbolName(id)),
-    else => {},
-};
+```clojure
+(defn shout [s] #?(:clj (str/upper-case s) :cljs s))
 ```
 
-`Options.dialect = .edn` rejects source-only syntax; `Options.read_cond` controls `#?`/`#?@` (`.preserve` keeps them as tagged nodes), `Options.features` adds reader-conditional features, and `Options.read_eval = .pass` hands `#=form` to the caller as a tagged node instead of failing.
-For large inputs build the tape with `par_tape.build` and parse it with
-`par_parse.parseAllAstPar`; both take an optional pool and are sequential below
-`par_tape.MIN_BYTES` and `par_parse.MIN_TOKENS`.
+```text
+list 2:1
+  symbol 2:2 defn
+  symbol 2:7 shout
+  vector 2:13
+    symbol 2:14 s
+  tagged_literal 2:17
+    symbol 2:17 ?
+    list 2:19
+…
+```
 
-Every entry point takes its allocators. The parallel and tape-first paths take two: a long-lived
-one for what the result keeps and a scratch one, with a real `free`, for transient state
-(`docs/adr/0002-reader-takes-a-scratch-allocator.md`). `Parser.init` is the single-allocator
-convenience for a caller whose arena dies with the parse.
+<p align="center"><sub>Part of the tree the <a href="#usage">Usage</a> example prints for one form, read with <code>read_cond = .preserve</code>.</sub></p>
 
-## Consume
+> [!WARNING]
+> **Beta.** The Zig API changes without deprecation: parser options and the work-pool hook changed in October 2026, and no release is tagged, so pin a commit. clz and sedn depend on it, and CI runs 248 tests, a 200,000-case slice of the stage-1 fuzzer and clz's own reader suites on every push and pull request to `main`. It leaves beta with a tagged 1.0 whose API is held stable.
 
-`zig fetch --save git+https://fg.jo/art/clz-reader#<commit>` writes the pin into `build.zig.zon`; then:
+## Rationale
+
+clz, a Clojure interpreter in Zig, needs to read Clojure source the way the JVM reader does: `#()` becomes `fn*`, numbers and characters decode to the values the JVM reads, and errors carry its wording (`Invalid number: 1x`). The Zig EDN libraries listed under [Comparison](#comparison) read EDN only, so clz grew its own reader, held to an executable grammar (`grammar.edn`) and built for large inputs with a SIMD lexer and a parallel parse. It was carved out of clz into this package so that it can be built, tested and versioned without the interpreter, and so that other Zig tools read the same syntax; [sedn](https://github.com/artmsh/sedn), an EDN editor, is the second consumer. The reader stops at the syntax tree, because turning forms into values depends on the embedder's value model (in clz that is a separate lowering pass).
+
+## Features
+
+- Reads the full Clojure reader syntax, including syntax quote, `#()`, metadata, reader conditionals, tagged literals, namespaced maps, regexes, ratios and big numbers; `Options.dialect = .edn` restricts it to EDN.
+- Gives every node a byte span with 1-based line and column, and reports the first error with its line, column and the JVM reader's message.
+- Resolves `#?` and `#?@` against `:clj`, `:default` and caller-supplied features, or keeps them unresolved with `read_cond = .preserve`; `read_eval = .pass` hands `#=form` to the caller.
+- Lexes with NEON on arm64 and an SSSE3 classifier on x86_64 (picked at run time), checked against the scalar lexer by a differential fuzzer.
+- Builds the tape and parses on a caller's worker pool (the tape from 64 KiB, the parse from 4096 tokens) and returns a tree element-wise equal to the sequential parse, falling back to it when the input does not split.
+- Tells a REPL whether the bytes so far hold a complete form (`form_tracker`), rejects duplicate map keys and set elements, and infers closers from indentation (`parinfer`).
+
+## Comparison
+
+Compared with two Zig EDN libraries, at [edn-data](https://github.com/archaistvolts/edn-data) tag 0.15.1 and [zeal](https://github.com/earthfail/zeal) v0.0.3, from their READMEs.
+
+| | clz-reader | edn-data | zeal |
+|---|---|---|---|
+| Reads | Clojure source and EDN | EDN | EDN |
+| Result | index-based syntax tree with spans | `Result` tree, or a typed `T` via `parseFromSlice(T)` | `Edn` values |
+| Tagged literals | `tagged_literal` nodes | handler per tag | handler per tag (`data_readers`) |
+| Comments and whitespace | no nodes | kept with `Options.whitespace` | not stated |
+| Writes EDN back | no | `formatter(src)` | `Edn.serialize` |
+| Comptime parsing | no comptime entry point | `parseFromSliceComptime` | not stated |
+| License | Apache-2.0 | MIT | GPL-3.0 |
+
+A program that reads EDN configuration or data into Zig structs, at run time or at comptime, and may write it back, is better served by edn-data; clz-reader fits when the input is Clojure source or when positions matter.
+
+## Installation
+
+Requires Zig 0.17.0 or later (`minimum_zig_version`); the package has no dependency beyond `std`. There are no tagged releases; `zig fetch` pins the current commit in `build.zig.zon`:
+
+```sh
+zig fetch --save git+https://github.com/artmsh/clz-reader
+```
 
 ```zig
 // build.zig
@@ -69,32 +72,110 @@ module.addImport("clz_reader", b.dependency("clz_reader", .{
 }).module("clz_reader"));
 ```
 
-Optimize mode is per module: pass the consumer's, or a `safe` program will carry a `debug`
-reader.
+Optimize mode is per module: pass the consumer's, or a `safe` program will carry a `debug` reader.
 
-## Threads
+## Usage
 
-A `WorkPool` blocks through the process-wide `std.Io` (`src/sync.zig`): the test runner's under
-`zig test`, `std.Options.debug_io` otherwise. Workers inherit the scheduling attributes of
-whichever thread created the pool; an owner that wants a fixed policy passes `on_start` to
-`WorkPool.createWith` or to `LazyWorkPool.init`. The pool needs
-64-bit atomics (`work_pool.SUPPORTED`); on a 32-bit target the parallel paths compile to the
-sequential ones.
+This program prints an outline of every form it reads:
 
-## Develop
+```zig
+const std = @import("std");
+const reader = @import("clz_reader");
+const Ast = reader.ast.Ast;
 
-`zig build test` runs the tests against `test/corpus/`, a frozen snapshot of clz's `.clj` sources.
-`zig build test-reader-behavior` runs the syntax-level lexer and parser cases ported from clz.
-CI also checks out the fixed clz commit in `.forgejo/workflows/ci.yml` and runs its
-`zig build oracle-reader test-reader` against the proposed reader tree. Advance that commit
-deliberately when clz's reader tests change.
-`test/corpus/SOURCE` records the exact clz commit and copied paths. Refresh the snapshot when clz
-adds reader-relevant syntax, and review it at least once per quarter. From a clean clz checkout,
-run `scripts/refresh-corpus.sh <path-to-clz-checkout>`. The script replaces both source trees,
-updates `corpus_lib.FILES` and `SOURCE`, and leaves the result as a reviewable diff. Run
-`zig build test` before and after the refresh, then commit the corpus change on its own.
-Keep non-clz adversarial fixtures outside `test/corpus/` so a refresh cannot overwrite them.
-`zig build test-work-pool` re-runs the pool's park/wake stress uncached, and
-`zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]` is the stage-1 differential fuzzer
-(built safe). Issue numbers in comments and commit messages (`clz#NNN`) refer to the clz tracker,
-where this code grew up; the history before the split is the clz history of these files.
+pub fn main() !void {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+
+    const source =
+        \\(ns demo (:require [clojure.string :as str]))
+        \\(defn shout [s] #?(:clj (str/upper-case s) :cljs s))
+        \\{:id #uuid "00000000-0000-0000-0000-000000000000", :tags #{:a :b}}
+    ;
+    const opts: reader.parser.Options = .{ .read_cond = .preserve };
+    var p = try reader.parser.Parser.init(arena.allocator(), source, opts);
+    const tree = p.parseAllAst() catch |err| {
+        const d = p.diag.?;
+        std.debug.print("{d}:{d}: {s}\n", .{ d.line, d.col, d.msg orelse @errorName(err) });
+        return err;
+    };
+    for (tree.roots()) |id| outline(&tree, id, 0);
+}
+
+fn outline(tree: *const Ast, id: reader.ast.NodeId, depth: usize) void {
+    const n = tree.node(id);
+    for (0..depth) |_| std.debug.print("  ", .{});
+    std.debug.print("{t} {d}:{d}", .{ n.tag, n.span.start_line, n.span.start_col });
+    switch (n.tag) {
+        .symbol => std.debug.print(" {s}", .{tree.symbolName(id)}),
+        .keyword => std.debug.print(" :{s}", .{tree.keywordValue(id)}),
+        .string => std.debug.print(" \"{s}\"", .{tree.stringValue(id)}),
+        else => {},
+    }
+    std.debug.print("\n", .{});
+    switch (n.tag) {
+        .list, .vector, .map, .set, .tagged_literal => {
+            for (tree.children(id)) |c| outline(tree, c, depth + 1);
+        },
+        else => {},
+    }
+}
+```
+
+```text
+list 1:1
+  symbol 1:2 ns
+  symbol 1:5 demo
+  list 1:10
+    keyword 1:11 :require
+    vector 1:20
+      symbol 1:21 clojure.string
+      keyword 1:36 :as
+      symbol 1:40 str
+…
+map 3:1
+  keyword 3:2 :id
+  tagged_literal 3:6
+    symbol 3:6 uuid
+    string 3:12 "00000000-0000-0000-0000-000000000000"
+  keyword 3:52 :tags
+  set 3:58
+    keyword 3:60 :a
+    keyword 3:63 :b
+```
+
+With `#{:a :a}` in place of `#{:a :b}` the read fails at the second `:a`:
+
+```text
+3:63: Duplicate key
+```
+
+For large inputs build the tape with `par_tape.build` and parse it with `par_parse.parseAllAstPar`; both take an optional pool and are sequential below `par_tape.MIN_BYTES` and `par_parse.MIN_TOKENS`.
+
+Every entry point takes its allocators. The parallel and tape-first paths take two: a long-lived one for what the result keeps and a scratch one, with a real `free`, for transient state ([ADR 0002](docs/adr/0002-reader-takes-a-scratch-allocator.md)). `Parser.init` is the single-allocator convenience for a caller whose arena dies with the parse. The worker pool's threading model is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#threads).
+
+Reading is two stages, a token tape and then a tree, with an explicit boundary so that a caller can keep, share or parallelize either; the module map is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#shape).
+
+## Scope
+
+Built for clz and sedn and published as-is: issues on GitHub are read, but no response or fix is promised. It suits Zig programs that need Clojure or EDN source as a tree with positions; for EDN data straight into Zig structs see [Comparison](#comparison).
+
+## Limitations
+
+- The oracle that holds the parser to `grammar.edn` (an Earley engine) and clz's reader suites live in clz, which is not public; outside the author's CI only `zig build test` and the fuzzer run.
+- The tree has no nodes for comments and whitespace, and nothing writes a tree back to text.
+- The parallel paths need 64-bit atomics (`work_pool.SUPPORTED`); on a 32-bit target they compile to the sequential ones.
+- CI runs on Linux only. The suite also passes on macOS arm64 (247 of 248, the SSSE3 test skipped); Windows is untested.
+
+## Development
+
+```sh
+zig build test
+zig build fuzz-tape -- --cases 200000
+```
+
+```text
+Build Summary: 25/25 steps succeeded; 247/248 tests passed (1 skipped)
+```
+
+`zig build test` reads `test/corpus/`, a frozen snapshot of clz's `.clj` sources; `fuzz-tape` is the stage-1 differential fuzzer, built safe, and 200,000 cases is the slice CI runs. The other build steps, the corpus refresh procedure and the CI gate against clz are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
