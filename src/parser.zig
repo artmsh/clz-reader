@@ -267,6 +267,10 @@ pub const Parser = struct {
     child_stack: std.ArrayListUnmanaged(ast.NodeId),
     /// True while the body of a `#(` is parsed: a `#(` there is an error.
     in_fn_literal: bool = false,
+    /// The parameters that body has named so far (`noteFnArg`): the largest
+    /// `%N`, and whether `%&` is one.
+    fn_max: u32 = 0,
+    fn_rest: bool = false,
     /// Set by the first `fail()` call. Deepest failing frame wins because outer
     /// frames only propagate via `try`; they never call `fail()` themselves.
     diag: ?Diagnostic = null,
@@ -855,7 +859,9 @@ pub const Parser = struct {
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        if (!isValidIn(self.opts.dialect, tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
+        if (self.in_fn_literal and tok.token.lexeme[0] == '%')
+            try self.noteFnArg(tok, tok.token.lexeme)
+        else if (!isValidIn(self.opts.dialect, tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
         const name = try self.atom(tok.token.lexeme);
         return self.tree.appendSymbol(name, tok.span) catch return error.OutOfMemory;
     }
@@ -1002,7 +1008,9 @@ pub const Parser = struct {
         const tag_name = tok.token.lexeme[1..]; // strip '#'
         if (self.opts.dialect == .edn and tag_name[0] < 0x80 and !std.ascii.isAlphabetic(tag_name[0])) return self.failAtom(tok, .{ .msg = NO_DISPATCH, .detail = .lexeme, .part = tag_name[0..1] });
         if (readsAsAtom(tag_name)) return self.failAtom(tok, .{ .msg = TAG_NOT_SYMBOL });
-        if (!isValidIn(self.opts.dialect, tag_name)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = tag_name });
+        if (self.in_fn_literal and tag_name[0] == '%')
+            try self.noteFnArg(tok, tag_name)
+        else if (!isValidIn(self.opts.dialect, tag_name)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = tag_name });
         const tag_node = self.tree.appendSymbol(try self.atom(tag_name), tok.span) catch return error.OutOfMemory;
         // Require a following form; a dangling `#foo` at EOF/terminator fails
         // cleanly via parseFormAst.
@@ -1078,6 +1086,8 @@ pub const Parser = struct {
         if (self.in_fn_literal) return self.failMsgAt(open.span, NESTED_FN_LITERAL);
         self.in_fn_literal = true;
         defer self.in_fn_literal = false;
+        self.fn_max = 0;
+        self.fn_rest = false;
         // '#(' already consumed the opening paren. Parse all forms until ')' and
         // wrap them into a single list node: #(f x y) → body list = (f x y).
         const scratch_start = self.child_stack.items.len;
@@ -1094,11 +1104,9 @@ pub const Parser = struct {
         const body_list = self.tree.appendChildren(.list, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(scratch_start);
 
-        // Walk the body for the largest `%N` and for `%&`. `max_n` <=
-        // MAX_FN_ARG: a larger `%N` fails here, before any name is made.
-        var max_n: u32 = 0;
-        var has_rest: bool = false;
-        try self.collectFnLiteralArgs(body_list, &max_n, &has_rest);
+        // `max_n` <= MAX_FN_ARG: a larger `%N` failed where it was read.
+        const max_n = self.fn_max;
+        const has_rest = self.fn_rest;
 
         // Slot 0 is the rest parameter's name, slot N the Nth parameter's.
         var names: [MAX_FN_ARG + 1][]const u8 = undefined;
@@ -1157,30 +1165,17 @@ pub const Parser = struct {
         return fnArgIndex(name);
     }
 
-    fn collectFnLiteralArgs(self: *Parser, node_id: ast.NodeId, max_n: *u32, has_rest: *bool) ParseError!void {
-        const n = self.tree.node(node_id);
-        switch (n.tag) {
-            .symbol => {
-                const name = self.tree.symbolName(node_id);
-                if (name.len == 0 or name[0] != '%') return;
-                const slot = fnArgSlot(name) orelse return self.failMsgAt(n.span, BAD_FN_ARG);
-                if (slot == 0) {
-                    has_rest.* = true;
-                    return;
-                }
-                if (slot > MAX_FN_ARG) return self.failMsgAt(n.span, FN_ARG_TOO_LARGE);
-                if (slot > max_n.*) max_n.* = slot;
-            },
-            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta, .namespaced_map, .tagged_literal => {
-                for (self.tree.children(node_id)) |child_id| {
-                    try self.collectFnLiteralArgs(child_id, max_n, has_rest);
-                }
-            },
-            .nil, .boolean, .integer, .float, .character, .string, .ratio, .big_int, .big_decimal, .regex, .keyword, .auto_keyword => {},
-        }
+    /// Counts the `%…` symbol `name`, read as (part of) `tok` inside a
+    /// `#()`, among its parameters, or fails if it is none. A parameter
+    /// counts where it is read, as on the JVM: one in a form that is dropped
+    /// (`#_%2`, a branch not taken) too.
+    fn noteFnArg(self: *Parser, tok: SpannedToken, name: []const u8) ParseError!void {
+        const slot = fnArgSlot(name) orelse return self.failAtom(tok, .{ .msg = BAD_FN_ARG, .part = name });
+        if (slot > MAX_FN_ARG) return self.failAtom(tok, .{ .msg = FN_ARG_TOO_LARGE, .part = name });
+        if (slot == 0) self.fn_rest = true else self.fn_max = @max(self.fn_max, slot);
     }
 
-    /// Gives every arg literal `collectFnLiteralArgs` accepted the name of
+    /// Gives every arg literal `noteFnArg` accepted the name of
     /// its parameter. O(nodes of the body).
     fn renameFnLiteralArgs(self: *Parser, node_id: ast.NodeId, names: *const [MAX_FN_ARG + 1][]const u8) void {
         const n = self.tree.node(node_id);
