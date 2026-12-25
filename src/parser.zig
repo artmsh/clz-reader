@@ -9,7 +9,7 @@ const dup_keys = @import("dup_keys.zig");
 
 /// Reader conditional features recognized at read time. Source order within a
 /// `#?` form determines first-match precedence; this set just tells us which
-/// keywords are "active". Design (removed in clz#284): git show 38d6080:docs/archive/specs/2026-04-24-reader-conditionals-design.md
+/// keywords are "active".
 const ACTIVE_FEATURES = std.StaticStringMap(void).initComptime(.{
     .{ "clz", {} },
     .{ "clj", {} },
@@ -32,8 +32,7 @@ pub const NESTED_FN_LITERAL = "Nested #()s are not allowed";
 pub const BAD_FN_ARG = "arg literal must be %, %& or %integer";
 /// Most bytes of a synthesized parameter name: `rest__4294967295#`.
 pub const FN_ARG_NAME_MAX = "rest__".len + 10 + 1;
-/// `Diagnostic.msg` of a number token with no value (`08`, `37r1`, `3/0`),
-/// the JVM reader's wording.
+/// `Diagnostic.msg` of a number token with no value (`08`, `37r1`).
 pub const INVALID_NUMBER = "Invalid number";
 /// `Diagnostic.msg` of the other atoms with no value, in the JVM reader's
 /// words. The comment names the `Detail` each comes with.
@@ -137,8 +136,8 @@ pub const Options = struct {
     /// AST atom payloads (symbols, keywords, unescape-free strings, regexes,
     /// big numbers) alias the source instead of being copied. Only for a
     /// caller that lowers the AST while the source is alive and keeps no AST
-    /// slice afterwards (value reads: `edn_builtins.readAttempt`). The
-    /// compiler keeps AST names in chunks, so it parses with the default.
+    /// slice afterwards, as clz's `read-string` does; its compiler keeps
+    /// names, so it parses with the default.
     borrow_source: bool = false,
     /// Most `parseFormAstOpt` frames that may nest (every recursion passes
     /// through it). A form nested deeper fails with "Nesting too deep".
@@ -157,20 +156,18 @@ pub const Options = struct {
     tagged_data: bool = false,
 };
 
-/// Deepest nesting any read accepts (clz#540): source files, `require`,
-/// `read-string`, `clojure.edn/read-string` and `(read)` all parse with it,
-/// so input nested deeper is a syntax error instead of a stack overflow.
-/// One level is one `parseFormAstOpt` frame: a collection, a prefix (`'x`,
-/// `@x`, `#_x`, `#tag x`) or each `^m` of a metadata chain.
+/// `Options.max_depth` unless the caller sets it (clz#540): input nested
+/// deeper is a syntax error instead of a stack overflow. One level is one
+/// `parseFormAstOpt` frame: a collection, a prefix (`'x`, `@x`, `#_x`,
+/// `#tag x`), a `#?(...)`, each `^m` of a metadata chain, and the innermost
+/// atom. So 512 nested empty vectors are read, and 512 around a `1` are not.
 ///
-/// Sized for the smallest stack a read runs on, the 8 MiB main thread
-/// (futures and `thread` get 16 MiB), in a Debug build, whose frames are the
-/// largest. Every consumer of a value this deep must fit as well: lowering
-/// (`datum.lower`), printing, `=`, and compiling the form. Measured there
-/// (2026-10): the data consumers still run at twice this depth; the
-/// compiler does for plain forms, but overflows between 1.5x and 2x under
-/// `when` or syntax-quote and between 1x and 1.25x under `for`.
-/// clz's `src/zig/reader/CONTEXT.md` has the numbers.
+/// Sized for an 8 MiB main thread in a debug build, whose frames are the
+/// largest. Every consumer of a value this deep must fit as well: lowering,
+/// printing, `=`, and compiling the form. Measured in clz (2026-10): the data
+/// consumers still run at twice this depth; the compiler does for plain
+/// forms, but overflows between 1.5x and 2x under `when` or syntax-quote and
+/// between 1x and 1.25x under `for`.
 pub const MAX_DEPTH: u32 = 512;
 
 /// First parse error encountered, with the offending token's lexeme and 1-based
@@ -185,7 +182,7 @@ pub const Diagnostic = struct {
     /// (lowering failures: duplicate key, bad metadata, tags). Contract: any
     /// message reachable from `parseAllAst` is static (it outlives the parser —
     /// `par_parse` copies the diagnostic out of a parser it then deinits).
-    /// Only `failMsgAt`, used by datum lowering, may pass a parser-allocator-
+    /// Only `failMsgAt`, for a caller's lowering, may pass a parser-allocator-
     /// owned message (valid until the parser's `deinit`).
     msg: ?[]const u8 = null,
     /// What completes `msg` (`writeMessage`).
@@ -196,9 +193,9 @@ pub const Diagnostic = struct {
     /// complete the form (`Parser.failedAtEnd`).
     at_end: bool = false,
 
-    /// `msg` with what completes it, the JVM reader's wording: `Invalid
-    /// number: 1x`, `Unsupported escape character: \q`. Nothing if `msg` is
-    /// null.
+    /// `msg` with what completes it: `Invalid number: 1x`, `Unsupported
+    /// escape character: \q`. The JVM reader's wording but for the messages
+    /// docs/features.md lists. Nothing if `msg` is null.
     pub fn writeMessage(self: Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll(self.msg orelse return);
         switch (self.detail) {
@@ -236,13 +233,14 @@ pub const Fault = struct {
 
 /// Whole-source parses this process has started: each `Parser.parseAllAst`,
 /// plus each parallel `par_parse.parseAllAstPar` that did not fall back to it.
-/// A test/debug hook (clz#565): `CLZ_CACHE_DEBUG` reports how many of these a
-/// script run spent on its own source. Lock-free, `.monotonic`: a counter
+/// A test/debug hook (clz#565): clz's `CLZ_CACHE_DEBUG` reports how many of
+/// these a script run spent on its own source. Lock-free, `.monotonic`: a counter
 /// nothing synchronizes on.
 pub var whole_parses: std.atomic.Value(u32) = .init(0);
 
 /// Where a parse picks up after a reader that read every token before that
-/// point without error (the direct reader, `direct.zig`) and could not go on.
+/// point without error (clz's `direct.zig`, which builds values straight from
+/// the tape) and could not go on.
 /// `Parser.firstErrorAt` looks for the parser's own error there, so a read
 /// that fails late does not parse the whole tape again to say so (clz#587).
 pub const Resume = union(enum) {
@@ -1067,8 +1065,8 @@ pub const Parser = struct {
         const tok = self.bump(); // consume `#:...` (lexeme includes leading '#')
         const spec = tok.token.lexeme[1..]; // strip '#'; keeps leading ':' (":ns" / "::" / "::alias")
         const spec_node = self.tree.appendSymbol(try self.atom(spec), tok.span) catch return error.OutOfMemory;
-        // A map literal must follow. Namespace resolution + key qualification
-        // happen at lowering (`datum.lower`, or the compiler's AST walk).
+        // A map literal must follow. Resolving the namespace and qualifying the
+        // keys is the caller's.
         if (self.current.tag != .lbrace) return self.failUnlessEof(NS_MAP_NO_MAP);
         if (invalidMapNs(spec)) |name| return self.failAtom(tok, .{ .msg = NS_MAP_NS, .detail = .lexeme, .part = name });
         const map_node = try self.parseMapAst(dup_keys.specNs(spec));
@@ -1284,7 +1282,7 @@ pub const Parser = struct {
     }
 
     /// `unescapeFault` for a caller that only needs to know there is no
-    /// value. Shared with `direct.zig` (clz#466).
+    /// value, such as clz's `direct.zig` (clz#466).
     pub fn unescapeIn(dialect: Dialect, allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
         var fault: Fault = .{};
         return unescapeFault(dialect, allocator, raw, &fault);
@@ -1414,7 +1412,7 @@ pub const Parser = struct {
 };
 
 // --- Atom decoders (clz#466) ------------------------------------------------
-// Token lexeme → literal value, shared by the AST parser above and the direct
+// Token lexeme → literal value, shared by the AST parser above and clz's direct
 // value reader (`direct.zig`), so both read every atom identically. Pure: no
 // allocation; a big-number payload is a slice of the lexeme (or, for a ratio
 // that reduced to an integer outside i64, a magnitude the caller formats).

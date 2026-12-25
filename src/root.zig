@@ -38,5 +38,5 @@ pub const unpoisoned = @import("unpoisoned.zig");
 pub const form_tracker = @import("form_tracker.zig");
 /// Skips the rest of a form a stream read rejected.
 pub const form_skip = @import("form_skip.zig");
-/// Indentation-driven bracket inference.
+/// Appends the closers a text lacks at its end.
 pub const parinfer = @import("parinfer.zig");

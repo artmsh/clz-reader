@@ -1,86 +1,84 @@
+//! Closes the brackets a person left open at the end of a text, as a REPL
+//! wants it for `(+ 1 2`. The name is Parinfer's; indentation is not read.
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Lexer = @import("lexer.zig").Lexer;
+const pairs = @import("pairs.zig");
+const parser = @import("parser.zig");
+const openComment = @import("form_tracker.zig").openComment;
 
-const ScanState = enum { normal, in_string, escaped, in_comment };
+pub const Error = error{
+    OutOfMemory,
+    SourceTooLarge,
+    /// A closer that does not close the innermost open bracket.
+    MismatchedBracket,
+    /// The input ends inside a string or regex.
+    UnterminatedString,
+    /// The input ends right after a `\`.
+    UnterminatedCharacter,
+    /// Closers alone do not make the input readable: a form is missing
+    /// (`(a '`, `{:a`), or the input is wrong as it is (`(08`). A parse of
+    /// the input says where.
+    Unreadable,
+};
 
-pub const ParenEntry = struct { opener: u8, col: u32 };
+/// `input` with the closers it lacks appended, innermost first, after a line
+/// feed if it ends in a comment; a copy of `input` if it lacks none. The
+/// reader accepts the result with its default `Options`; only a text nested
+/// past `Options.max_depth` is returned without that check. The first bracket,
+/// string or character error of the text is reported before `Unreadable`.
+/// The caller owns the result. O(n) time and space.
+pub fn indentMode(input: []const u8, alloc: Allocator) Error![]u8 {
+    return indentModeWith(input, alloc, .{});
+}
 
-/// Infer closing brackets from indentation (REPL append mode).
-/// Appends missing closers at EOF in innermost-first order.
-/// Caller owns returned slice.
-/// Returns error.MismatchedBracket on invalid input.
-pub fn indentMode(input: []const u8, alloc: std.mem.Allocator) ![]u8 {
-    // Manual stack (std.BoundedArray removed in Zig 0.16).
-    var stack: [64]ParenEntry = undefined;
-    var stack_len: usize = 0;
-
-    var state: ScanState = .normal;
-    var col: u32 = 0;
-
-    for (input) |ch| {
-        switch (state) {
-            .normal => switch (ch) {
-                '(', '[', '{' => {
-                    if (stack_len >= 64) return error.MismatchedBracket;
-                    stack[stack_len] = .{ .opener = ch, .col = col };
-                    stack_len += 1;
-                },
-                ')' => {
-                    if (stack_len == 0) return error.MismatchedBracket;
-                    stack_len -= 1;
-                    if (stack[stack_len].opener != '(') return error.MismatchedBracket;
-                },
-                ']' => {
-                    if (stack_len == 0) return error.MismatchedBracket;
-                    stack_len -= 1;
-                    if (stack[stack_len].opener != '[') return error.MismatchedBracket;
-                },
-                '}' => {
-                    if (stack_len == 0) return error.MismatchedBracket;
-                    stack_len -= 1;
-                    if (stack[stack_len].opener != '{') return error.MismatchedBracket;
-                },
-                '"' => state = .in_string,
-                ';' => state = .in_comment,
-                '\n' => {
-                    col = 0;
-                    continue;
-                },
-                else => {},
+/// `indentMode` for a text that will be read with `opts`: they decide, for
+/// one, whether `{:a #?(:cljs 1)` has a value for `:a`.
+pub fn indentModeWith(input: []const u8, alloc: Allocator, opts: parser.Options) Error![]u8 {
+    if (input.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
+    var closers: std.ArrayListUnmanaged(u8) = .empty; // innermost last
+    defer closers.deinit(alloc);
+    var lx = Lexer.init(input);
+    var end: u32 = 0; // of the last token
+    while (true) : (end = lx.pos) {
+        const tok = lx.next();
+        switch (tok.tag) {
+            .eof => break,
+            .rparen, .rbracket, .rbrace => if (closers.pop() != tok.lexeme[0]) return error.MismatchedBracket,
+            .err => switch (tok.lexeme[0]) {
+                '"' => return error.UnterminatedString,
+                '\\' => return error.UnterminatedCharacter,
+                else => {}, // a lone `#`, the parser's to refuse
             },
-            .in_string => switch (ch) {
-                '\\' => state = .escaped,
-                '"' => state = .normal,
-                else => {},
-            },
-            .escaped => state = .in_string,
-            .in_comment => if (ch == '\n') {
-                state = .normal;
-                col = 0;
-                continue;
-            },
+            else => if (pairs.closerFor(tok.tag)) |closer| try closers.append(alloc, switch (closer) {
+                .rparen => ')',
+                .rbracket => ']',
+                .rbrace => '}',
+                else => unreachable,
+            }),
         }
-        if (ch != '\n') col += 1;
     }
+    std.mem.reverse(u8, closers.items);
+    const in_comment = closers.items.len != 0 and openComment(input, end) != null;
+    const out = try std.mem.concat(alloc, u8, &.{ input, if (in_comment) "\n" else "", closers.items });
+    errdefer alloc.free(out);
+    if (!try reads(out, alloc, opts)) return error.Unreadable;
+    return out;
+}
 
-    // Nothing to close — return a copy of the original.
-    if (stack_len == 0) {
-        return alloc.dupe(u8, input);
-    }
-
-    // Append closers innermost-first (stack top = innermost = stack[stack_len-1]).
-    var out = std.ArrayListUnmanaged(u8).empty;
-    try out.ensureTotalCapacity(alloc, input.len + stack_len);
-    errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, input);
-    var i: usize = stack_len;
-    while (i > 0) {
-        i -= 1;
-        try out.append(alloc, switch (stack[i].opener) {
-            '(' => ')',
-            '[' => ']',
-            '{' => '}',
-            else => unreachable,
-        });
-    }
-    return out.toOwnedSlice(alloc);
+/// Whether the parser accepts `source`, or stops at its nesting limit.
+fn reads(source: []const u8, alloc: Allocator, opts: parser.Options) Error!bool {
+    var borrowing = opts;
+    borrowing.borrow_source = true;
+    var p = try parser.Parser.init(alloc, source, borrowing);
+    defer p.deinit();
+    var tree = p.parseAllAst() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnexpectedToken, error.UnterminatedCollection => {
+            const msg = p.diag.?.msg orelse return false;
+            return msg.ptr == parser.TOO_DEEP.ptr;
+        },
+    };
+    tree.deinit();
+    return true;
 }
