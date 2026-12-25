@@ -255,6 +255,23 @@ test "reader-cond splice error: EOF inside" {
     try testing.expectError(error.UnexpectedToken, p.parseFormAst());
 }
 
+test "reader-cond splice: a branch with metadata splices its elements" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "[0 #?@(:clj ^:a [1 2]) 3]", "[0 #?@(:clj ^:a ^{:b 1} (1 2)) 3]", "[0 #?@(:clj ^:a []) 1 2 3]" }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        var p = try Parser.init(arena.allocator(), src, .{});
+        const items = p.tree.children(try p.parseFormAst());
+        try testing.expectEqual(4, items.len);
+        for (items, 0..) |id, i| try testing.expectEqual(@as(i64, @intCast(i)), p.tree.integerValue(id));
+    }
+    for ([_][]const u8{ "[#?@(:clj ^:a x)]", "[#?@(:clj ^:a {1 2})]", "[#?@(:clj '(1 2))]" }) |src| {
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try testing.expectError(error.UnexpectedToken, p.parseFormAst());
+        try testing.expectEqualStrings(reader.parser.COND_SPLICE_NO_LIST, p.diag.?.msg.?);
+    }
+}
+
 test "reader-cond: a caller's feature is active beside the built-in ones" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
