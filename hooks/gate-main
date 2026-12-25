@@ -167,7 +167,6 @@ check() { # uses commit, short, tree and judge
   # shellcheck disable=SC2012 # the names are dates and hashes
   ls -t "$state"/log/*.log | tail -n +21 | while IFS= read -r old; do rm -f "$old"; done
 
-  [ $rc != 130 ] || { say "interrupted, nothing is recorded"; exit 130; }
   if [ $rc != 0 ]; then
     why=$(sed -n 's/^FAILED \(.*\) ([0-9]* s)$/\1/p' "$log" | paste -s -d, - | sed 's/,/, /g')
     [ $rc != 124 ] || why="${why:+$why, }not done within ${CLZ_READER_GATE_LIMIT:-1200} s (CLZ_READER_GATE_LIMIT)"

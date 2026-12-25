@@ -28,6 +28,7 @@ case ${1:-} in
     echo run >>"$home/runs"
     env | sort >"$home/env"
     find . -type f | sort >"$home/files"
+    cp base "$home/base"
     if [ -e red-early ]; then echo "FAILED red-early (0 s)"; fi
     if [ -e hang ]; then sleep 300 & echo $! >"$home/child"; wait; fi
     if [ -e needs-sedn ] && [ ! -e "$home/sedn" ]; then printf 'skip\tgrammar.edn\tsedn is not installed\n' >>"$GATE_REPORT"; fi
@@ -306,12 +307,14 @@ class GateTest(Sandbox):
         self.git("checkout", "-qb", "work")
         # attributes that git archive and a checkout would follow
         (self.repo / ".gitattributes").write_text("green export-ignore\nbase text eol=crlf\n")
+        (self.repo / "base").write_text("a line\n")
         self.commit("green")
         (self.repo / "red").write_text("only in the checkout")
         (self.repo / "green").unlink()
         self.check("work")
         self.assertIn("./green", self.lines("files"))
         self.assertNotIn("./red", self.lines("files"))
+        self.assertEqual(b"a line\n", (self.home / "base").read_bytes())
         env = dict(line.split("=", 1) for line in self.lines("env") if "=" in line)
         self.assertEqual([], [k for k in env if k.startswith("GIT_") and k != "GIT_CEILING_DIRECTORIES" or k in ("SECRET_TOKEN", "CLZ_FUZZ_470")])
         self.assertEqual(str(self.tmp / "state/work/home"), env["HOME"])
@@ -480,7 +483,8 @@ class ChecksTest(Sandbox):
         """Runs the checks; returns those that failed."""
         self.report.write_text("")
         (self.tmp / "t").mkdir(exist_ok=True)
-        env = {"PATH": str(self.bin), "HOME": str(self.home), "TMPDIR": str(self.tmp / "t"), "CTL": str(self.ctl), "GATE_REPORT": str(self.report)}
+        env = {"PATH": str(self.bin), "HOME": str(self.home), "TMPDIR": str(self.tmp / "t"), "CTL": str(self.ctl), "GATE_REPORT": str(self.report),
+               "ZIG_LOCAL_CACHE_DIR": str(self.tmp / "warm")}
         p = subprocess.run(["/bin/sh", str(ROOT / "scripts/gate.sh"), "--checks", *names], cwd=self.tree, env=env, universal_newlines=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         self.assertEqual(ok, p.returncode == 0, p.stdout + p.stderr)

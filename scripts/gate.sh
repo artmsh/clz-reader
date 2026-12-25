@@ -94,7 +94,7 @@ step() { # NAME, which is also the function
   result "$1" $? "$from" "$tmp/out"
 }
 
-test_files() { find test -name '*_test.zig' | sort; }
+test_files() { for f in test/*_test.zig; do [ ! -f "$f" ] || echo "$f"; done; }
 check_lists() {
   test_files >"$tmp/tests"
   [ -s "$tmp/tests" ] || { echo "no test/*_test.zig was found"; return 1; }
