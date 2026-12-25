@@ -123,8 +123,8 @@ pub const Dialect = enum { source, edn };
 pub const ReadCond = enum { allow, reject, preserve };
 
 /// What `#=form` is: an error (`.reject`, default), or a `.tagged_literal`
-/// node with the tag symbol `=` for the caller to evaluate (`.pass`). The
-/// lexer reads `#=name` as one token, so there the value is the symbol `name`.
+/// node of the tag symbol `=` and the form, for the caller to evaluate
+/// (`.pass`).
 pub const ReadEval = enum { reject, pass };
 
 pub const Options = struct {
@@ -1029,20 +1029,21 @@ pub const Parser = struct {
 
     fn parseTaggedLiteralAst(self: *Parser) ParseError!ast.NodeId {
         // `#=` is the JVM's read-eval dispatch; the lexer reads it as a tag.
-        if (std.mem.startsWith(u8, self.tape.lexeme(self.pos), "#=")) {
-            if (self.opts.read_eval == .reject or self.opts.dialect == .edn) return self.failMsg("#= not supported");
-            const eval_tok = self.bump();
-            const eval_tag = self.tree.appendSymbol(try self.atom("="), eval_tok.span) catch return error.OutOfMemory;
-            const glued = eval_tok.token.lexeme[2..];
-            const form = if (glued.len > 0)
-                self.tree.appendSymbol(try self.atom(glued), eval_tok.span) catch return error.OutOfMemory
-            else
-                try self.parseFormAst();
-            const pair = [_]ast.NodeId{ eval_tag, form };
-            return self.tree.appendChildren(.tagged_literal, &pair, self.spanFromTokenToNode(eval_tok.span, form)) catch return error.OutOfMemory;
-        }
+        const eval = lexer_mod.isReadEval(self.tape.lexeme(self.pos));
+        if (eval and (self.opts.read_eval == .reject or self.opts.dialect == .edn)) return self.failMsg("#= not supported");
         const tok = self.bump(); // consume `#<tag>` (lexeme includes leading '#')
         const tag_name = tok.token.lexeme[1..]; // strip '#'
+        if (!eval) try self.checkTag(tok, tag_name);
+        const tag_node = self.tree.appendSymbol(try self.atom(tag_name), tok.span) catch return error.OutOfMemory;
+        // Require a following form; a dangling `#foo` at EOF/terminator fails
+        // cleanly via parseFormAst.
+        const value = try self.parseFormAst();
+        const children = [_]ast.NodeId{ tag_node, value };
+        return self.tree.appendChildren(.tagged_literal, &children, self.spanFromTokenToNode(tok.span, value)) catch return error.OutOfMemory;
+    }
+
+    /// Fails if `tag_name`, the text of `tok` after its `#`, is no tag.
+    fn checkTag(self: *Parser, tok: SpannedToken, tag_name: []const u8) ParseError!void {
         // Never tags: `#!` starts a comment on the JVM and `#<` is what it
         // prints for an object that has no reader syntax.
         const reserved = switch (self.opts.dialect) {
@@ -1054,12 +1055,6 @@ pub const Parser = struct {
         if (self.in_fn_literal and tag_name[0] == '%')
             try self.noteFnArg(tok, tag_name)
         else if (!isValidIn(self.opts.dialect, tag_name)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = tag_name });
-        const tag_node = self.tree.appendSymbol(try self.atom(tag_name), tok.span) catch return error.OutOfMemory;
-        // Require a following form; a dangling `#foo` at EOF/terminator fails
-        // cleanly via parseFormAst.
-        const value = try self.parseFormAst();
-        const children = [_]ast.NodeId{ tag_node, value };
-        return self.tree.appendChildren(.tagged_literal, &children, self.spanFromTokenToNode(tok.span, value)) catch return error.OutOfMemory;
     }
 
     fn parseNamespacedMapAst(self: *Parser) ParseError!ast.NodeId {

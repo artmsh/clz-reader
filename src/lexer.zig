@@ -32,7 +32,7 @@ pub const TokenTag = enum {
     hash_cond_splice, // #?@
     hash_discard, // #_
     var_quote, // #'
-    tagged_literal, // #<tag> (e.g. #inst, #uuid, #some.ns.Record) — lexeme includes leading '#'
+    tagged_literal, // #<tag> (e.g. #inst, #uuid, #some.ns.Record) — lexeme includes leading '#'; or #= (`isReadEval`)
     namespaced_map, // #:ns / #:: / #::alias — lexeme is `#:`+spec; the map `{...}` is a separate token
     backtick, // `
     unquote, // ~
@@ -140,9 +140,14 @@ pub const Lexer = struct {
                     self.skipClass(SYMBOL_CHAR);
                     return makeToken(.namespaced_map, self.source[start..self.pos]);
                 }
+                // `#=` stands before a form of its own, whatever follows it.
+                if (self.pos < self.source.len and self.source[self.pos] == '=') {
+                    _ = self.advance();
+                    return makeToken(.tagged_literal, "#=");
+                }
                 // Generic tagged literal `#<tag>` (e.g. #inst, #uuid,
                 // #some.ns.Record). Must be the LAST '#'-branch so the explicit
-                // macros above (#{ #( #? #?@ #" #_ #' ## #^ #:) win. Lexeme includes
+                // macros above (#{ #( #? #?@ #" #_ #' ## #^ #: #=) win. Lexeme includes
                 // the leading '#'.
                 if (self.pos < self.source.len and isSymbolStart(self.source[self.pos]) and unicodeSpaceAt(self.source, self.pos) == 0) {
                     self.skipClass(SYMBOL_CHAR);
@@ -363,6 +368,12 @@ pub fn isUnicodeSpace(b: *const [3]u8) bool {
         0xE3 => b[1] == 0x80 and b[2] == 0x80,
         else => false,
     };
+}
+
+/// Whether `lexeme`, a `.tagged_literal`'s, is the `#=` before the form it
+/// evaluates.
+pub fn isReadEval(lexeme: []const u8) bool {
+    return lexeme.len == 2 and lexeme[1] == '=';
 }
 
 /// Whether `lexeme` is a `##` that stands before its form (`## Inf`): a

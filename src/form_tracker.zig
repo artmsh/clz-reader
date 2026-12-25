@@ -84,7 +84,7 @@ pub const Feed = struct {
     /// `input[probe..end]` holds them, cut so that the parser rejects the
     /// input so far iff it rejects this span on its own — a prefix token
     /// alone (`'` in EDN), a dispatch prefix with the token after it (`#:x
-    /// @`, `#?[`, `#=x`), a form with the prefixes before it (`^08`). The
+    /// @`, `#?[`), a form with the prefixes before it (`^08`). The
     /// caller parses the span and, if that fails, the whole input for the
     /// error. Spans of form ends do not overlap, the others are O(1)
     /// tokens: a chain of k links is O(its bytes) to probe.
@@ -286,8 +286,9 @@ pub const FormTracker = struct {
         /// One form, and the prefix is then a form itself, a list of the
         /// two: `'` `~` `~@` `@` `#'`.
         wrap,
-        /// As `wrap`; the form is what lowering makes of it: `` ` ``.
-        syntax_quote,
+        /// As `wrap`; what the form becomes is the caller's to say: `` ` ``
+        /// and `#=`.
+        caller,
         /// As `wrap`: `#tag`.
         tag,
         /// As `wrap`; the form is a float: `##`.
@@ -320,9 +321,17 @@ pub const FormTracker = struct {
         active_feature: bool = false,
         /// A `##` before its form (`Lexer` tags it `.float`).
         prefix: bool = false,
+        /// A `#=` (`Lexer` tags it `.tagged_literal`).
+        eval: bool = false,
 
         fn of(token: lexer_mod.Token, start: u32, end: u32) Tok {
-            return .{ .tag = token.tag, .start = start, .end = end, .prefix = token.tag == .float and lexer_mod.isSymbolicPrefix(token.lexeme) };
+            return .{
+                .tag = token.tag,
+                .start = start,
+                .end = end,
+                .prefix = token.tag == .float and lexer_mod.isSymbolicPrefix(token.lexeme),
+                .eval = token.tag == .tagged_literal and lexer_mod.isReadEval(token.lexeme),
+            };
         }
     };
 
@@ -399,7 +408,7 @@ pub const FormTracker = struct {
     /// `feed`, but it stops after the first token that sets `boundary`,
     /// `probe` or `cond` (`Feed.more`), so `end` is that token's end and the
     /// caller judges it before any token after it: an error there leaves
-    /// what follows unread (`[7]` after `#=x[`, where `[` ends `x`).
+    /// what follows unread (`[7]` after `#<x[`, where `[` ends the token).
     pub fn feedOne(self: *FormTracker, allocator: Allocator, input: []const u8) Error!Feed {
         return self.feedUpTo(allocator, input, true);
     }
@@ -501,7 +510,7 @@ pub const FormTracker = struct {
             // `@` follows: it is final now, and an `@` after it is the next
             // read's (as on the JVM, and as before clz#552).
             const decided = tag == .unquote and (self.after == .opener or self.after == .cond);
-            const open_at_end = t.end == n and !finalAtEnd(tag) and !decided;
+            const open_at_end = t.end == n and !finalAtEnd(tag) and !t.eval and !decided;
             if (held) |h| {
                 held = null;
                 fired = try self.commit(allocator, h) or fired;
@@ -739,7 +748,7 @@ pub const FormTracker = struct {
             .err => return top_level,
             // Dispatch prefixes the parser can reject before their form
             // arrives: `#?` without `:read-cond :allow`, a top-level `#?@`,
-            // `#=x`; or at the token after them.
+            // `#=`; or at the token after them.
             .hash_cond, .hash_cond_splice, .namespaced_map, .tagged_literal => {
                 // Only `#tag` is a frame of its own (`Prefix.fused`).
                 const fused = t.tag != .tagged_literal;
@@ -748,7 +757,7 @@ pub const FormTracker = struct {
                     self.inner = inner + @intFromBool(!fused);
                     return self.tooDeep();
                 }
-                try self.prefixes.append(allocator, if (fused) .fused else .tag);
+                try self.prefixes.append(allocator, if (fused) .fused else if (t.eval) .caller else .tag);
                 self.probeFrom(alone, before);
                 self.after = switch (t.tag) {
                     .hash_cond => .cond,
@@ -775,7 +784,7 @@ pub const FormTracker = struct {
         try self.prefixes.append(allocator, switch (tag) {
             .meta => .meta,
             .hash_discard => .discard,
-            .backtick => .syntax_quote,
+            .backtick => .caller,
             .float => .symbolic,
             else => .wrap,
         });
@@ -824,14 +833,14 @@ pub const FormTracker = struct {
     fn roleOf(prefixes: []const Prefix, before: u32) Role {
         var role: Role = .{};
         // What the prefixes so far have made of the form.
-        var node: enum { form, list, syntax_quote, tagged, float } = .form;
+        var node: enum { form, list, caller, tagged, float } = .form;
         var i = prefixes.len;
         while (i > 0) {
             i -= 1;
             const p = prefixes[i];
             if (i < before) switch (p) {
                 .wrap => node = .list,
-                .syntax_quote => node = .syntax_quote,
+                .caller => node = .caller,
                 .tag => node = .tagged,
                 .symbolic => {
                     if (node == .form) role.symbolic = true else role.never = true;
@@ -844,7 +853,7 @@ pub const FormTracker = struct {
                         role.target = true;
                     },
                     .list => role.never = role.never or p == .meta,
-                    .syntax_quote => {},
+                    .caller => {},
                     .tagged => role.tagged = true,
                     .float => role.never = true,
                 },
@@ -864,7 +873,7 @@ pub const FormTracker = struct {
     fn popPrefixes(self: *FormTracker, end: u32) bool {
         while (self.prefixes.pop()) |p| switch (p) {
             // Completed: the prefix is itself the form its parent waits for.
-            .wrap, .syntax_quote, .tag, .symbolic, .target, .fused => {},
+            .wrap, .caller, .tag, .symbolic, .target, .fused => {},
             .meta => {
                 // Its slot was just freed: no allocation.
                 self.prefixes.appendAssumeCapacity(.target);
