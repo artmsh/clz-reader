@@ -152,9 +152,9 @@ Bullets of `features.md` in their order within the section, with the rows that c
 | Reading `#()` | R-76, R-77; R-85; R-78 |
 | Choosing a dialect | R-80, R-81; F-54 |
 | Locating forms and errors | R-90, R-91; R-92, R-93, R-95, R-97; F-41; F-42 |
-| Accepted differences from the JVM | R-80; R-52, R-54; R-07, R-90; R-38, R-56; R-38; R-11; R-15; R-28; R-78, F-54; R-65; R-67, F-33; R-86; R-55; R-52; R-38; R-29 |
-| Gaps | R-66, F-45; R-66; R-07; R-71, F-41; R-52, R-54; R-72; R-82; R-11; R-17; R-03; R-46, R-47; F-47, F-48, F-49, F-50, F-52 |
-| Contradictions | F-47; R-92; R-54; R-07; R-11; F-27, F-40; R-65; F-54; no row (comments only) |
+| Accepted differences from the JVM | R-80; R-54; R-52; R-54, R-57; R-07, R-56; F-41; R-07, R-90; R-38, R-56; R-03; R-52; R-11; R-15; R-28; R-38; R-38; R-55; R-46, R-47; R-65; R-67, F-33; R-68; R-67; R-86; R-78, F-54; R-29 |
+| Messages that are not the JVM's | R-92 |
+| Gaps | F-33, F-45; F-38; F-26 |
 
 ## Merged IDs
 
