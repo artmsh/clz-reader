@@ -147,7 +147,7 @@ A *form* is one readable thing in the source; a *node* is its place in the tree 
 
 ### Accepted differences from the JVM
 
-These are decided, so a test expects them. Where a line says "the JVM", it means both of its readers.
+These are decided, so a test expects them. Where a line says "the JVM", it means both of its readers, or `LispReader` alone for syntax EDN does not have.
 
 - In EDN `'` starts no symbol: `'a` is an error, where `clojure.edn` reads a symbol named `'a`. The eight entries of `DIFFERS` are all this.
 - `#!` starts no comment.
