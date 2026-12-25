@@ -1322,6 +1322,35 @@ test "parser: #() reads its body as any list" {
     }
 }
 
+test "parser: a % of a #() counts and is checked where it is read, also in a dropped form" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Literal, parameters (the rest parameter is `&` and its name).
+    for ([_]struct { []const u8, usize }{
+        .{ "#(f %1 #_%2)", 2 },     .{ "#(f #?(:cljs %3 :clj %))", 3 },       .{ "#(#_%&)", 2 },
+        .{ "#(f #?(:cljs %4))", 4 }, .{ "#(f #?@(:cljs [%2] :clj [1 2]))", 2 }, .{ "#(f #_[a (%3)] %)", 3 },
+        .{ "#(f #%2 1)", 2 },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try Parser.init(arena.allocator(), c[0], .{});
+        const tree = try p.parseAllAst();
+        try testing.expectEqual(c[1], tree.children(tree.children(tree.roots()[0])[1]).len);
+    }
+    // One literal's parameters are not the next one's.
+    var p = try Parser.init(arena.allocator(), "#(%3) #(%)", .{});
+    const tree = try p.parseAllAst();
+    try testing.expectEqual(1, tree.children(tree.children(tree.roots()[1])[1]).len);
+    // The symbol is the first error, before what follows it.
+    for ([_][2][]const u8{
+        .{ "#(f #_%x)", "%x" }, .{ "#(f #?(:cljs %x))", "%x" }, .{ "#(f %x 1x)", "%x" }, .{ "#(f %x", "%x" },
+        .{ "#(%/)", "%/" },     .{ "#(f #%a 1)", "%a" },        .{ "#(f %a/ 1)", "%a/" },
+    }) |c| try expectFailure(c[0], .{}, reader.parser.BAD_FN_ARG, c[1]);
+    try expectFailure("#(f #_%21)", .{}, "arg literal exceeds %20", "%21");
+    try expectFailure("#(f #?(:cljs %21 :clj 1x))", .{}, "arg literal exceeds %20", "%21");
+    // Outside a literal `%` starts an ordinary symbol, checked as one.
+    try expectFailure("%/", .{}, reader.parser.INVALID_TOKEN, "%/");
+}
+
 test "parser: a big zero has no sign, and an overflowing literal no plus" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
