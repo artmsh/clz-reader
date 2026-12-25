@@ -66,7 +66,7 @@ updates `corpus_lib.FILES` and `SOURCE`, and leaves the result as a reviewable d
 `zig build test` before and after the refresh, then commit the corpus change on its own.
 Keep non-clz adversarial fixtures outside `test/corpus/` so a refresh cannot overwrite them.
 `zig build test-work-pool` re-runs the pool's park/wake stress uncached, and
-`zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]` is the stage-1 differential fuzzer
+`zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE|all]` is the stage-1 differential fuzzer
 (built safe). Issue numbers in comments and commit messages (`clz#NNN`) refer to the clz tracker,
 where this code grew up and which is not public; the history before the split is the clz history of these files.
 

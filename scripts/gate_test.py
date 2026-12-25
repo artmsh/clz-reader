@@ -440,8 +440,12 @@ FAKE = {
     "zig": r"""case "$1 ${2:-}" in
   "fmt "*) [ ! -e "$CTL/fmt" ] ;;
   "build test") cat "$CTL/unit"; [ ! -e "$CTL/unit-red" ] ;;
-  "build fuzz-tape") [ -e "$CTL/fuzz-short" ] || echo "ok: 200000 cases (1 edge-placed)"; [ ! -e "$CTL/fuzz-red" ] ;;
-  "build-exe "*) case "$*" in *arm-linux*) [ ! -e "$CTL/exe32" ] ;; *) [ ! -e "$CTL/exe64" ] ;; esac ;;
+  "build fuzz-tape") case "$*" in
+      *"--fault all"*) [ -e "$CTL/fault-short" ] || echo "each of 15 faults was caught"; [ ! -e "$CTL/fault-red" ] ;;
+      *) [ -e "$CTL/fuzz-short" ] || echo "ok: 200000 cases (1 edge-placed)"; [ ! -e "$CTL/fuzz-red" ] ;;
+    esac ;;
+  "build-exe "*) case "$*" in *arm-linux*) [ ! -e "$CTL/exe32" ] ;; *aarch64*) [ ! -e "$CTL/arm64" ] ;;
+      *s390x*) [ -e "$CTL/big-other" ] || echo "error: this assumes little-endian"; [ -e "$CTL/big-ok" ] ;; *) [ ! -e "$CTL/exe64" ] ;; esac ;;
   "test "*) case "$*" in *arm-linux*) [ ! -e "$CTL/test32" ] ;; *) [ ! -e "$CTL/test64" ] ;; esac ;;
   *) echo "zig $*: unexpected"; exit 1 ;;
 esac""",
@@ -503,8 +507,8 @@ class ChecksTest(Sandbox):
         self.assertIn("1 test files start a WorkPool", self.out)
 
     def test_each_check_fails_the_run_on_its_own(self):
-        for control, name in {"fmt": "fmt", "shellcheck": "shell", "edn": "edn", "exe64": "targets", "exe32": "targets", "test64": "targets",
-                              "test32": "targets", "fuzz-red": "fuzz", "fuzz-short": "fuzz", "unit-red": "test"}.items():
+        for control, name in {"fmt": "fmt", "shellcheck": "shell", "edn": "edn", "exe64": "targets", "exe32": "targets", "arm64": "targets", "big-ok": "targets", "big-other": "targets", "test64": "targets",
+                              "test32": "targets", "fuzz-red": "fuzz", "fuzz-short": "fuzz", "fault-red": "fuzz", "fault-short": "fuzz", "unit-red": "test"}.items():
             with self.subTest(control):
                 (self.ctl / control).write_text("")
                 self.assertEqual([name], self.checks(False))

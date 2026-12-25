@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
 
     // Stage-1 differential fuzzer (clz#471). Safe whatever `optimize`
     // says, and optimize is per module, so it gets its own reader module:
-    // `zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]`.
+    // `zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE|all]`.
     const fuzz_mod = b.createModule(.{
         .root_source_file = b.path("test/tape_fuzz.zig"),
         .target = target,

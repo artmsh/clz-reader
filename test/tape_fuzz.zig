@@ -2,14 +2,15 @@
 //! block classifier, and `par_tape.buildTuned` over small ranges, against
 //! `Tape.buildScalar` (tags, starts, ends, newlines), in a safe build.
 //!
-//!   zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]
+//!   zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE|all]
 //!
 //! Sources are dense in every plane-class byte plus multibyte UTF-8, with
 //! tokens placed so they start at bits 61..63 and 0 of a block; one case in
 //! 16 also checks every prefix and suffix truncation, one in 64 a multi-line
 //! source through `par_tape` with a split at every newline or every ~64
 //! bytes. `--fault PLANE` zeroes one plane of the native classifier and
-//! must be caught (exit 0 when a mismatch is found, 1 when it is not).
+//! must be caught (exit 0 when a mismatch is found, 1 when it is not);
+//! `--fault all` does that for each plane in turn, with N cases for each.
 const std = @import("std");
 const builtin = @import("builtin");
 const reader = @import("clz_reader");
@@ -226,6 +227,7 @@ pub fn main(init: std.process.Init) !void {
     var cases: u64 = 10_000_000;
     var seed: u64 = 0x471;
     var fault: ?usize = null;
+    var every_fault = false;
     var args = try init.minimal.args.iterateAllocator(gpa);
     defer args.deinit();
     _ = args.skip();
@@ -236,15 +238,16 @@ pub fn main(init: std.process.Init) !void {
             seed = try std.fmt.parseInt(u64, args.next() orelse return error.MissingValue, 0);
         } else if (std.mem.eql(u8, arg, "--fault")) {
             const name = args.next() orelse return error.MissingValue;
+            every_fault = std.mem.eql(u8, name, "all");
             for (PLANE_NAMES, 0..) |p, i| {
                 if (std.mem.eql(u8, p, name)) fault = i;
             }
-            if (fault == null) {
+            if (fault == null and !every_fault) {
                 std.debug.print("unknown plane {s}; planes are the fields of tape_index.Planes\n", .{name});
                 return error.UnknownPlane;
             }
         } else {
-            std.debug.print("usage: fuzz-tape [--cases N] [--seed S] [--fault PLANE]\n", .{});
+            std.debug.print("usage: fuzz-tape [--cases N] [--seed S] [--fault PLANE|all]\n", .{});
             return error.BadArgs;
         }
     }
@@ -255,6 +258,23 @@ pub fn main(init: std.process.Init) !void {
     var f: Fuzzer = .{ .arena = .init(gpa), .rng = prng.random(), .pool = pool, .fault = fault };
     defer f.arena.deinit();
     var buf: [4096]u8 = undefined;
+    if (every_fault) {
+        for (PLANE_NAMES, 0..) |name, i| {
+            prng = .init(seed);
+            f.fault = i;
+            f.st = .{};
+            while (f.st.cases < cases) f.case(&buf) catch |err| switch (err) {
+                error.Mismatch => break,
+                else => return err,
+            } else {
+                std.debug.print("without plane {s}: NOT caught in {d} cases (seed 0x{x})\n", .{ name, cases, seed });
+                std.process.exit(1);
+            }
+            std.debug.print("without plane {s}: caught after {d} cases\n", .{ name, f.st.cases });
+        }
+        std.debug.print("each of {d} faults was caught\n", .{PLANE_NAMES.len});
+        return;
+    }
     std.debug.print("fuzz-tape: seed 0x{x}, {d} cases, mode {t}, arch {t}{s}{s}\n", .{ seed, cases, builtin.mode, builtin.target.cpu.arch, if (fault != null) ", fault: drop plane " else "", if (fault) |i| PLANE_NAMES[i] else "" });
     while (f.st.cases < cases) {
         f.case(&buf) catch |err| switch (err) {

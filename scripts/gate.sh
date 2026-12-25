@@ -13,9 +13,10 @@
 #   fmt      zig fmt --check
 #   shell    syntax of the shell scripts and hooks, and shellcheck where it is installed
 #   edn      grammar.edn is valid EDN, where sedn is installed
-#   targets  the library and its tests compile for x86_64 Linux and 32-bit ARM Linux; nothing is run
+#   targets  the library and its tests compile for x86_64 Linux and 32-bit ARM Linux, the library alone for arm64 Linux and
+#            macOS, and a big-endian target is refused with the reason; nothing is run
 #   gate     the gate's own test, scripts/gate_test.py
-#   fuzz     the stage-1 differential fuzzer, 200,000 cases
+#   fuzz     the stage-1 differential fuzzer, 200,000 cases, and that it catches a classifier without any one plane
 #   test     zig build test: every test file ran, and no test failed
 # All of them run even when one fails; test runs beside the others. What could not run is printed as SKIPPED and
 # written to $GATE_REPORT as "skip<tab>NAME<tab>WHY", which keeps the record from being a full pass.
@@ -24,6 +25,8 @@ set -u
 root='build.zig src test scripts'
 linux64=x86_64-linux-musl
 linux32=arm-linux-musleabihf
+library_alone='aarch64-linux-musl aarch64-macos'
+big_endian=s390x-linux-musl
 
 case ${1:-} in
   --checks) shift ;;
@@ -151,6 +154,17 @@ check_targets() {
         -Mroot="$f" -Mclz_reader=src/root.zig) || { echo "$f: does not compile for $target"; bad=1; }
     done
   done
+  for target in $library_alone; do
+    (confined zig build-exe -target $target -femit-bin="$tmp/bin/$target" --dep clz_reader \
+      -Mroot=scripts/gate_targets.zig -Mclz_reader=src/root.zig) || { echo "scripts/gate_targets.zig: does not compile for $target"; bad=1; }
+  done
+  # The planes and the newline scan take bit i for byte i, which is wrong there: no program, and the reason in words.
+  if (confined zig build-exe -target $big_endian -femit-bin="$tmp/bin/$big_endian" --dep clz_reader \
+    -Mroot=scripts/gate_targets.zig -Mclz_reader=src/root.zig) >"$tmp/big" 2>&1; then
+    echo "$big_endian: compiles, and would read wrongly"; bad=1
+  elif ! grep -q 'error: .*little-endian' "$tmp/big"; then
+    cat "$tmp/big"; echo "$big_endian: refused, but not for its byte order"; bad=1
+  fi
   echo "$pool test files start a WorkPool and are left out for $linux32, which has none"
   return $bad
 }
@@ -168,6 +182,10 @@ check_fuzz() {
   cat "$tmp/fuzz"
   [ $rc = 0 ] || return 1
   grep -q '^ok: 200000 cases' "$tmp/fuzz" || { echo "the fuzzer did not report 200000 cases"; return 1; }
+  # and that it sees something: a classifier with one plane left out, for each plane
+  (confined zig build fuzz-tape -- --cases 1000 --fault all) >"$tmp/fuzz" 2>&1; rc=$?
+  grep -E 'caught|error' "$tmp/fuzz"
+  [ $rc = 0 ] && grep -q '^each of [1-9][0-9]* faults was caught' "$tmp/fuzz" || { echo "the fuzzer missed a broken classifier"; return 1; }
 }
 
 start_test() {
