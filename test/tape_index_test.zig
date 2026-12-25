@@ -528,3 +528,27 @@ test "index: dense worst case, every byte a token or a newline (clz#471)" {
         };
     }
 }
+
+test "index: (g) a three-byte space, its near misses and cut sequences over a block edge, beside every kind of token" {
+    const wides = [_][]const u8{ "\u{1680}", "\u{2003}", "\u{2028}", "\u{205f}", "\u{3000}", "\u{2007}", "\u{200b}", "\u{202f}", "\u{3001}", "\xe2\x80", "\xe3" };
+    const befores = [_][]const u8{ "", "abc", ":k", "::k", "12", "-1", "1.5", "nil", "true", "\\a", "\\", "\\newline", "#", "##", "#:n", "#t", "\"s\"", "\"", ";c", "-", "'", "(" };
+    const afters = [_][]const u8{ "", "a", "1", "'", "\"s\"", "\\", ":k", ";c\n", ")" };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var buf: [128]u8 = undefined;
+    inline for (CLASSIFIERS) |C| {
+        for (wides) |wide| for (befores) |before| for (afters) |after| for ([_]u8{ ' ', 'x' }) |filler| {
+            // The first k bytes of the character end the block.
+            for (0..wide.len + 1) |k| {
+                const pre = 64 - k - before.len;
+                @memset(buf[0..pre], filler);
+                var n = pre;
+                for ([_][]const u8{ before, wide, after }) |part| {
+                    @memcpy(buf[n..][0..part.len], part);
+                    n += part.len;
+                }
+                try checkReuse(C, &arena, buf[0..n]);
+            }
+        };
+    }
+}

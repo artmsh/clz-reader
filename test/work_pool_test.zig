@@ -569,3 +569,70 @@ test "work_pool: item writes are visible to alternating parked holders" {
     try testing.expectEqual(@as(u32, 0), wd.lost.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), me.bad + other.bad);
 }
+
+test "work_pool: 65,535 items, the most one run takes, each run once, and so in the runs after it" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    var wd: Watchdog = .{ .pool = pool };
+    try wd.start();
+    defer wd.stop();
+    const slots = try a.alloc(u32, 65_535);
+    defer a.free(slots);
+    try testing.expect(pool.tryAcquire());
+    defer pool.release();
+    for ([_]u32{ 65_535, 1, 0, 65_535, 2 }) |n| {
+        @memset(slots, 0);
+        var ctx: Counts = .{ .slots = slots };
+        var w: Work = .{ .run = wp.typed(Counts, Counts.bump), .ctx = &ctx, .n = n };
+        pool.run(&w);
+        for (slots, 0..) |c, i| try testing.expectEqual(@as(u32, @intFromBool(i < n)), c);
+    }
+}
+
+const LazyRace = struct {
+    lazy: *wp.LazyWorkPool,
+    ready: *std.atomic.Value(u32),
+    got: ?*WorkPool = null,
+
+    fn go(self: *LazyRace) void {
+        _ = self.ready.fetchAdd(1, .acq_rel);
+        while (self.ready.load(.acquire) < 8) std.atomic.spinLoopHint();
+        self.got = self.lazy.get();
+    }
+};
+
+test "LazyWorkPool: eight threads that ask first at once get one pool" {
+    if (wp.defaultWorkers() == 0) return error.SkipZigTest;
+    for (0..20) |_| {
+        // A second pool would be lost, and the testing allocator says so.
+        var lazy: wp.LazyWorkPool = .init(testing.allocator, null);
+        defer lazy.deinit();
+        var ready: std.atomic.Value(u32) = .init(0);
+        var racers: [8]LazyRace = @splat(.{ .lazy = &lazy, .ready = &ready });
+        var threads: [8]std.Thread = undefined;
+        for (&racers, &threads) |*r, *th| th.* = try std.Thread.spawn(.{}, LazyRace.go, .{r});
+        for (threads) |th| th.join();
+        for (racers) |r| {
+            try testing.expect(r.got != null);
+            try testing.expectEqual(lazy.peek(), r.got);
+        }
+    }
+}
+
+test "LazyWorkPool: a creation that runs out of memory is not tried again" {
+    if (wp.defaultWorkers() == 0) return error.SkipZigTest;
+    const alloc_lib = @import("alloc_lib.zig");
+    for (0..2) |at| {
+        // Memory is back after the one failure.
+        var fail: alloc_lib.FailAt = .{ .at = at };
+        var lazy: wp.LazyWorkPool = .init(fail.allocator(), null);
+        defer lazy.deinit();
+        try testing.expectEqual(null, lazy.get());
+        try testing.expect(fail.induced);
+        const asked = fail.index;
+        try testing.expectEqual(null, lazy.get());
+        try testing.expectEqual(null, lazy.peek());
+        try testing.expectEqual(asked, fail.index);
+    }
+}
