@@ -1327,7 +1327,7 @@ test "parser: a % of a #() counts and is checked where it is read, also in a dro
     defer arena.deinit();
     // Literal, parameters (the rest parameter is `&` and its name).
     for ([_]struct { []const u8, usize }{
-        .{ "#(f %1 #_%2)", 2 },     .{ "#(f #?(:cljs %3 :clj %))", 3 },       .{ "#(#_%&)", 2 },
+        .{ "#(f %1 #_%2)", 2 },      .{ "#(f #?(:cljs %3 :clj %))", 3 },        .{ "#(#_%&)", 2 },
         .{ "#(f #?(:cljs %4))", 4 }, .{ "#(f #?@(:cljs [%2] :clj [1 2]))", 2 }, .{ "#(f #_[a (%3)] %)", 3 },
         .{ "#(f #%2 1)", 2 },
     }) |c| {
@@ -1342,13 +1342,38 @@ test "parser: a % of a #() counts and is checked where it is read, also in a dro
     try testing.expectEqual(1, tree.children(tree.children(tree.roots()[1])[1]).len);
     // The symbol is the first error, before what follows it.
     for ([_][2][]const u8{
-        .{ "#(f #_%x)", "%x" }, .{ "#(f #?(:cljs %x))", "%x" }, .{ "#(f %x 1x)", "%x" }, .{ "#(f %x", "%x" },
+        .{ "#(f #_%x)", "%x" }, .{ "#(f #?(:cljs %x))", "%x" }, .{ "#(f %x 1x)", "%x" },  .{ "#(f %x", "%x" },
         .{ "#(%/)", "%/" },     .{ "#(f #%a 1)", "%a" },        .{ "#(f %a/ 1)", "%a/" },
     }) |c| try expectFailure(c[0], .{}, reader.parser.BAD_FN_ARG, c[1]);
     try expectFailure("#(f #_%21)", .{}, "arg literal exceeds %20", "%21");
     try expectFailure("#(f #?(:cljs %21 :clj 1x))", .{}, "arg literal exceeds %20", "%21");
     // Outside a literal `%` starts an ordinary symbol, checked as one.
     try expectFailure("%/", .{}, reader.parser.INVALID_TOKEN, "%/");
+}
+
+test "ast: nodeStartingAt finds the forms of a #()" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const src = "[#(f [%2 {:k '%&}] a) #:n{:b 1} b]";
+    var p = try Parser.init(arena.allocator(), src, .{});
+    const tree = try p.parseAllAst();
+    const root = tree.roots()[0];
+    const fn_list = tree.children(root)[0];
+    const body = tree.children(fn_list)[2];
+    // The literal is its `fn*` list, and what is written in it is in the body.
+    try testing.expectEqual(fn_list, tree.nodeStartingAt(root, 1).?.id);
+    for (tree.children(body)) |id| {
+        const place = tree.nodeStartingAt(root, tree.node(id).span.start) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(ast.Ast.Place{ .id = id, .parent = body, .grand = fn_list }, place);
+    }
+    const map = tree.children(tree.children(body)[1])[1];
+    for ([_]struct { []const u8, ast.NodeTag, ?ast.NodeId }{ .{ ":k", .keyword, map }, .{ "'%&", .quote, map }, .{ "%&", .symbol, tree.children(map)[1] } }) |c| {
+        const place = tree.nodeStartingAt(root, @intCast(std.mem.indexOf(u8, src, c[0]).?)) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(c[1], tree.node(place.id).tag);
+        try testing.expectEqual(c[2], place.parent);
+    }
+    // No form starts at its closer.
+    try testing.expectEqual(null, tree.nodeStartingAt(root, 20));
 }
 
 test "parser: a big zero has no sign, and an overflowing literal no plus" {
