@@ -192,6 +192,9 @@ pub const Diagnostic = struct {
     detail: Detail = .none,
     /// Tape index of the failing token.
     pos: u32 = 0,
+    /// The input ends inside the form that failed, and more of it may
+    /// complete the form (`Parser.failedAtEnd`).
+    at_end: bool = false,
 
     /// `msg` with what completes it, the JVM reader's wording: `Invalid
     /// number: 1x`, `Unsupported escape character: \q`. Nothing if `msg` is
@@ -227,6 +230,8 @@ pub const Fault = struct {
     msg: ?[]const u8 = null,
     detail: Detail = .none,
     part: ?[]const u8 = null,
+    /// The atom ends inside an escape, which more of it may complete.
+    cut: bool = false,
 };
 
 /// Whole-source parses this process has started: each `Parser.parseAllAst`,
@@ -448,12 +453,14 @@ pub const Parser = struct {
             // and `bump` must still find the real cursor where it left it.
             var cur = self.line_cursor;
             const at = cur.lineCol(self.tape.newlines, self.tape.starts[self.pos]);
+            const tag = self.current.tag;
             self.diag = .{
                 .err = err,
                 .lexeme = self.tape.lexeme(self.pos),
                 .line = at.line,
                 .col = at.col,
                 .pos = self.pos,
+                .at_end = tag == .eof or (tag == .err and self.tape.ends[self.pos] == self.tape.source.len),
             };
         }
         return err;
@@ -466,7 +473,10 @@ pub const Parser = struct {
     fn failMsg(self: *Parser, msg: []const u8) ParseError {
         const first = self.diag == null;
         const err = self.fail(error.UnexpectedToken);
-        if (first) self.diag.?.msg = msg;
+        if (first) {
+            self.diag.?.msg = msg;
+            self.diag.?.at_end = false;
+        }
         return err;
     }
 
@@ -476,11 +486,28 @@ pub const Parser = struct {
         return if (self.current.tag == .eof) self.fail(error.UnexpectedToken) else self.failMsg(msg);
     }
 
+    /// The failure at an `.err` token: an open string, regex or character, or
+    /// a `#` that dispatches on nothing. A string left open after an escape
+    /// that no more of it completes fails as the closed string does.
+    fn failErrToken(self: *Parser) ParseError {
+        const start = self.tape.starts[self.pos];
+        if (self.tape.source[start] == '"') {
+            var fault: Fault = .{};
+            if (unescapeFault(self.scratch, self.tape.source[start + 1 .. self.tape.ends[self.pos]], &fault)) |text| {
+                self.scratch.free(text);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadEscape => if (!fault.cut) return self.failAtom(self.bump(), fault),
+            }
+        }
+        return self.fail(error.UnexpectedToken);
+    }
+
     /// Like `failMsg`, but at a source `span` (a lowering failure found after
     /// the form was parsed, e.g. a duplicate key). First failure wins.
     pub fn failMsgAt(self: *Parser, span: ast.Span, msg: []const u8) ParseError {
         if (self.diag == null) {
-            // Tape index of the token starting the span, for `failedAtEnd`.
+            // Tape index of the token starting the span.
             const pos = std.sort.lowerBound(u32, self.tape.starts, span.start, orderU32);
             self.diag = .{
                 .err = error.UnexpectedToken,
@@ -563,14 +590,12 @@ pub const Parser = struct {
         };
     }
 
-    /// True iff the parser's diagnostic (set by the last failed parse) points
-    /// at the tape's trailing `.eof`, or at an `.err` token that runs to the
-    /// end of source (an unterminated string/regex) — i.e. the input was
-    /// truncated rather than malformed. Valid only after a `ParseError`.
+    /// True iff the last failed parse failed at the end of the input, or at a
+    /// token open there (a string, a regex, a lone `#`), and more input may
+    /// complete the form: it was truncated rather than malformed. Valid only
+    /// after a `ParseError`.
     pub fn failedAtEnd(self: *const Parser) bool {
-        const d = self.diag orelse return false;
-        const t = self.tape.tags[d.pos];
-        return t == .eof or (t == .err and self.tape.ends[d.pos] == self.tape.source.len);
+        return if (self.diag) |d| d.at_end else false;
     }
 
     /// Byte end of the last token consumed by `bump` (0 if none consumed yet).
@@ -668,7 +693,7 @@ pub const Parser = struct {
             },
             .rparen, .rbracket, .rbrace => self.fail(error.UnexpectedToken),
             .eof => self.fail(error.UnexpectedToken),
-            .err => self.fail(error.UnexpectedToken),
+            .err => self.failErrToken(),
         };
     }
 
@@ -760,7 +785,7 @@ pub const Parser = struct {
             const list = dup_keys.target(&self.tree, id);
             switch (self.tree.node(list).tag) {
                 .list, .vector => return self.tree.children(list),
-                else => return self.failMsg(COND_SPLICE_NO_LIST),
+                else => return self.failMsgAt(self.tree.node(id).span, COND_SPLICE_NO_LIST),
             }
         }
         return &[_]ast.NodeId{};
@@ -1285,7 +1310,9 @@ pub const Parser = struct {
                     // `\uDC00`-`\uDFFF`; lone halves (either order) are rejected.
                     if (cp >= 0xDC00 and cp <= 0xDFFF) return error.BadEscape;
                     if (cp >= 0xD800 and cp <= 0xDBFF) {
-                        if (i + 2 >= raw.len or raw[i + 1] != '\\' or raw[i + 2] != 'u') return error.BadEscape;
+                        const next = raw[i + 1 ..];
+                        fault.cut = next.len == 0 or (next.len == 1 and next[0] == '\\');
+                        if (next.len < 2 or next[0] != '\\' or next[1] != 'u') return error.BadEscape;
                         const lo = try stringHex4(raw, i + 3, fault);
                         if (lo < 0xDC00 or lo > 0xDFFF) return error.BadEscape;
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
@@ -1347,6 +1374,7 @@ pub const Parser = struct {
                 .{ .msg = UNICODE_LENGTH[n - 1] }
             else
                 .{ .msg = INVALID_DIGIT, .detail = .lexeme, .part = charAt(raw, i) };
+            fault.cut = i == raw.len;
             return error.BadEscape;
         }
         return value;
