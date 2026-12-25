@@ -232,11 +232,24 @@ pub const FormTracker = struct {
         const Cond = struct {
             depth: u64,
             outer: PendingForms,
-            phase: enum { opener, feature, branch } = .opener,
-            matches: bool = false,
-            picked: bool = false,
-            winner: bool = false,
+            /// What the conditional waits for, as `Parser.parseReaderCondBody`
+            /// reads it.
+            phase: enum {
+                opener,
+                feature,
+                /// The form of a feature that is not active.
+                dropped,
+                /// The form of the active feature: what it reads as.
+                winner,
+                /// Forms after that.
+                rest,
+            } = .opener,
+            /// What it reads as so far: nothing, a form, or a form that is
+            /// an active feature to a conditional around it.
+            result: Result = .nothing,
         };
+
+        const Result = enum { nothing, form, active };
 
         const PendingForms = struct {
             stops: u64 = 0,
@@ -570,26 +583,26 @@ pub const FormTracker = struct {
     /// closer came with nothing open.
     fn count(self: *FormTracker, allocator: Allocator, c: *Counts, t: Tok) Allocator.Error!bool {
         if (self.form_end != null) return false;
+        if (c.conds.getLastOrNull()) |cond| if (cond.phase == .opener and t.tag != .lparen) {
+            // A `#?` with no list is an error, and no conditional here.
+            c.forms = cond.outer;
+            _ = c.conds.pop();
+        };
         const level = if (c.conds.getLastOrNull()) |cond| cond.depth else 0;
         if (c.conds.items.len != 0 and c.depth == level) {
             const cond = &c.conds.items[c.conds.items.len - 1];
-            if (cond.phase == .opener and t.tag == .lparen) {
+            if (cond.phase == .opener) {
                 c.depth += 1;
                 cond.depth = c.depth;
                 cond.phase = .feature;
                 return false;
             }
-            if (cond.phase == .feature and t.tag == .keyword) {
-                cond.matches = t.active_feature and !cond.picked;
-                cond.phase = .branch;
-                c.forms = .{};
-                return false;
-            }
-            if (t.tag == .rparen) {
+            // Any closer closes it, as it does any bracket here.
+            if (t.tag == .rparen or t.tag == .rbracket or t.tag == .rbrace) {
                 const closed = c.conds.pop().?;
                 c.depth -= 1;
                 c.forms = closed.outer;
-                return self.countFormEnd(c, closed.winner, t.end);
+                return self.countFormEnd(c, closed.result, t.end);
             }
         }
         const ended = switch (t.tag) {
@@ -625,19 +638,28 @@ pub const FormTracker = struct {
             },
             .err, .eof => false,
         };
-        return ended and self.countFormEnd(c, true, t.end);
+        return ended and self.countFormEnd(c, if (t.active_feature) .active else .form, t.end);
     }
 
-    fn countFormEnd(self: *FormTracker, c: *Counts, yields: bool, end: u32) bool {
-        const result = c.forms.finish(yields) orelse return false;
+    fn countFormEnd(self: *FormTracker, c: *Counts, read: Counts.Result, end: u32) bool {
+        const bare = !c.forms.started;
+        const yields = c.forms.finish(read != .nothing) orelse return false;
         if (c.conds.items.len != 0) {
             const cond = &c.conds.items[c.conds.items.len - 1];
-            if (cond.matches) {
-                cond.picked = true;
-                cond.winner = result;
-            }
-            cond.phase = .feature;
             c.forms = .{};
+            // It still waits for what it waited for.
+            if (!yields) return false;
+            // A form with a prefix is no keyword.
+            const result: Counts.Result = if (bare) read else .form;
+            switch (cond.phase) {
+                .opener, .rest => {},
+                .feature => cond.phase = if (result == .active) .winner else .dropped,
+                .dropped => cond.phase = .feature,
+                .winner => {
+                    cond.result = result;
+                    cond.phase = .rest;
+                },
+            }
             return false;
         }
         self.form_end = end;

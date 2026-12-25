@@ -601,6 +601,35 @@ test "a skip ends an EDN number where the reader does" {
     }
 }
 
+test "a skip ends where the parser's form does, over random conditionals" {
+    const pieces = [_][]const u8{ "#?(", "#?(", "#?(", ")", ")", ")", ")", ":clj ", ":clj ", ":cljs ", ":cljs ", "a ", "#_", "'", "^:m ", "[", "]", ":default " };
+    var prng = std.Random.DefaultPrng.init(0x599);
+    const rnd = prng.random();
+    var compared: usize = 0;
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    for (0..60_000) |_| {
+        src.clearRetainingCapacity();
+        try src.appendSlice(testing.allocator, "'#?(");
+        for (0..rnd.intRangeAtMost(usize, 3, 16)) |_| try src.appendSlice(testing.allocator, pieces[rnd.uintLessThan(usize, pieces.len)]);
+        try src.appendSlice(testing.allocator, " :next ");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var p = try reader.parser.Parser.init(arena.allocator(), src.items, .{});
+        _ = p.parseFormAst() catch continue;
+        const want = p.consumedEnd();
+        compared += 1;
+        errdefer std.debug.print("{s}\n", .{src.items});
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .source);
+        defer skip.deinit();
+        const end = for (src.items[1..], 1..) |b, i| {
+            if (try skip.feed(b)) |past| break i + 1 - past.len;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, want), end);
+    }
+    try testing.expect(compared > 3000);
+}
+
 test "a skip ends on malformed conditionals too" {
     for ([_][]const u8{ "#?) ", "(#?) ", "(a #?@) ", "#?x ", "#?(:clj ]) ", "#?#?) ", "(#?(:clj 1]) ", "#?(:clj #?]) ", "#?} ", "[#?(a #?)] " }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
