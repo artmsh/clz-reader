@@ -1,0 +1,54 @@
+#!/bin/sh
+# Puts the merge gate in force for this clone and all its worktrees.
+#   hooks/install          copies hooks/reference-transaction and hooks/gate-main to .git/hooks; main's version, also when
+#                          run from a branch, whose own counts once it is merged. No git setting is changed.
+#   hooks/install --check  changes nothing; exit 1 when the hook in force does not call the gate
+# Undo: rm .git/hooks/reference-transaction .git/hooks/gate-main
+# Past the gate, for one command: git -c core.hooksPath=/dev/null ...
+set -eu
+export GIT_NO_REPLACE_OBJECTS=1 # main's own hooks, not a replacement's
+case ${1:-} in '' | --check) ;; *) echo "usage: hooks/install [--check]" >&2; exit 2 ;; esac
+own=$(cd "$(dirname "$0")" && pwd)
+cd "$own/.."
+dir=$(git rev-parse --path-format=absolute --git-common-dir)/hooks
+hook=$dir/reference-transaction
+
+bad() { echo "hooks/install: $*" >&2; exit 1; }
+blob() { git rev-parse -q --verify "refs/heads/main:hooks/$1" || git hash-object "$own/$1"; }
+check() {
+  [ -x "$hook" ] || bad "the merge gate is not in force: there is no $hook; run hooks/install"
+  # Ask the hook itself, with a commit of no files, which has no checks and so can never have passed. Its objects go to a
+  # temporary folder, and a hook that lets it through has not moved anything.
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  objects=$(git rev-parse --path-format=absolute --git-path objects)
+  mkdir "$tmp/objects"
+  answer=$(
+    export GIT_OBJECT_DIRECTORY="$tmp/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
+    empty=$(git mktree </dev/null)
+    commit=$(git -c user.name=gate -c user.email=gate@localhost commit-tree "$empty" -m probe </dev/null)
+    zero=$(printf '%s' "$commit" | tr '0-9a-f' 0)
+    if echo "$zero $commit refs/heads/main" | "$hook" prepared 2>&1; then echo "let through"; fi
+    [ "$(git hash-object "$hook")" = "$(blob reference-transaction)" ] || echo "other version"
+  )
+  case $answer in
+    *'let through'*) bad "the merge gate is not in force: $hook lets an unchecked commit through; run hooks/install" ;;
+    *'gate: REFUSED'*) ;;
+    *) bad "$hook refuses, but not as the merge gate does: $answer" ;;
+  esac
+  case $answer in *'other version') bad "$hook is not main's hooks/reference-transaction; run hooks/install" ;; esac
+  echo "the merge gate is in force: $hook"
+}
+
+path=$(git config --get core.hooksPath || :)
+[ -z "$path" ] || bad "core.hooksPath is $path, so git does not run $hook, and the merge gate is not in force"
+if [ "${1:-}" != --check ]; then
+  [ ! -e "$hook" ] || grep -q 'hooks/gate-main' "$hook" || bad "$hook is another hook; it is left alone"
+  mkdir -p "$dir"
+  for f in gate-main reference-transaction; do
+    git cat-file blob "refs/heads/main:hooks/$f" >"$dir/$f.new" 2>/dev/null || cp "$own/$f" "$dir/$f.new"
+    chmod 755 "$dir/$f.new"
+    mv -f "$dir/$f.new" "$dir/$f"
+  done
+fi
+check

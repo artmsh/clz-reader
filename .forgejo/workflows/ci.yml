@@ -21,16 +21,17 @@ jobs:
           git -C "$RUNNER_TEMP/clz" checkout 9a1b1d7519715ef4c90b5e650deb4afbcf6bc13f
           "$RUNNER_TEMP/clz/scripts/nix-zig-bin.sh"
 
+      # The checks the merge gate shares with CI; scripts/gate.sh describes them.
       - name: zig fmt --check
-        run: zig fmt --check build.zig src test
+        run: scripts/gate.sh --checks fmt
 
       - name: zig build test
-        run: zig build test
+        run: scripts/gate.sh --checks test
 
       # Stage-1 differential fuzzer against the scalar tape, ReleaseSafe. The
       # default is 10M cases; this is the slice that fits a CI run.
       - name: zig build fuzz-tape
-        run: zig build fuzz-tape -- --cases 200000
+        run: scripts/gate.sh --checks fuzz
 
   consumer:
     name: clz grammar and reader gate

@@ -75,3 +75,28 @@ Keep non-clz adversarial fixtures outside `test/corpus/` so a refresh cannot ove
 `zig build fuzz-tape -- [--cases N] [--seed S] [--fault PLANE]` is the stage-1 differential fuzzer
 (built safe). Issue numbers in comments and commit messages (`clz#NNN`) refer to the clz tracker,
 where this code grew up and which is not public; the history before the split is the clz history of these files.
+
+## The merge gate
+
+`scripts/gate.sh [REV]` exports the commit (`HEAD` by default) to a temporary folder and runs on it
+the formatter, a check that `build.zig` lists every file with a test, the syntax of the scripts,
+`sedn --check grammar.edn`, a compile of the library and its tests for x86_64 and 32-bit ARM Linux,
+200,000 fuzzer cases, `zig build test`, and `scripts/gate_test.py`, the gate's own test.
+`scripts/gate.sh --checks [NAME...]` runs the same checks, or those named, on the files as they are;
+CI calls it for the steps it shares.
+
+The result is recorded in `~/.local/state/clz-reader-gate`, by the tree, the version of
+`scripts/gate.sh` and the versions of the tools, and the hook that `hooks/install` copies to
+`.git/hooks` only looks it up: git holds the lock on `main` while a hook runs. It sees every way
+`main` can move (commit, merge, fast-forward, rebase, reset, push, `update-ref`) except `git branch
+-C`, which runs no hook. Going back to an ancestor of `main` needs no record. A branch that changes
+`scripts/gate.sh` has to pass `main`'s version as well as its own. A check that could not run, such
+as the SSSE3 test on arm64 or the grammar without `sedn`, does not stop the merge, but it is printed
+each time and tried again by the next run. After a refusal the hook prints the failing check, the
+log and the command that puts the files back. To remove the gate, delete
+`.git/hooks/reference-transaction` and `.git/hooks/gate-main`.
+
+The gate gives Zig an empty local cache on every run, because Zig answers a test run from its cache
+by the test binary alone, while the tests read `test/corpus/` at run time: after a change to the
+corpus only, `zig build test` with a warm cache succeeds without running anything. For the same
+reason run `zig build test --cache-dir "$(mktemp -d)"` after a corpus refresh.

@@ -181,3 +181,5 @@ Build Summary: 27/27 steps succeeded; 255/256 tests passed (1 skipped)
 ```
 
 `zig build test` reads `test/corpus/`, a frozen snapshot of clz's `.clj` sources; `fuzz-tape` is the stage-1 differential fuzzer, built safe, and 200,000 cases is the slice CI runs. The other build steps, the corpus refresh procedure and the CI gate against clz are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+`hooks/install` puts a merge gate into a clone (`hooks/install --check` says whether it is in force): `main` then moves only to a commit that passed `scripts/gate.sh`, which takes a minute or two, so run it on the branch before merging. `git -c core.hooksPath=/dev/null …` bypasses the gate for one command; what it checks is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#the-merge-gate).
