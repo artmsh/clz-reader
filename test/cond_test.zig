@@ -384,6 +384,23 @@ test "reader-cond preserve: a conditional stays a tagged node of its whole body"
     try testing.expectEqual(ast.NodeTag.tagged_literal, p.tree.node(nested[0]).tag);
 }
 
+test "reader-cond preserve: a conditional without a list fails as one that is read" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "#?[1]", "#? x", "[#?@[1]]", "#?\"(\"", "#?@(:clj", "#?", "#?@" }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        var diags: [2]reader.parser.Diagnostic = undefined;
+        for (&diags, [_]reader.parser.ReadCond{ .allow, .preserve }) |*d, read_cond| {
+            var p = try Parser.init(arena.allocator(), src, .{ .read_cond = read_cond });
+            try testing.expect(std.meta.isError(p.parseAllAst()));
+            d.* = p.diag.?;
+        }
+        try testing.expectEqualStrings(diags[0].msg orelse "", diags[1].msg orelse "");
+        try testing.expectEqual(diags[0].pos, diags[1].pos);
+        try testing.expectEqual(diags[0].at_end, diags[1].at_end);
+    }
+}
+
 test "reader-cond preserve: a splice alone is one top-level form" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
