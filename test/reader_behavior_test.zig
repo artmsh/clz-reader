@@ -788,10 +788,27 @@ test "failedAtEnd is false for what no more input repairs, up to the end" {
         try testing.expect(p.failedAtEnd());
         try testing.expectEqual(null, p.diag.?.msg);
     }
-    // At the nesting limit no form can follow.
-    var p = try Parser.init(arena.allocator(), "'''", .{ .max_depth = 3 });
-    try testing.expect(std.meta.isError(p.parseAllAst()));
-    try testing.expect(!p.failedAtEnd());
+    // At the nesting limit no form can follow a prefix, but a closer can
+    // follow a bracket.
+    const limit = reader.parser.MAX_DEPTH;
+    for ([_]struct { []const u8, usize, []const u8, bool }{
+        .{ "'", limit, "", false },      .{ "#_", limit, " ", false },     .{ "^", limit, "", false },
+        .{ "[", limit - 1, "'", false }, .{ "[", limit, "\"a", false },    .{ "'", limit - 1, "", true },
+        .{ "[", limit, "", true },       .{ "[", limit - 1, "'(", false }, .{ "[", limit - 2, "'(", true },
+    }) |c| {
+        const src = try std.mem.concat(arena.allocator(), u8, &.{ try strTimes(arena.allocator(), c[0], c[1]), c[2] });
+        errdefer std.debug.print("{d} of {s}, then {s}\n", .{ c[1], c[0], c[2] });
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expectEqual(c[3], p.failedAtEnd());
+        if (c[3]) try testing.expectEqual(null, p.diag.?.msg) else try testing.expectEqualStrings(reader.parser.TOO_DEEP, p.diag.?.msg.?);
+    }
+}
+
+fn strTimes(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {
+    const out = try a.alloc(u8, s.len * n);
+    for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+    return out;
 }
 
 test "consumedEnd is the end of the last consumed token" {
