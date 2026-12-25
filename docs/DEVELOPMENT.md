@@ -30,8 +30,9 @@ the parser checks after reading.
 
 A stream read parses a form in spans as its tokens arrive. The parser's rules that look at a whole
 form (is it metadata, can it have any, is it a `##` name) need the prefixes before the span, so
-`form_tracker` hands them over as a `Role`; set `FormTracker.dialect` to the parser's, because an
-EDN number goes on past `'` and `%`.
+`form_tracker` hands them over as a `Role`. Set `FormTracker.opts` to the parser's, and give
+`FormSkip.init` the same: an EDN number goes on past `'` and `%`, the nesting limit is the caller's,
+and a feature of the caller's decides which branch of a conditional a skip takes.
 
 ## Differences from the JVM
 

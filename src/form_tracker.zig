@@ -403,7 +403,9 @@ pub const FormTracker = struct {
 
     /// Advance over `input`, the whole input so far: it must extend the
     /// input of the previous call. O(new bytes + the open token at the end)
-    /// time; a string or comment left open is not rescanned.
+    /// time; a string or comment left open is not rescanned. After an error
+    /// only `reset` and `deinit` may be called: part of `input` may have been
+    /// applied, so the same input fed again can miss a bracket.
     pub fn feed(self: *FormTracker, allocator: Allocator, input: []const u8) Error!Feed {
         return self.feedUpTo(allocator, input, false);
     }

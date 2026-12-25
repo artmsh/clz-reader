@@ -50,7 +50,8 @@ pub const FormSkip = struct {
     /// Takes the next byte of the stream. Null while the rejected form goes
     /// on; once it has ended, the bytes taken past its end (they belong to
     /// the next form; valid until the next call). A closer at depth zero
-    /// ends it too: there is no form left for it to close. O(1) amortized.
+    /// ends it too: there is no form left for it to close. After an error only
+    /// `deinit` may be called. O(1) amortized.
     pub fn feed(self: *FormSkip, byte: u8) std.mem.Allocator.Error!?[]const u8 {
         self.buf[self.len] = byte;
         self.len += 1;
