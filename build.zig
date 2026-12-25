@@ -14,6 +14,7 @@ const test_files = [_][]const u8{
     "test/par_tape_test.zig",
     "test/par_parse_test.zig",
     "test/form_tracker_test.zig",
+    "test/reader_sim_test.zig",
     "test/parinfer_test.zig",
 };
 

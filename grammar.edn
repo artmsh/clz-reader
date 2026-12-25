@@ -29,9 +29,10 @@
 ;; A separator (whitespace, comma, comment) or a closer may follow all three.
 ;;
 ;; Not encoded (checked by the hand parser after reading, pinned in
-;; test/fixtures/reader/semantic/): map and #? pairing, duplicate keys, radix
-;; 2..36 and its digits, numeric overflow of hex/ratio parts, #?@ winner must
-;; be a list or vector, a `#()` inside a `#()` and its `%` symbols, the two
+;; test/fixtures/reader/semantic/): the pairs of a map, the features of a #?
+;; and their forms, duplicate keys, radix 2..36 and its digits, the size of an
+;; integer in a radix other than ten, of a ratio's parts and of a decimal's
+;; scale, #?@ winner must be a list or vector, a `#()` inside a `#()` and its `%` symbols, the two
 ;; halves of a surrogate pair in a string (`"\uD83D\uDE00"`; one alone is no
 ;; string), which forms can be metadata or have it, `nil`, `true` and `false`
 ;; as a tag or the namespace of a `#:ns{}`, U+0085 in a namespace. The hand
@@ -153,7 +154,7 @@
   ;; stands before an array class's `/N`. A sign before a digit starts a number.
   :symbol/a [["/"] [:plain :tail] [:sign] [:sign :sign-tail]]
   :symbol/h [["%" :tail]]
-  ;; `#_`, `#?` and `#=` are dispatches of their own.
+  ;; `#_`, `#?` and `#=` are dispatches of their own, `#!` and `#<` errors.
   :tag_symbol [["#/"] ["#" :tag-char :tail] ["#%" :tail]
                ["#" :sign] ["#" :sign :sign-tail]]
   :map-ns [[:plain :rest] ["%" :rest] [:sign] [:sign :name]]
@@ -184,9 +185,9 @@
   ;; either; plain: one a symbol may start with (as `%` and a sign may).
   :ch [[:nd] [:digit]]
   :nd [[:plain] [:sign] [[:in "#'%"]]]
-  :plain [[:tag-char] [[:in "_?="]]]
+  :plain [[:tag-char] [[:in "_?=!<"]]]
   ;; All that is no whitespace, no macro character and none of the above.
-  :tag-char [[[:not-in "\t\n\u000b\f\r\u001c\u001d\u001e\u001f ,\"();@[\\]^`{}~\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u30000123456789#'%+-/:_?="]]]
+  :tag-char [[[:not-in "\t\n\u000b\f\r\u001c\u001d\u001e\u001f ,\"();@[\\]^`{}~\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u30000123456789#'%+-/:_?=!<"]]]
   :sign [["+"] ["-"]]
 
   ;; ---- numbers (as lexer.zig readNumber + parser.zig parse{Integer,Float}Ast) ----
@@ -253,7 +254,7 @@
                [:str-body/s "\\" :oct] [:str-body/s "\\" :oct :oct]]
   :str-esc [["\\" [:in "btnfr\"\\"]] ["\\u" :hex :hex :hex :hex]
             ["\\" [:range \0 \3] :oct :oct]]
-  :str-end [[[:in " ,;'@^`~()[]{}%#"]] [[:range 9 13]] [[:range 28 31]]]
+  :str-end [[[:in " ,;'@^`~()[]{}%#"]] [[:range 9 13]] [[:range 28 31]] [[:in "\u1680\u205f\u3000"]] [[:range 0x2000 0x2006]] [[:range 0x2008 0x200A]] [[:range 0x2028 0x2029]]]
   :any [[[:range 0 0x10FFFF]]]
 
   ;; ---- separators ----

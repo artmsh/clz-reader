@@ -462,6 +462,18 @@ test "lexer: namespaced map literals tokenize as .namespaced_map" {
     try testing.expectEqual(TokenTag.lbrace, alias.next().tag);
 }
 
+test "lexer: #= is a token of its own" {
+    var lx = Lexer.init("#=a #=1 #=(b) #a= #=#=");
+    for ([_]struct { TokenTag, []const u8 }{
+        .{ .tagged_literal, "#=" }, .{ .symbol, "a" }, .{ .tagged_literal, "#=" },  .{ .integer, "1" },         .{ .tagged_literal, "#=" }, .{ .lparen, "(" },
+        .{ .symbol, "b" },          .{ .rparen, ")" }, .{ .tagged_literal, "#a=" }, .{ .tagged_literal, "#=" }, .{ .tagged_literal, "#=" }, .{ .eof, "" },
+    }) |want| {
+        const t = lx.next();
+        try testing.expectEqual(want[0], t.tag);
+        try testing.expectEqualStrings(want[1], t.lexeme);
+    }
+}
+
 test "lexer: explicit hash macros still take priority over tagged literal" {
     // #_ #' ## #? must match before the generic tagged-literal branch.
     var disc = Lexer.init("#_");
@@ -735,6 +747,51 @@ test "failedAtEnd distinguishes incomplete from malformed" {
         };
         return error.TestExpectedError;
     }
+}
+
+test "failedAtEnd is false for what no more input repairs, up to the end" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const Case = struct { []const u8, ?[]const u8, []const u8 };
+    for ([_]Case{
+        .{ "[#?@(:clj 1)", reader.parser.COND_SPLICE_NO_LIST, "1" },
+        .{ "#?@(:clj {1 2} 3)", reader.parser.COND_SPLICE_NO_LIST, "{1 2}" },
+        .{ "#?\"abc", reader.parser.COND_NO_LIST, "\"abc" },
+        .{ "[#?@#", reader.parser.COND_NO_LIST, "#" },
+        .{ "#:a \"b", reader.parser.NS_MAP_NO_MAP, "\"b" },
+        .{ "\"\\q abc", reader.parser.UNSUPPORTED_ESCAPE, "\\q" },
+        .{ "[a \"x\\ug", reader.parser.INVALID_UNICODE_ESCAPE, "\\ug" },
+        .{ "\"\\400", reader.parser.OCTAL_RANGE, "\"\\400" },
+        .{ "\"\\18 a", reader.parser.INVALID_DIGIT, "8" },
+        // A surrogate half alone: no value, and no message of the JVM's.
+        .{ "\"\\uD83Dx", null, "\"\\uD83Dx" },
+        .{ "\"\\uDE00", null, "\"\\uDE00" },
+        .{ "\"\\uD83D\\n", null, "\"\\uD83D\\n" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try Parser.init(arena.allocator(), c[0], .{});
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expect(!p.failedAtEnd());
+        const d = p.diag.?;
+        if (c[1]) |msg| try testing.expectEqualStrings(msg, d.msg orelse "") else try testing.expectEqual(null, d.msg);
+        try testing.expectEqualStrings(c[2], d.lexeme);
+    }
+    // An escape that is only cut short may go on.
+    for ([_][]const u8{
+        "\"\\",      "\"\\u",       "\"\\u0",       "\"\\u004",        "\"\\1",                "\"\\40",
+        "\"\\uD83D", "\"\\uD83D\\", "\"\\uD83D\\u", "\"\\uD83D\\uDE0", "\"\\n \\uD83D\\uDE00", "#\"\\q",
+        "#",         "[\\",         "#?",           "#?@",             "#:a",                  "[#?@(:clj 1",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expect(p.failedAtEnd());
+        try testing.expectEqual(null, p.diag.?.msg);
+    }
+    // At the nesting limit no form can follow.
+    var p = try Parser.init(arena.allocator(), "'''", .{ .max_depth = 3 });
+    try testing.expect(std.meta.isError(p.parseAllAst()));
+    try testing.expect(!p.failedAtEnd());
 }
 
 test "consumedEnd is the end of the last consumed token" {
@@ -1116,6 +1173,46 @@ test "parser syntax: numeric spellings follow JVM octal, radix, and ratio rules"
     }
 }
 
+test "parser syntax: an integer in any radix but ten has up to 128 bits" {
+    const zeros: [128]u8 = @splat('0');
+    const ones: [128]u8 = @splat('1');
+    const sevens: [42]u8 = @splat('7');
+    const effs: [32]u8 = @splat('F');
+    const MAX = "340282366920938463463374607431768211455";
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "2r1" ++ zeros[0..63], "9223372036854775808" }, .{ "36r1Y2P0IJ32E8E8", "9223372036854775808" },
+        .{ "-36r1Y2P0IJ32E8E9", "-9223372036854775809" },  .{ "16rFFFFFFFFFFFFFFFF", "18446744073709551615" },
+        .{ "36rf5lxx1zz5pnorynqglhzmsp33", MAX },          .{ "2r" ++ ones, MAX },
+        .{ "03" ++ sevens, MAX },                          .{ "0x" ++ effs, MAX },
+        .{ "-2r" ++ ones, "-" ++ MAX },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try Parser.init(a, c[0], .{});
+        const tree = try p.parseAllAst();
+        try testing.expectEqualStrings(c[1], tree.bigIntValue(tree.roots()[0]));
+    }
+    // The smallest long, and what is one digit past the limit.
+    try testing.expectEqual(std.math.minInt(i64), reader.parser.decodeInteger("-2r1" ++ zeros[0..63]).integer);
+    for ([_][]const u8{ "2r1" ++ zeros, "36rF5LXX1ZZ5PNORYNQGLHZMSP34", "04" ++ zeros[0..42], "0x1" ++ zeros[0..32], "10r5N" }) |src|
+        try expectFailure(src, .{}, reader.parser.INVALID_NUMBER, src);
+}
+
+test "parser syntax: the scale of a decimal fits an int" {
+    for ([_][]const u8{
+        "1e-2147483647M",   "1e2147483647M",     "1e2147483648M",  "1.5e2147483649M",                       "1e00000000000001M",
+        "1.5e-2147483646M", "15.25e2147483650M", "1.e2147483648M", "1e+000000000000000000000002147483648M", "-0e-2147483647M",
+    }) |src| try expectParses(src, .{});
+    for ([_][]const u8{
+        "1e-2147483648M", "1.5e-2147483647M", "1e2147483649M",                "15.25e2147483651M", "1e99999999999M",
+        "0e99999999999M", "-1e-99999999999M", "1e9999999999999999999999999M", "+1e2147483649M",
+    }) |src| try expectFailure(src, .{}, reader.parser.INVALID_NUMBER, src);
+    // A double is infinite there, as on the JVM.
+    try expectParses("1e99999999999", .{});
+}
+
 test "parser syntax: valid function placeholders and invalid indices" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1320,6 +1417,152 @@ test "parser: #() reads its body as any list" {
         const body = tree.children(tree.roots()[0])[2];
         try testing.expectEqual(want.children(want.roots()[0]).len, tree.children(body).len);
     }
+}
+
+test "parser: a % of a #() counts and is checked where it is read, also in a dropped form" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // Literal, parameters (the rest parameter is `&` and its name).
+    for ([_]struct { []const u8, usize }{
+        .{ "#(f %1 #_%2)", 2 },      .{ "#(f #?(:cljs %3 :clj %))", 3 },        .{ "#(#_%&)", 2 },
+        .{ "#(f #?(:cljs %4))", 4 }, .{ "#(f #?@(:cljs [%2] :clj [1 2]))", 2 }, .{ "#(f #_[a (%3)] %)", 3 },
+        .{ "#(f #%2 1)", 2 },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try Parser.init(arena.allocator(), c[0], .{});
+        const tree = try p.parseAllAst();
+        try testing.expectEqual(c[1], tree.children(tree.children(tree.roots()[0])[1]).len);
+    }
+    // One literal's parameters are not the next one's.
+    var p = try Parser.init(arena.allocator(), "#(%3) #(%)", .{});
+    const tree = try p.parseAllAst();
+    try testing.expectEqual(1, tree.children(tree.children(tree.roots()[1])[1]).len);
+    // The symbol is the first error, before what follows it.
+    for ([_][2][]const u8{
+        .{ "#(f #_%x)", "%x" }, .{ "#(f #?(:cljs %x))", "%x" }, .{ "#(f %x 1x)", "%x" },  .{ "#(f %x", "%x" },
+        .{ "#(%/)", "%/" },     .{ "#(f #%a 1)", "%a" },        .{ "#(f %a/ 1)", "%a/" },
+    }) |c| try expectFailure(c[0], .{}, reader.parser.BAD_FN_ARG, c[1]);
+    try expectFailure("#(f #_%21)", .{}, "arg literal exceeds %20", "%21");
+    try expectFailure("#(f #?(:cljs %21 :clj 1x))", .{}, "arg literal exceeds %20", "%21");
+    // Outside a literal `%` starts an ordinary symbol, checked as one.
+    try expectFailure("%/", .{}, reader.parser.INVALID_TOKEN, "%/");
+}
+
+test "parser: #! and #< are errors where they stand, in either dialect" {
+    for ([_]reader.parser.Dialect{ .source, .edn }) |dialect| {
+        const opts: reader.parser.Options = .{ .dialect = dialect };
+        try expectFailure("#<x> 1", opts, reader.parser.NO_DISPATCH, "<");
+        try expectFailure("#<", opts, reader.parser.NO_DISPATCH, "<");
+        try expectFailure("[#<a.b.C@1f> 2", opts, reader.parser.NO_DISPATCH, "<");
+        try expectFailure("#!/bin/x\n(a)", opts, reader.parser.NO_DISPATCH, "!");
+        try expectFailure("#! x", opts, reader.parser.NO_DISPATCH, "!");
+        try expectFailure("#_#!x 1", opts, reader.parser.NO_DISPATCH, "!");
+    }
+    // Other tags of these characters are tags.
+    try expectParses("#a<b 1 #a! 2 #>x 3", .{});
+}
+
+test "parser: the namespace of a #:ns{} is checked before its map" {
+    const NS = reader.parser.NS_MAP_NS;
+    for ([_][2][]const u8{ .{ "#:n/m{:a 1x}", "n/m" }, .{ "#:n/m{:a 1 :a 2}", "n/m" }, .{ "#:n/m{:a}", "n/m" }, .{ "#:n/m {:a 1", "n/m" }, .{ "[#:1{} 1x]", "1" } }) |c|
+        try expectFailure(c[0], .{}, NS, c[1]);
+    // That there is a map at all comes first.
+    try expectFailure("#:n/m 1", .{}, reader.parser.NS_MAP_NO_MAP, "1");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, bool }{ .{ "#:n/m{:a 1", false }, .{ "#:n/m", true }, .{ "#:n{:a 1", true } }) |c| {
+        var p = try Parser.init(arena.allocator(), c[0], .{});
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expectEqual(c[1], p.failedAtEnd());
+    }
+}
+
+test "parser: what ends a short escape in a string is the dialect's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `'`, `@`, a backquote, `~` and `%` are macro characters of source alone.
+    for ("'@`~%") |c| {
+        const octal = try std.fmt.allocPrint(a, "\"\\1{c}\"", .{c});
+        try expectParses(octal, .{});
+        try expectFailure(octal, .{ .dialect = .edn }, reader.parser.INVALID_DIGIT, &.{c});
+        const hex = try std.fmt.allocPrint(a, "\"\\u00{c}\"", .{c});
+        try expectFailure(hex, .{}, reader.parser.UNICODE_LENGTH[1], hex);
+        try expectFailure(hex, .{ .dialect = .edn }, reader.parser.INVALID_DIGIT, &.{c});
+    }
+    for ([_]reader.parser.Dialect{ .source, .edn }) |dialect| {
+        const opts: reader.parser.Options = .{ .dialect = dialect };
+        for ([_][]const u8{ ";", "^", "(", ")", "[", "]", "{", "}", "#", "\\n", " ", ",", "\t", "\x1c", "\u{1680}", "\u{2003}", "\u{2028}", "\u{205f}", "\u{3000}", "" }) |end| {
+            const octal = try std.fmt.allocPrint(a, "\"\\1{s}\"", .{end});
+            var p = try Parser.init(a, octal, opts);
+            const tree = p.parseAllAst() catch |err| {
+                std.debug.print("{t} {s}\n", .{ dialect, octal });
+                return err;
+            };
+            try testing.expectEqual(1, tree.stringValue(tree.roots()[0])[0]);
+            const hex = try std.fmt.allocPrint(a, "\"\\u00{s}\"", .{end});
+            try expectFailure(hex, opts, reader.parser.UNICODE_LENGTH[1], hex);
+        }
+        // No-break spaces are no whitespace.
+        for ([_][]const u8{ "\u{a0}", "\u{2007}", "\u{e9}", "a", "8" }) |c|
+            try expectFailure(try std.fmt.allocPrint(a, "\"\\1{s}\"", .{c}), opts, reader.parser.INVALID_DIGIT, c);
+    }
+}
+
+test "parser: firstErrorAt claims no error where the form's place decides" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Source, the token a read resumes at, whether that shows the first error.
+    for ([_]struct { []const u8, u32, bool }{
+        // `#?@` is a form of the collection around it.
+        .{ "[1 #?@(:clj [2]) 1x]", 2, false }, .{ "[1 #?@(:clj [1x])]", 2, false },
+        // Inside a `#()` another one is an error, and so is `%x`.
+        .{ "#(f [#(g) 1x])", 2, false },       .{ "#(f [%x 1x])", 2, false },
+        .{ "#(f [#%x 1 1x])", 2, false },      .{ "#(f %a/)", 2, false },
+        .{ "[[%x 1x]]", 1, false },            .{ "#(f {%1 1 % 1x})", 2, false },
+        // What comes before those does not depend on it.
+        .{ "#(f [1x #(g)])", 2, true },        .{ "[[a 1x %]]", 1, true },
+        .{ "[1 #?(:clj 1x)]", 2, true },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var whole = try Parser.init(a, c[0], .{});
+        try testing.expectError(error.UnexpectedToken, whole.parseAllAst());
+        var p = try Parser.init(a, c[0], .{});
+        try testing.expectEqual(c[2], try p.firstErrorAt(.{ .form = .{ .tok = c[1], .depth = 1 } }));
+        if (c[2]) try testing.expectEqualDeep(whole.diag, p.diag) else try testing.expectEqual(null, p.diag);
+    }
+    // The two keys are one parameter in a `#()`, and two symbols elsewhere.
+    var p = try Parser.init(a, "#(f {% 1 %1 2})", .{});
+    try testing.expect(!try p.firstErrorAt(.{ .repeat = .{ .first = 3, .again = 5, .depth = 2 } }));
+    // A conditional that is not allowed is not allowed anywhere.
+    var q = try Parser.init(a, "[#?@(:clj [1])]", .{ .read_cond = .reject });
+    try testing.expect(try q.firstErrorAt(.{ .form = .{ .tok = 1, .depth = 1 } }));
+}
+
+test "ast: nodeStartingAt finds the forms of a #()" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const src = "[#(f [%2 {:k '%&}] a) #:n{:b 1} b]";
+    var p = try Parser.init(arena.allocator(), src, .{});
+    const tree = try p.parseAllAst();
+    const root = tree.roots()[0];
+    const fn_list = tree.children(root)[0];
+    const body = tree.children(fn_list)[2];
+    // The literal is its `fn*` list, and what is written in it is in the body.
+    try testing.expectEqual(fn_list, tree.nodeStartingAt(root, 1).?.id);
+    for (tree.children(body)) |id| {
+        const place = tree.nodeStartingAt(root, tree.node(id).span.start) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(ast.Ast.Place{ .id = id, .parent = body, .grand = fn_list }, place);
+    }
+    const map = tree.children(tree.children(body)[1])[1];
+    for ([_]struct { []const u8, ast.NodeTag, ?ast.NodeId }{ .{ ":k", .keyword, map }, .{ "'%&", .quote, map }, .{ "%&", .symbol, tree.children(map)[1] } }) |c| {
+        const place = tree.nodeStartingAt(root, @intCast(std.mem.indexOf(u8, src, c[0]).?)) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(c[1], tree.node(place.id).tag);
+        try testing.expectEqual(c[2], place.parent);
+    }
+    // No form starts at its closer.
+    try testing.expectEqual(null, tree.nodeStartingAt(root, 20));
 }
 
 test "parser: a big zero has no sign, and an overflowing literal no plus" {

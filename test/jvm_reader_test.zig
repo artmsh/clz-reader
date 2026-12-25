@@ -23,6 +23,19 @@ const DIFFERS = [_]struct { dialect: Dialect, src: []const u8 }{
     .{ .dialect = .edn, .src = "#{'x [quote x]}" },
     .{ .dialect = .edn, .src = "#{'x x}" },
     .{ .dialect = .edn, .src = "#{'x 'y}" },
+    // No `#!` comments: it is an error like any other character no macro has.
+    .{ .dialect = .source, .src = "#!" },
+    .{ .dialect = .source, .src = "#!a<U+A>1" },
+    .{ .dialect = .source, .src = "[1 #!a<U+A>]" },
+    // The JVM's own message says `%20` is the last one.
+    .{ .dialect = .source, .src = "#(%21)" },
+    // Only a list or a vector is spliced, not what a prefix makes a list.
+    .{ .dialect = .source, .src = "[#?@(:clj '(1))]" },
+    // An integer in a radix other than ten has at most 128 bits.
+    .{ .dialect = .source, .src = "0x100000000000000000000000000000000" },
+    .{ .dialect = .edn, .src = "0x100000000000000000000000000000000" },
+    .{ .dialect = .source, .src = "2r1" ++ @as([128]u8, @splat('0')) },
+    .{ .dialect = .edn, .src = "2r1" ++ @as([128]u8, @splat('0')) },
 };
 
 const Out = std.ArrayListUnmanaged(u8);
