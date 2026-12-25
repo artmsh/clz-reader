@@ -1173,6 +1173,46 @@ test "parser syntax: numeric spellings follow JVM octal, radix, and ratio rules"
     }
 }
 
+test "parser syntax: an integer in any radix but ten has up to 128 bits" {
+    const zeros: [128]u8 = @splat('0');
+    const ones: [128]u8 = @splat('1');
+    const sevens: [42]u8 = @splat('7');
+    const effs: [32]u8 = @splat('F');
+    const MAX = "340282366920938463463374607431768211455";
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "2r1" ++ zeros[0..63], "9223372036854775808" }, .{ "36r1Y2P0IJ32E8E8", "9223372036854775808" },
+        .{ "-36r1Y2P0IJ32E8E9", "-9223372036854775809" },  .{ "16rFFFFFFFFFFFFFFFF", "18446744073709551615" },
+        .{ "36rf5lxx1zz5pnorynqglhzmsp33", MAX },          .{ "2r" ++ ones, MAX },
+        .{ "03" ++ sevens, MAX },                          .{ "0x" ++ effs, MAX },
+        .{ "-2r" ++ ones, "-" ++ MAX },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try Parser.init(a, c[0], .{});
+        const tree = try p.parseAllAst();
+        try testing.expectEqualStrings(c[1], tree.bigIntValue(tree.roots()[0]));
+    }
+    // The smallest long, and what is one digit past the limit.
+    try testing.expectEqual(std.math.minInt(i64), reader.parser.decodeInteger("-2r1" ++ zeros[0..63]).integer);
+    for ([_][]const u8{ "2r1" ++ zeros, "36rF5LXX1ZZ5PNORYNQGLHZMSP34", "04" ++ zeros[0..42], "0x1" ++ zeros[0..32], "10r5N" }) |src|
+        try expectFailure(src, .{}, reader.parser.INVALID_NUMBER, src);
+}
+
+test "parser syntax: the scale of a decimal fits an int" {
+    for ([_][]const u8{
+        "1e-2147483647M",   "1e2147483647M",     "1e2147483648M",  "1.5e2147483649M",                       "1e00000000000001M",
+        "1.5e-2147483646M", "15.25e2147483650M", "1.e2147483648M", "1e+000000000000000000000002147483648M", "-0e-2147483647M",
+    }) |src| try expectParses(src, .{});
+    for ([_][]const u8{
+        "1e-2147483648M", "1.5e-2147483647M", "1e2147483649M",                "15.25e2147483651M", "1e99999999999M",
+        "0e99999999999M", "-1e-99999999999M", "1e9999999999999999999999999M", "+1e2147483649M",
+    }) |src| try expectFailure(src, .{}, reader.parser.INVALID_NUMBER, src);
+    // A double is infinite there, as on the JVM.
+    try expectParses("1e99999999999", .{});
+}
+
 test "parser syntax: valid function placeholders and invalid indices" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
