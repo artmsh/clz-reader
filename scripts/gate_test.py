@@ -3,6 +3,7 @@
 
 GateTest: the hook, its installation and hooks/gate-main, with a stub in place of scripts/gate.sh.
 ChecksTest: the real scripts/gate.sh --checks on a small tree, with stand-ins for zig, sedn and shellcheck.
+CorpusTest: scripts/refresh-corpus.sh in a small package, with a small checkout of clz.
 By hand: python3 -B scripts/gate_test.py [GateTest.test_name]
 """
 
@@ -574,6 +575,88 @@ class ChecksTest(Sandbox):
         self.assertFalse((self.home / "escaped").exists())
         self.assertIn("wrote inside", self.out)
         self.assertRegex(self.out, r"curl: \(7\)")
+
+
+class CorpusTest(Sandbox):
+    """scripts/refresh-corpus.sh, a copy of it in a small package, with a small checkout of clz."""
+
+    def setUp(self):
+        super().setUp()
+        self.package, self.clz = self.tmp / "package", self.tmp / "clz"
+        self.put(self.package, {"test/corpus_lib.zig": "pub const FILES: usize = 1;\n", "test/corpus/SOURCE": "Commit: old\n",
+                                "test/corpus/src/clj/gone.clj": "1", "test/corpus/test/clojure/kept.clj": "1"})
+        (self.package / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/refresh-corpus.sh", self.package / "scripts")
+        self.put(self.clz, {"src/clj/a.clj": "a", "src/clj/deep/b.cljc": "b", "src/clj/c.txt": "c", "test/clojure/kept.clj": "2",
+                            "other/d.clj": "d", ".gitignore": "*.o\nlocal.clj\n"})
+        self.git("init", "-qb", "main")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+
+    def put(self, root, files):
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+
+    def run_in(self, *args):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.home), "TMPDIR": str(self.tmp / "t"), "GIT_CONFIG_GLOBAL": "/dev/null",
+               "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CEILING_DIRECTORIES": str(self.tmp), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        (self.tmp / "t").mkdir(exist_ok=True)
+        return subprocess.run([str(a) for a in args], cwd=self.tmp, env=env, universal_newlines=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+
+    def git(self, *args):
+        p = self.run_in("git", "-C", self.clz, *args)
+        self.assertEqual(0, p.returncode, p.stderr)
+        return p.stdout.strip()
+
+    def files(self):
+        return {str(p.relative_to(self.package)): p.read_text() for p in self.package.rglob("*") if p.is_file()}
+
+    def refresh(self, *args):
+        p = self.run_in("bash", self.package / "scripts/refresh-corpus.sh", *args)
+        self.assertEqual([], list((self.tmp / "t").iterdir()), "the temporary folder is removed")
+        return p
+
+    def test_a_clean_checkout_replaces_files_source_and_count_together(self):
+        script = self.files()["scripts/refresh-corpus.sh"]
+        # what git does not list in its status is not in the commit that SOURCE names
+        self.put(self.clz, {"src/clj/local.clj": "ignored", "src/clj/x.o": "ignored"})
+        p = self.refresh(self.clz)
+        self.assertEqual(0, p.returncode, p.stderr)
+        self.assertEqual({
+            "scripts/refresh-corpus.sh": script, "test/corpus_lib.zig": "pub const FILES: usize = 3;\n",
+            "test/corpus/SOURCE": f"Repository: https://fg.jo/art/clz\nCommit: {self.git('rev-parse', 'HEAD')}\nCopied paths: src/clj, test/clojure\n",
+            "test/corpus/src/clj/a.clj": "a", "test/corpus/src/clj/deep/b.cljc": "b", "test/corpus/src/clj/c.txt": "c", "test/corpus/test/clojure/kept.clj": "2",
+        }, self.files())
+
+    def test_a_dirty_checkout_or_none_changes_nothing(self):
+        before = self.files()
+        plain = self.tmp / "plain"
+        self.put(plain, {"src/clj/a.clj": "a", "test/clojure/b.clj": "b"})
+
+        def refused(why, says, *args):
+            with self.subTest(why):
+                p = self.refresh(*args)
+                self.assertNotEqual(0, p.returncode)
+                self.assertIn(says, p.stderr)
+                self.assertEqual(before, self.files())
+
+        refused("no argument", "usage:")
+        refused("no such folder", "No such file", self.tmp / "nowhere")
+        refused("not a checkout", "not a clz git checkout", plain)
+        self.put(self.clz, {"src/clj/new.clj": "n"})
+        refused("an untracked file", "must be clean", self.clz)
+        (self.clz / "src/clj/new.clj").unlink()
+        self.put(self.clz, {"src/clj/a.clj": "changed"})
+        refused("a changed file", "must be clean", self.clz)
+        self.git("add", "-A")
+        refused("a staged file", "must be clean", self.clz)
+        self.git("reset", "-q", "--hard")
+        self.git("rm", "-qr", "test/clojure")
+        self.git("commit", "-qm", "no tests")
+        refused("a folder is missing", "missing clz directory: test/clojure", self.clz)
 
 
 def run_all():
