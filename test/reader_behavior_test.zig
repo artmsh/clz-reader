@@ -970,6 +970,70 @@ test "parser: the duplicate-key check's work is bounded on adversarial literals 
     try src.appendSlice(a, "}");
     // S = n_keys * (prefix + 2) nodes; log2 n is 14.3.
     try testing.expect(try dupKeyWork(a, src.items) < 40 * n_keys * (prefix + 2));
+
+    // Equal sets or maps in every key at every level: a level that compared
+    // its equal parts anew would cost four times the one below it, for twice
+    // the text. 2^12 - 1 literals, at most 12 nodes each.
+    for ([_][3][]const u8{ .{ "#{[", " 0] [", " 1]}" }, .{ "{[", " 0] 0 [", " 1] 0}" }, .{ "{0 #{[", " 0] [", " 1]}}" } }) |around| {
+        var nested: []const u8 = "a";
+        for (0..12) |_| nested = try std.mem.concat(a, u8, &.{ around[0], nested, around[1], nested, around[2] });
+        const source = try std.fmt.allocPrint(a, "#{{[{s} 0] [{s} 1]}}", .{ nested, nested });
+        try testing.expect(try dupKeyWork(a, source) < 40 * 12 * (1 << 12));
+    }
+}
+
+test "parser: a chain of metadata is checked in time linear in its length" {
+    // Each link once asked anew what the end of the chain is.
+    const links = 400;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    for ([_][]const u8{ "x ", "1" }) |target| {
+        for (0..links) |_| try src.appendSlice(arena.allocator(), "^a ");
+        try src.appendSlice(arena.allocator(), target);
+    }
+    const before = reader.dup_keys.test_target_steps;
+    try expectFailure(src.items, .{}, "Metadata can only be applied to IMetas", "1");
+    try testing.expect(reader.dup_keys.test_target_steps - before <= 4 * links);
+}
+
+test "parser: a hash of one tree is not taken for another's" {
+    // Node ids start again with each tree. The second literal's equal sets
+    // have the ids that the first one's different sets had.
+    const a = testing.allocator;
+    var tape = try reader.tape.Tape.build(a, "#{#{1} #{2}} #{#{3} #{3}}");
+    defer tape.deinit(a);
+    var p = try Parser.initFromTape(a, a, tape, .{});
+    defer p.deinit();
+    var first = try p.parseRangeAst(8);
+    defer first.deinit();
+    try testing.expectError(error.UnexpectedToken, p.parseRangeAst(tape.len() - 1));
+    try testing.expectEqualStrings("Duplicate key", p.diag.?.msg.?);
+}
+
+test "parser: a failed allocation in the duplicate-key check is OutOfMemory" {
+    const a = testing.allocator;
+    // The `1` makes room for the roots: past the check nothing allocates, so
+    // a failure in it that is lost shows. In turn the memo's first block, the
+    // sorted elements of equal sets, and the memo growing in a sort, of keys
+    // on the stack and off it.
+    try testing.checkAllAllocationFailures(a, parseOnce, .{"1 #{#{a 1} #{a 2}}"});
+    try testing.checkAllAllocationFailures(a, parseOnce, .{"1 #{[#{a b} 0] [#{b a} 1]}"});
+    for ([_]usize{ 40, 200 }) |n| {
+        var src: std.ArrayListUnmanaged(u8) = .empty;
+        defer src.deinit(a);
+        try src.appendSlice(a, "1 #{");
+        for (0..n) |i| try src.print(a, "#{{a {d}}} ", .{i});
+        try src.appendSlice(a, "}");
+        try testing.checkAllAllocationFailures(a, parseOnce, .{src.items});
+    }
+}
+
+fn parseOnce(a: std.mem.Allocator, src: []const u8) !void {
+    var p = try Parser.init(a, src, .{});
+    defer p.deinit();
+    var tree = try p.parseAllAst();
+    tree.deinit();
 }
 
 test "literal decoders report values and malformed lexemes directly" {
@@ -1205,6 +1269,43 @@ test "parser: tagged_data makes tagged literals data to the checks" {
     try expectParses("#{#t 1 #u 1 #t 2}", .{ .tagged_data = true });
     try expectFailure("^#t 1 x", .{ .tagged_data = true }, "Metadata must be Symbol,Keyword,String,Vector or Map", "#t 1");
     try expectFailure("^:m #t x", .{ .tagged_data = true }, "Metadata can only be applied to IMetas", "#t x");
+}
+
+test "parser: under a tag, data is equal as Java's equals has it" {
+    // `TaggedLiteral` compares its form with `.equals`, so a number equals
+    // only one of its own type, and a decimal one of its own scale. Checked
+    // with `clojure.edn` 1.12.8 and `tagged-literal` as the reader fn.
+    const opts: reader.parser.Options = .{ .dialect = .edn, .tagged_data = true };
+    for ([_][]const u8{
+        "#{#t 1 #t 1N}",     "{#m 1.0M 1 #m 1.00M 2}",    "#{#t 0M #t 0.0M}",
+        "#{#t 1E1M #t 10M}", "#{#t [1] #t [1N]}",         "#{#t {1 2} #t {1 2N}}",
+        "#{#t 0.0 #t -0.0}", "#{#t [0.0] #t [-0.0]}",     "#{#t #u 1 #t #u 1N}",
+        "#{[#t 1] [#t 1N]}", "#{#t #{1.0M} #t #{1.00M}}", "#{#{#t 1} #{#t 1N}}",
+    }) |src| try expectParses(src, opts);
+    for ([_][2][]const u8{
+        .{ "#{#t 1 #t 1}", "#t 1" },                .{ "#{#t [1] #t (1)}", "#t (1)" },
+        .{ "#{#t 1/2 #t 2/4}", "#t 2/4" },          .{ "#{#t 01 #t 1}", "#t 1" },
+        .{ "#{#t 1.0 #t 1.00}", "#t 1.00" },        .{ "#{#t ##NaN #t ##NaN}", "#t ##NaN" },
+        .{ "#{#t ^:a x #t x}", "#t x" },            .{ "#{#t 01.0M #t 1.0M}", "#t 1.0M" },
+        .{ "#{#t #{1 2} #t #{2 1}}", "#t #{2 1}" }, .{ "#{#t {1 [2]} #t {1 (2)}}", "#t {1 (2)}" },
+        .{ "#{#t 1N #t 1N}", "#t 1N" },             .{ "#{#t #{1N 2} #t #{2 1N}}", "#t #{2 1N}" },
+    }) |c| try expectFailure(c[0], opts, "Duplicate key", c[1]);
+    // The same values without a tag are compared with `=`, before and after.
+    for ([_][]const u8{ "#{1 1N}", "#{[#t 1 1.0M] [#t 1 1.00M]}", "[#t #{[1] [2]} #{[1] [1N]}]" }) |src| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var p = try Parser.init(arena.allocator(), src, opts);
+        try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    }
+}
+
+test "parser: #=form can have metadata and be it, tagged_data or not" {
+    for ([_]bool{ false, true }) |tagged_data| {
+        const opts: reader.parser.Options = .{ .read_eval = .pass, .tagged_data = tagged_data };
+        try expectParses("^:m #=(list 1 2)", opts);
+        try expectParses("^#=(keyword \"a\") x", opts);
+        try expectParses("^:n ^:m #=(list 1 2)", opts);
+    }
 }
 
 test "parser: #() reads its body as any list" {

@@ -979,6 +979,37 @@ test "par_parse: plans cover big numbers, ratios, `#()` and `(Object.)` without 
     try testing.expectEqual(pp.Fallback.none, try parseTwoAlloc(a, many, pool, .{}));
 }
 
+test "par_parse: plans cover the duplicate check of literals in literals" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    const keys = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var s: []const u8 = "#{";
+        for (0..200) |n| s = s ++ std.fmt.comptimePrint("#{{a {d}}} ", .{n});
+        break :blk s ++ "}";
+    };
+    for ([_][]const u8{
+        "{:id 1 :deps #{{:name \"a\" :v 1} {:name \"b\" :v 2} {:name \"c\" :v 3}}}",
+        // Equal parts, whose elements are sorted as well.
+        "#{[#{a b c} 0] [#{c b a} 1] {#{1} #{2}} {#{1} #{3} #{4} 0}}",
+        "#{#{#{#{#{1} 2} 3} 4} #{#{#{#{1} 2} 3} 5} #:a{:b #{1}} #:c{:b #{1}}}",
+        keys,
+    }) |form| {
+        const src = try repeatForm(a, form, 400_000 / form.len);
+        defer a.free(src);
+        for ([_]Options{ .{}, .{ .tagged_data = true } }) |opts| {
+            var tape = try Tape.build(a, src);
+            defer tape.deinit(a);
+            var diag: ?Diagnostic = null;
+            var fallback: pp.Fallback = undefined;
+            var tree = try pp.parseAllAstParTuned(a, a, tape, opts, pool, .{ .min_tokens = 0, .chunks = 7 }, &diag, &fallback);
+            defer tree.deinit();
+            try testing.expectEqual(pp.Fallback.none, fallback);
+        }
+    }
+}
+
 /// `form` repeated `n` times at top level, space-separated.
 fn repeatForm(a: Allocator, form: []const u8, n: usize) ![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;

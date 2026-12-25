@@ -289,6 +289,9 @@ const Plan = struct {
     tables: [N_TABLES]u32 = @splat(0),
     owned: u32 = 0,
     roots: u32 = 0,
+    /// `{}` and `#{}` literals inside others: the duplicate check's memo has
+    /// room for each.
+    nested: u32 = 0,
     /// Slab bytes: the reservations with their alignment padding, the atom
     /// copies, and slack. A multiple of 16.
     slab: usize = 0,
@@ -394,11 +397,14 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     // sizes the duplicate check's sort array (`dup_keys`). One literal's array is
     // live at a time and is the slab's last allocation, so the largest covers all.
     var max_keys: usize = 0;
+    var nested: u32 = 0;
+    var outermost_end: usize = c.lo; // of the last `{}` / `#{}` in no other
     for (c.lo..c.hi) |i| {
         const tag = t.tags[i];
         counts[@backingInt(tag)] += 1;
         if (tag == .lbrace or tag == .hash_set) {
             max_keys = @max(max_keys, job.pairs[i] - i - 1);
+            if (i < outermost_end) nested += 1 else outermost_end = job.pairs[i];
         } else if (tag == .hash_fn) {
             if (open != null) fits = false else open = .{ .close = job.pairs[i], .max = 0 };
         } else if (open) |literal| {
@@ -466,7 +472,9 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     bytes += reservation(ast.Node, pl.cap) + 2 * reservation(ast.NodeId, pl.cap);
     inline for (TABLE_FIELDS) |name| bytes += reservation(Elem(name), pl.tables[@backingInt(@field(PayloadTable, name))]);
     bytes += reservation([]const u8, pl.owned) + reservation(ast.NodeId, pl.roots);
+    pl.nested = dup_keys.memoEntries(nested, .{ .tagged_data = job.opts.tagged_data });
     bytes += dup_keys.scratchBytes(max_keys) + dup_keys.SCRATCH_ALIGN - 1;
+    bytes += dup_keys.nestedBytes(nested, max_keys, .{ .tagged_data = job.opts.tagged_data });
     pl.slab = std.mem.alignForward(usize, bytes, 16);
     job.states[ci] = .{ .plan = pl, .slab = &.{}, .out = undefined, .ok = false, .base = .{} };
 }
@@ -496,6 +504,8 @@ fn parseChunk(job: *ChunkJob, ci: u32) void {
     }
     if (!reserve(a, tr, "owned", pl.owned)) return;
     if (!reserve(a, tr, "root_ids", pl.roots)) return;
+    // Before the first sort array: the slab frees only what it handed out last.
+    if (pl.nested > 0) p.key_hashes.ensureTotalCapacity(a, pl.nested) catch return;
 
     st.out = p.parseRangeAst(c.hi) catch return;
     st.ok = true;
