@@ -170,9 +170,10 @@ pub const FormTracker = struct {
     probe: ?u32 = null,
     probe_frames: u32 = 0,
     role: Role = .{},
-    /// What the input is read as. It sets where a number ends
-    /// (`parser.numberEnd`) and outlives `reset`.
-    dialect: parser.Dialect = .source,
+    /// What the parser behind the tracker reads by. Its `dialect` sets where
+    /// a number ends (`parser.numberEnd`). Set before the first `feed`;
+    /// outlives `reset`.
+    opts: parser.Options = .{},
     /// A depth-0 `#?(` is open or just closed (`Feed.cond`); it starts
     /// here, with `cond_frames` prefixes waiting before it.
     cond_start: u32 = 0,
@@ -346,21 +347,21 @@ pub const FormTracker = struct {
     pub fn reset(self: *FormTracker) void {
         self.open.clearRetainingCapacity();
         self.prefixes.clearRetainingCapacity();
-        self.* = .{ .open = self.open, .prefixes = self.prefixes, .dialect = self.dialect };
+        self.* = .{ .open = self.open, .prefixes = self.prefixes, .opts = self.opts };
     }
 
     /// Replays the failed read's final tokens into recovery state. This
     /// preserves which conditional branch yields, including a conditional
     /// already open at the error. O(input); space O(relevant conditionals),
     /// constant for ordinary bracket nesting and prefix chains.
-    pub fn counting(input: []const u8, dialect: parser.Dialect, allocator: Allocator) Allocator.Error!FormTracker {
-        var t: FormTracker = .{ .counts = .{}, .dialect = dialect };
+    pub fn counting(input: []const u8, opts: parser.Options, allocator: Allocator) Allocator.Error!FormTracker {
+        var t: FormTracker = .{ .counts = .{}, .opts = opts };
         errdefer t.deinit(allocator);
         var lx = Lexer.init(input);
         while (true) {
             const tok = lx.next();
             if (tok.tag == .eof) break;
-            if (tok.tag == .integer or tok.tag == .float) lx.pos = parser.numberEnd(dialect, input, lx.tok_start, lx.pos);
+            if (tok.tag == .integer or tok.tag == .float) lx.pos = parser.numberEnd(opts.dialect, input, lx.tok_start, lx.pos);
             var applied: Tok = .of(tok, lx.tok_start, lx.pos);
             applied.active_feature = tok.tag == .keyword and parser.isActiveFeature(tok.lexeme);
             _ = try t.count(allocator, &t.counts.?, applied);
@@ -475,7 +476,7 @@ pub const FormTracker = struct {
             var t: Tok = .of(token, lx.tok_start, lx.pos);
             const is_number = (tag == .integer or tag == .float) and !t.prefix;
             const run_on = is_number and blk: {
-                t.end = parser.numberEnd(self.dialect, input, t.start, t.end);
+                t.end = parser.numberEnd(self.opts.dialect, input, t.start, t.end);
                 break :blk t.end != lx.pos;
             };
             t.active_feature = self.counts != null and tag == .keyword and parser.isActiveFeature(token.lexeme);

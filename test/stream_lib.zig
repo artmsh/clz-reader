@@ -114,7 +114,7 @@ pub const Stream = struct {
     step_arena: std.heap.ArenaAllocator,
 
     pub fn init(a: A, ta: A, opts: parser.Options) Stream {
-        return .{ .a = a, .ta = ta, .opts = opts, .tracker = .{ .dialect = opts.dialect }, .step_arena = .init(std.heap.page_allocator) };
+        return .{ .a = a, .ta = ta, .opts = opts, .tracker = .{ .opts = opts }, .step_arena = .init(std.heap.page_allocator) };
     }
 
     pub fn deinit(s: *Stream) void {
@@ -236,7 +236,7 @@ pub const Stream = struct {
                 }
                 if (d.msg) |m| if (m.ptr == parser.TOO_DEEP.ptr) {
                     s.tracker.noteDeep();
-                    if (s.tracker.rejectedInside()) s.skip = try .init(s.a, input, s.opts.dialect);
+                    if (s.tracker.rejectedInside()) s.skip = try .init(s.a, input, s.opts);
                 };
                 s.tracker.reset();
                 s.drop(input, rest);

@@ -170,8 +170,8 @@ test "stream: after a reset a tracker is as a new one, wherever the input stoppe
     };
     const tails = [_][]const u8{ "a b ", "'x y ", "(a) b ", "#?(:cljs 1) 2 ", "\") x\" y ", "] a ", "{:a} ", ":k 1'a x " };
     for ([_]parser.Dialect{ .source, .edn }) |d| for (heads) |head| for (tails) |tail| {
-        var used: ft.FormTracker = .{ .dialect = d };
-        var fresh: ft.FormTracker = .{ .dialect = d };
+        var used: ft.FormTracker = .{ .opts = .{ .dialect = d } };
+        var fresh: ft.FormTracker = .{ .opts = .{ .dialect = d } };
         for (1..head.len + 1) |n| while ((try used.feedOne(a, head[0..n])).more) {};
         used.reset();
         for (1..tail.len + 1) |n| while (true) {
@@ -215,7 +215,7 @@ test "stream: whichever allocation fails, nothing leaks, and after a reset the r
 
 fn statusAndSkip(a: A, src: []const u8) !void {
     _ = try ft.bracketStatus(a, src);
-    var skip = try FormSkip.init(a, src[0 .. src.len / 2], .source);
+    var skip = try FormSkip.init(a, src[0 .. src.len / 2], .{});
     defer skip.deinit();
     for (src[src.len / 2 ..]) |b| _ = try skip.feed(b);
 }
@@ -239,7 +239,7 @@ test "stream: bracketStatus and a skip free all, whichever allocation fails" {
 /// How many bytes of text a skip that began with head takes, those it hands
 /// back not counted; null when it goes on.
 fn skipped(a: A, head: []const u8, text: []const u8, d: parser.Dialect) !?usize {
-    var skip = try FormSkip.init(a, head, d);
+    var skip = try FormSkip.init(a, head, .{ .dialect = d });
     defer skip.deinit();
     for (text, 1..) |b, n| if (try skip.feed(b)) |past| {
         try testing.expectEqualStrings(text[n - past.len .. n], past);
