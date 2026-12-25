@@ -171,8 +171,8 @@ pub const FormTracker = struct {
     probe_frames: u32 = 0,
     role: Role = .{},
     /// What the parser behind the tracker reads by. Its `dialect` sets where
-    /// a number ends (`parser.numberEnd`). Set before the first `feed`;
-    /// outlives `reset`.
+    /// a number ends (`parser.numberEnd`), its `max_depth` where the input
+    /// is refused (`tooDeep`). Set before the first `feed`; outlives `reset`.
     opts: parser.Options = .{},
     /// A depth-0 `#?(` is open or just closed (`Feed.cond`); it starts
     /// here, with `cond_frames` prefixes waiting before it.
@@ -817,7 +817,7 @@ pub const FormTracker = struct {
     }
 
     /// True iff the token just applied took the input one past the nesting
-    /// `Parser` reads (`parser.MAX_DEPTH`). Counted are the `parseFormAstOpt`
+    /// `Parser` reads (`Options.max_depth`). Counted are the `parseFormAstOpt`
     /// frames open at this token: a bracket, a prefix waiting for its form,
     /// `#?(` and `#:ns{` as one each, the `(` of `#?@(` as none. The count
     /// is a lower bound, never more than the parser's (a prefix under a
@@ -825,13 +825,13 @@ pub const FormTracker = struct {
     /// metadata form that is itself a prefix ends the count), so the
     /// parser rejects the input at or before this token. Reporting a boundary here
     /// lets a reader of an endless `(((…` or `'''…` stream fail after
-    /// O(MAX_DEPTH) bytes instead of buffering it all. True once per input
+    /// O(`max_depth`) bytes instead of buffering it all. True once per input
     /// (`deep`): the parse it asks for fails, and no later one can differ.
     fn tooDeep(self: *FormTracker) bool {
         if (self.deep) return false;
         const fused = self.prefixes.getLastOrNull() == .fused;
         const frames = self.open.items.len - self.unframed + self.prefixes.items.len - @intFromBool(fused) + self.inner;
-        if (frames <= parser.MAX_DEPTH) return false;
+        if (frames <= self.opts.max_depth) return false;
         self.deep = true;
         return true;
     }
