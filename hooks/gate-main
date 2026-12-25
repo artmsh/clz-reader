@@ -1,0 +1,200 @@
+#!/bin/sh
+# The merge gate: main moves only to files that passed scripts/gate.sh.
+#   gate-main move         reference-transaction's lines on stdin, in state "prepared"; exit 1 refuses the move
+#   gate-main run [REV]    check the commit REV (default HEAD) and record the result; scripts/gate.sh [REV] comes here
+#
+# The checks take a minute or two and git holds main's lock while a hook runs, so "move" only looks for a record.
+# A record is keyed by the tree, by the version of scripts/gate.sh that judged it and by what that prints for
+# --toolchain. main's scripts/gate.sh judges, and the commit's own as well when it differs, or a branch could drop a
+# check and get in. Records, in $CLZ_READER_GATE_STATE (default ~/.local/state/clz-reader-gate)/records, begin with
+#   pass     every check ran
+#   partial  some could not run here; each is printed when main moves, and "run" checks again
+#   failed   a check failed, or the time ran out; main does not move
+# Also there: log/ (the last 20 runs), lock (one run at a time), work/ (the export, only during a run).
+# CLZ_READER_GATE_LIMIT: seconds the checks may take, default 1200; waiting for another run does not count.
+# "git branch -C BRANCH main" runs no hook, so nothing here can stop it; the next move is checked as a whole tree.
+set -u
+# These folders first: the tools' versions are part of the key, and git, a terminal and an agent each bring another PATH.
+PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH
+export PATH
+# The objects themselves: a replacement ref (git replace) or a graft would show another commit than the one that moves.
+export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/var/empty/no-grafts
+main=refs/heads/main
+state=${CLZ_READER_GATE_STATE:-$HOME/.local/state/clz-reader-gate}
+tab=$(printf '\t')
+say() { echo "gate: $*" >&2; }
+refuse() { say "REFUSED: $*"; exit 1; }
+
+judges() { # TREE: the blobs of scripts/gate.sh that judge it, main's first
+  own=$(git rev-parse -q --verify "$1:scripts/gate.sh") || return 1
+  now=$(git rev-parse -q --verify "$main:scripts/gate.sh") || now=$own
+  echo "$now"
+  [ "$own" = "$now" ] || echo "$own"
+}
+key() { # TREE JUDGE
+  text=$(git cat-file blob "$2") || return 1
+  tools=$(env -i PATH="$PATH" HOME="$HOME" /bin/sh -c "$text" gate.sh --toolchain </dev/null) || return 1
+  [ -n "$tools" ] || return 1
+  printf '%s\n' "$1" "$2" "$tools" | git hash-object --stdin
+}
+skipped() { awk -F"$tab" '$1 == "skip" { print "gate:   skipped " $2 ": " $3 }' "$1" >&2; } # RECORD
+
+passed() { # COMMIT: whether main may move to it, by the records
+  short=$(git rev-parse --short "$1") && tree=$(git rev-parse -q --verify "$1^{tree}") || { say "$1 is not a commit"; return 1; }
+  by=$(judges "$tree") || { say "$short has no scripts/gate.sh to check it with"; return 1; }
+  for judge in $by; do
+    id=$(key "$tree" "$judge") || { say "cannot tell which checks $short needs"; return 1; }
+    record=$state/records/$id
+    word=; when=
+    [ ! -f "$record" ] || read -r word when <"$record"
+    whose=
+    [ "$by" = "$judge" ] || whose=", judged by scripts/gate.sh $(printf %.7s "$judge")"
+    case $word in
+      pass) ;;
+      partial) say "$short passed$whose without these checks ($when):"; skipped "$record" ;;
+      failed) say "$short failed$whose: $when"; return 1 ;;
+      *) say "$short has not been checked$whose"; return 1 ;;
+    esac
+  done
+}
+
+move() {
+  common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+  # git passes zeros as the old value for an unconditional update too, so main is asked for its value.
+  now=$(git rev-parse -q --verify "$main^{commit}") || now=
+  new=
+  while read -r from to ref; do
+    case $ref in
+      "$main") ;;
+      refs/heads/[Mm][Aa][Ii][Nn]) refuse "$ref is main's own file on a disk that ignores case" ;;
+      *) continue ;;
+    esac
+    case $to in
+      ref:*) refuse "main would become another name for ${to#ref:}, whose moves are not checked" ;;
+      *[!0]*) new=$to ;;
+      *)
+        # pack-refs and gc write main to packed-refs and then report the loose file as deleted, with its value. A real
+        # deletion, and git branch -M onto main, arrive with zeros, or while packed-refs has no such line.
+        [ -n "$now" ] || continue
+        [ "$from" = "$now" ] && grep -qx "$now $main" "$common/packed-refs" 2>/dev/null && continue
+        say "REFUSED: main is not deleted, nor a branch renamed over it: what came back under the name would not be checked"
+        renamed=$common/logs/refs/.tmp-renamed-log
+        if [ -f "$renamed" ]; then
+          say "after git branch -M the renamed branch is gone; put it back with"
+          say "  git branch NAME $(tail -n 1 "$renamed" | cut -d' ' -f2) && rm '$renamed'"
+        fi
+        exit 1
+        ;;
+    esac
+  done
+  [ -n "$new" ] && [ "$new" != "$now" ] || exit 0
+  if [ -n "$now" ] && git merge-base --is-ancestor "$new" "$now"; then exit 0; fi # a rollback
+  passed "$new" && exit 0
+  short=$(git rev-parse --short "$new")
+  say "REFUSED: main stays at $([ -z "$now" ] && echo '(none)' || git rev-parse --short "$now"). Check the commit, a minute or two, and repeat the command once it has passed:"
+  say "  scripts/gate.sh $short"
+  if [ -n "$now" ]; then
+    say "Files that the refused command has already changed are put back with"
+    say "  git merge --abort                        after a merge commit"
+    say "  git read-tree -m -u $short $(git rev-parse --short "$now")   after a fast-forward"
+    say "After a refused commit the changes are still staged."
+  fi
+  exit 1
+}
+
+# Runs a command in a process group of its own; ends the whole group when the time is over (exit 124) or on a signal.
+# shellcheck disable=SC2016 # perl's variables
+limiter='
+  my $limit = shift; my $pid = fork; die "fork: $!" unless defined $pid;
+  if (!$pid) { setpgrp(0, 0); exec @ARGV or die "exec: $!" }
+  my $stop = sub { my $code = shift; $SIG{$_} = "IGNORE" for qw(ALRM INT TERM HUP);
+    kill "TERM", -$pid; for (1 .. 50) { last unless kill 0, -$pid; select undef, undef, undef, 0.1; waitpid $pid, 1 }
+    kill "KILL", -$pid; exit $code };
+  $SIG{ALRM} = sub { $stop->(124) }; $SIG{$_} = sub { $stop->(130) } for qw(INT TERM HUP);
+  alarm $limit; waitpid $pid, 0; my $rc = $?; kill "KILL", -$pid; exit($rc & 127 ? 128 + ($rc & 127) : $rc >> 8)'
+
+# git with nothing of this clone but its objects: no settings, filters or attributes, the commit's own included.
+raw() (
+  objects=$(git rev-parse --path-format=absolute --git-path objects) || exit 1
+  # shellcheck disable=SC2046 # a list of names
+  unset $(git rev-parse --local-env-vars)
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_ATTR_NOSYSTEM=1
+  [ -d "$work/git" ] || git init -q --bare --template= "$work/git" || exit 1
+  GIT_ATTR_SOURCE=$(git hash-object -t tree /dev/null) || exit 1
+  export GIT_ATTR_SOURCE GIT_DIR="$work/git" GIT_OBJECT_DIRECTORY="$objects" GIT_INDEX_FILE="$work/index"
+  git "$@"
+)
+
+run() { # COMMIT, with the lock held
+  commit=$1
+  short=$(git rev-parse --short "$commit") && tree=$(git rev-parse "$commit^{tree}") || exit 1
+  by=$(judges "$tree") || refuse "$short has no scripts/gate.sh to check it with"
+  mkdir -p "$state/records" "$state/log" || refuse "cannot write $state"
+  work=$state/work
+  trap 'rm -rf "$work"' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  result=0
+  for judge in $by; do check || result=1; done
+  exit $result
+}
+
+check() { # uses commit, short, tree and judge
+  id=$(key "$tree" "$judge") || refuse "scripts/gate.sh $(printf %.7s "$judge") does not name its toolchain"
+  record=$state/records/$id
+  if [ -f "$record" ] && read -r word when <"$record" && [ "$word" = pass ]; then
+    say "$short passed before: $when"
+    return 0
+  fi
+  # The commit's files, byte for byte, and not the checkout's.
+  rm -rf "$work"
+  mkdir -p "$work/src" "$work/home" "$work/tmp" || refuse "cannot write $work"
+  raw read-tree "$tree" && raw --work-tree="$work/src" checkout-index -a --prefix="$work/src/" &&
+    git cat-file blob "$judge" >"$work/gate.sh" || refuse "cannot export $short"
+  : >"$work/report"
+  log=$state/log/$(date +%Y%m%d-%H%M%S)-$short.log
+  say "checking $short with scripts/gate.sh $(printf %.7s "$judge"), log $log"
+  from=$(date +%s)
+  # An environment of its own: nothing of git's, no secrets, no switch of a test, a home folder that is thrown away.
+  # Only zig's global cache (libc, compiler-rt) is the real one; gate.sh says why the local cache is not.
+  (cd "$work/src" && exec perl -e "$limiter" "${CLZ_READER_GATE_LIMIT:-1200}" \
+    env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/sh LANG=en_US.UTF-8 \
+    GIT_CEILING_DIRECTORIES="$work" GATE_REPORT="$work/report" \
+    ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig}" \
+    /bin/sh "$work/gate.sh" --checks) 3>&2 >"$log" 2>&1 </dev/null
+  rc=$?
+  took=$(($(date +%s) - from))
+  when="$(date '+%Y-%m-%d %H:%M'), $took s, log $log"
+  # shellcheck disable=SC2012 # the names are dates and hashes
+  ls -t "$state"/log/*.log | tail -n +21 | while IFS= read -r old; do rm -f "$old"; done
+
+  [ $rc != 130 ] || { say "interrupted, nothing is recorded"; exit 130; }
+  if [ $rc != 0 ]; then
+    why=$(sed -n 's/^FAILED \(.*\) ([0-9]* s)$/\1/p' "$log" | paste -s -d, - | sed 's/,/, /g')
+    [ $rc != 124 ] || why="${why:+$why, }not done within ${CLZ_READER_GATE_LIMIT:-1200} s (CLZ_READER_GATE_LIMIT)"
+    echo "failed ${why:-exit $rc} ($when)" >"$record.new" && mv "$record.new" "$record"
+    say "$short FAILED: ${why:-exit $rc}; the whole log is $log"
+    return 1
+  fi
+  word=pass
+  ! grep -q "^skip$tab" "$work/report" || word=partial
+  { echo "$word $when"; cat "$work/report"; } >"$record.new" && mv "$record.new" "$record" || refuse "cannot write $record"
+  if [ $word = pass ]; then say "$short passed in $took s"; return 0; fi
+  say "$short passed in $took s without these checks, which the next run tries again:"
+  skipped "$record"
+}
+
+case ${1:-} in
+  move) move ;;
+  run)
+    commit=$(git rev-parse -q --verify "${2:-HEAD}^{commit}") || refuse "${2:-HEAD} is not a commit here"
+    if [ $# = 1 ] && [ "$(git rev-parse --is-inside-work-tree)" = true ] && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+      say "uncommitted changes are not checked, only the commit $(git rev-parse --short "$commit")"
+    fi
+    mkdir -p "$state" || refuse "cannot write $state"
+    # One run at a time, since they share $state/work. Both tools wait, and let go when the holder dies.
+    if command -v lockf >/dev/null; then set -- lockf -k "$state/lock"; else set -- flock "$state/lock"; fi
+    exec "$@" /bin/sh "$0" run-locked "$commit"
+    ;;
+  run-locked) run "$2" ;;
+  *) echo "usage: gate-main move | run [REV]" >&2; exit 2 ;;
+esac

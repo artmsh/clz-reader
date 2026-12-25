@@ -1,0 +1,12 @@
+#!/bin/sh
+# git calls this for every ref update, and a failure in state "prepared" stops the update before any ref moves: commit,
+# merge, fast-forward, rebase, reset, pull, branch -f, update-ref and push alike; --no-verify does not skip it.
+# hooks/install copies it to .git/hooks, outside the working tree on purpose: git writes the files of a fast-forward
+# before it asks the hook, so a branch would be judged by the hook it brings along. This runs main's own hooks/gate-main;
+# while main has none, the copy made at installation.
+export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/var/empty/no-grafts # main's own gate-main, not a replacement's (git replace)
+[ "$1" = prepared ] || exit 0
+refs=$(cat)
+printf '%s\n' "$refs" | grep -qi ' refs/heads/main$' || exit 0
+gate=$(git cat-file blob refs/heads/main:hooks/gate-main 2>/dev/null) || gate=$(cat "$(dirname "$0")/gate-main") || exit 1
+printf '%s\n' "$refs" | /bin/sh -c "$gate" gate-main move
