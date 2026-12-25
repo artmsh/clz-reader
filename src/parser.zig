@@ -1064,10 +1064,8 @@ pub const Parser = struct {
         // A map literal must follow. Namespace resolution + key qualification
         // happen at lowering (`datum.lower`, or the compiler's AST walk).
         if (self.current.tag != .lbrace) return self.failUnlessEof(NS_MAP_NO_MAP);
-        const map_node = try self.parseMapAst(dup_keys.specNs(spec));
-        // After the map, as the JVM does: a reader of a stream has then read
-        // all of the form it rejects.
         if (invalidMapNs(spec)) |name| return self.failAtom(tok, .{ .msg = NS_MAP_NS, .detail = .lexeme, .part = name });
+        const map_node = try self.parseMapAst(dup_keys.specNs(spec));
         const children = [_]ast.NodeId{ spec_node, map_node };
         return self.tree.appendChildren(.namespaced_map, &children, self.spanFromTokenToNode(tok.span, map_node)) catch return error.OutOfMemory;
     }
