@@ -1427,7 +1427,9 @@ pub const BigMag = struct {
 
 /// Decodes an `.integer` lexeme: hex (`0x10`, `-0xFF`), radix (`2r101`),
 /// ratio (`3/4`, reduced; integral → integer), octal (`017` is 15), `N` big
-/// ints, decimal (an i64 overflow becomes a big int). O(lexeme).
+/// ints, decimal. An i64 overflow becomes a big int. Decimal digits have no
+/// bound; the magnitude in any other radix is below 2^128, or the literal is
+/// invalid. O(lexeme).
 ///
 /// A leading zero is the JVM reader's (`LispReader.intPattern`): more digits
 /// after it are octal, so `08` and `018` are invalid, and a radix prefix has
@@ -1458,8 +1460,8 @@ pub fn decodeInteger(lex: []const u8) IntLiteral {
         const digits = lex[radix_marker + 1 ..];
         if (digits.len == 0) return .invalid;
         for (digits) |c| _ = std.fmt.charToDigit(c, radix) catch return .invalid;
-        const mag = std.fmt.parseInt(i64, digits, radix) catch return .invalid;
-        return .{ .integer = if (negate) -mag else mag };
+        const mag = std.fmt.parseInt(u128, digits, radix) catch return .invalid;
+        return integerMagnitude(mag, negate, false);
     }
     if (std.mem.indexOfScalar(u8, lex, '/')) |slash| {
         const lhs = lex[0..slash];
@@ -1566,7 +1568,7 @@ pub fn decodeFloat(lex: []const u8) FloatLiteral {
     if (std.mem.endsWith(u8, lex, "M")) {
         var raw = lex[0 .. lex.len - 1];
         if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
-        if (!decimalShape(raw)) return .invalid;
+        if (!decimalShape(raw) or !scaleFits(raw)) return .invalid;
         return .{ .big_decimal = raw };
     }
     if (!decimalShape(lex)) return .invalid;
@@ -1615,6 +1617,16 @@ fn decimalShape(raw: []const u8) bool {
         if (i == exponent) return false;
     }
     return i == raw.len;
+}
+
+/// Whether the scale of the decimal `raw` (`decimalShape` holds), its digits
+/// after the point less its exponent, is one a `java.math.BigDecimal` has: a
+/// 32-bit int. O(bytes).
+fn scaleFits(raw: []const u8) bool {
+    const e = std.mem.indexOfAny(u8, raw, "eE") orelse return true;
+    const point = std.mem.indexOfScalar(u8, raw[0..e], '.') orelse e - 1;
+    const exponent = std.fmt.parseInt(i64, raw[e + 1 ..], 10) catch return false;
+    return std.math.cast(i32, @as(i128, e - 1 - point) - exponent) != null;
 }
 
 /// `characterOf` for a caller that only needs to know there is no value.
