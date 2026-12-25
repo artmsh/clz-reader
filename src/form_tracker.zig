@@ -172,7 +172,9 @@ pub const FormTracker = struct {
     role: Role = .{},
     /// What the parser behind the tracker reads by. Its `dialect` sets where
     /// a number ends (`parser.numberEnd`), its `max_depth` where the input
-    /// is refused (`tooDeep`). Set before the first `feed`; outlives `reset`.
+    /// is refused (`tooDeep`), its `features` which branch of a conditional
+    /// a skip takes (`counting`). Set before the first `feed`; outlives
+    /// `reset`. `features` is borrowed for the tracker's lifetime.
     opts: parser.Options = .{},
     /// A depth-0 `#?(` is open or just closed (`Feed.cond`); it starts
     /// here, with `cond_frames` prefixes waiting before it.
@@ -363,7 +365,7 @@ pub const FormTracker = struct {
             if (tok.tag == .eof) break;
             if (tok.tag == .integer or tok.tag == .float) lx.pos = parser.numberEnd(opts.dialect, input, lx.tok_start, lx.pos);
             var applied: Tok = .of(tok, lx.tok_start, lx.pos);
-            applied.active_feature = tok.tag == .keyword and parser.isActiveFeature(tok.lexeme);
+            applied.active_feature = tok.tag == .keyword and opts.isActive(tok.lexeme);
             _ = try t.count(allocator, &t.counts.?, applied);
         }
         t.form_end = null;
@@ -479,7 +481,7 @@ pub const FormTracker = struct {
                 t.end = parser.numberEnd(self.opts.dialect, input, t.start, t.end);
                 break :blk t.end != lx.pos;
             };
-            t.active_feature = self.counts != null and tag == .keyword and parser.isActiveFeature(token.lexeme);
+            t.active_feature = self.counts != null and tag == .keyword and self.opts.isActive(token.lexeme);
             self.scanned += t.end - self.pos;
             if (tag == .eof) {
                 if (held) |h| {

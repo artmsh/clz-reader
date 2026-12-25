@@ -38,7 +38,7 @@ pub const FormSkip = struct {
 
     /// Replays the failed read's final tokens (`input`); the caller hands
     /// the input after them (`Feed.end` on) to `feed`, as all later input.
-    /// `opts` are the failed read's.
+    /// `opts` are the failed read's; their `features` are borrowed until `deinit`.
     pub fn init(allocator: std.mem.Allocator, input: []const u8, opts: Options) std.mem.Allocator.Error!FormSkip {
         return .{ .tracker = try form_tracker.FormTracker.counting(input, opts, allocator), .allocator = allocator };
     }
