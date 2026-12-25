@@ -58,6 +58,11 @@ pub const META_FORM_EDN = "Metadata must be Symbol,Keyword,String or Map";
 pub const META_TARGET = "Metadata can only be applied to IMetas";
 pub const COND_ODD = "read-cond requires an even number of forms.";
 pub const COND_FEATURE = "Feature should be a keyword"; // lexeme
+/// The features no conditional may name.
+const COND_RESERVED = [_]struct { name: []const u8, msg: []const u8 }{
+    .{ .name = "else", .msg = "Feature name :else is reserved." },
+    .{ .name = "none", .msg = "Feature name :none is reserved." },
+};
 pub const COND_NO_LIST = "read-cond body must be a list";
 pub const COND_SPLICE_NO_LIST = "Spliced form list in read-cond-splicing must implement java.util.List";
 /// A ratio with a zero denominator: the JVM's `ArithmeticException`.
@@ -678,43 +683,49 @@ pub const Parser = struct {
         }
     }
 
-    /// Shared pair-reading loop for #?(...) and #?@(...).
+    /// The body of a `#?(...)` or `#?@(...)`, as the JVM's
+    /// `readCondDelimited` reads it: features, each with a form that is
+    /// dropped, up to the first active one; the form of that one, which is
+    /// the answer; then forms that are read and dropped, no features among
+    /// them. `#_` and conditionals that yield nothing are skipped wherever
+    /// a feature or a form is expected. Null if no feature is active.
     /// Precondition: the opening '(' has been consumed.
-    /// Reads (KEYWORD form)* pairs until ')'; returns the NodeId of the first
-    /// matching branch, or null if no branch matched. Losing branches are still
-    /// parsed to advance the token stream; their NodeIds are discarded.
-    /// Keyword lexeme does NOT include the leading ':' (lexer sets kw_start after ':').
-    fn parseReaderCondPairs(self: *Parser) ParseError!?ast.NodeId {
-        var picked = false;
-        var winner: ?ast.NodeId = null;
-        while (self.current.tag != .rparen) {
-            if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
-            if (self.current.tag != .keyword) {
-                // A closer that closes nothing here is that error, not this
-                // one: the JVM's "Unmatched delimiter".
-                if (self.current.tag == .rbracket or self.current.tag == .rbrace) return self.fail(error.UnexpectedToken);
-                const first = self.diag == null;
-                const err = self.failMsg(COND_FEATURE);
-                if (first) self.diag.?.detail = .lexeme;
-                return err;
-            }
-            const kw = self.bump();
-            const is_match = !picked and self.featureActive(kw.token.lexeme);
-            if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
-            if (self.current.tag == .rparen) return self.failMsg(COND_ODD);
-            const form_opt = try self.parseFormAstOpt();
-            if (is_match) {
-                picked = true; // first-match latch — later matching keys are ignored
-                winner = form_opt; // null if winning branch was itself a skipping #?
-            }
-        }
+    fn parseReaderCondBody(self: *Parser) ParseError!?ast.NodeId {
+        const winner = while (try self.nextInCond()) |feature| {
+            const active = try self.featureActive(feature);
+            const form = try self.nextInCond() orelse {
+                if (active) return self.failMsg(COND_ODD);
+                break null;
+            };
+            if (active) break form;
+        } else null;
+        while (try self.nextInCond()) |_| {}
         _ = self.bump(); // consume ')'
         return winner;
     }
 
-    fn featureActive(self: *const Parser, keyword_name: []const u8) bool {
-        if (isActiveFeature(keyword_name)) return true;
-        for (self.opts.features) |feature| if (std.mem.eql(u8, feature, keyword_name)) return true;
+    /// The next form of a conditional's body; null at its `)`.
+    fn nextInCond(self: *Parser) ParseError!?ast.NodeId {
+        while (self.current.tag != .rparen) {
+            if (try self.parseFormAstOpt()) |id| return id;
+        }
+        return null;
+    }
+
+    /// Whether `feature`, a form read where a feature is expected, is an
+    /// active one. A qualified keyword is active only if `Options.features`
+    /// has it, and a `::k` never: what it stands for is the caller's to say.
+    fn featureActive(self: *Parser, feature: ast.NodeId) ParseError!bool {
+        const n = self.tree.node(feature);
+        switch (n.tag) {
+            .keyword => {},
+            .auto_keyword => return false,
+            else => return self.failNaming(n.span, COND_FEATURE),
+        }
+        const name = self.tree.keywordValue(feature);
+        for (COND_RESERVED) |reserved| if (std.mem.eql(u8, name, reserved.name)) return self.failMsgAt(n.span, reserved.msg);
+        if (isActiveFeature(name)) return true;
+        for (self.opts.features) |f| if (std.mem.eql(u8, f, name)) return true;
         return false;
     }
 
@@ -744,7 +755,7 @@ pub const Parser = struct {
         _ = self.bump(); // consume .hash_cond_splice
         if (self.current.tag != .lparen) return self.failUnlessEof(COND_NO_LIST);
         _ = self.bump(); // consume '('
-        const winner = try self.parseReaderCondPairs();
+        const winner = try self.parseReaderCondBody();
         if (winner) |id| {
             const list = dup_keys.target(&self.tree, id);
             switch (self.tree.node(list).tag) {
@@ -762,7 +773,7 @@ pub const Parser = struct {
         _ = self.bump(); // consume .hash_cond
         if (self.current.tag != .lparen) return self.failUnlessEof(COND_NO_LIST);
         _ = self.bump(); // consume '('
-        return self.parseReaderCondPairs();
+        return self.parseReaderCondBody();
     }
 
     /// Append the next form (or spliced forms) to `child_stack`. Handles
