@@ -933,7 +933,7 @@ fn scanResume(input: []const u8, from: u32) u32 {
 
 /// If `input[from..]`, which holds only whitespace and comments, ends inside
 /// a `;` comment (one after its last newline): the offset of its `;`.
-fn openComment(input: []const u8, from: u32) ?u32 {
+pub fn openComment(input: []const u8, from: u32) ?u32 {
     const line: u32 = if (std.mem.lastIndexOfScalar(u8, input[from..], '\n')) |i| from + @as(u32, @intCast(i)) + 1 else from;
     const semi = std.mem.indexOfScalarPos(u8, input, line, ';') orelse return null;
     return @intCast(semi);
