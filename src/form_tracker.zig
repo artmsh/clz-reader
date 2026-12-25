@@ -501,7 +501,15 @@ pub const FormTracker = struct {
                 break;
             }
             if (openString(input, t)) |str_tag| {
-                if (held) |h| fired = try self.commit(allocator, h) or fired;
+                if (held) |h| {
+                    held = null;
+                    fired = try self.commit(allocator, h) or fired;
+                    if (one and (fired or self.probe != null)) {
+                        self.pos = h.end;
+                        more = true;
+                        break;
+                    }
+                }
                 const body: u32 = t.start + @as(u32, if (str_tag == .regex) 2 else 1);
                 self.pending = .{ .string = .{ .start = t.start, .tag = str_tag, .scan = scanResume(input, body) } };
                 self.pos = t.start;
