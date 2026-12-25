@@ -277,10 +277,13 @@ pub const Parser = struct {
     child_stack: std.ArrayListUnmanaged(ast.NodeId),
     /// True while the body of a `#(` is parsed: a `#(` there is an error.
     in_fn_literal: bool = false,
-    /// The parameters that body has named so far (`noteFnArg`): the largest
+    /// The parameters that body has named so far (`isFnArg`): the largest
     /// `%N`, and whether `%&` is one.
     fn_max: u32 = 0,
     fn_rest: bool = false,
+    /// A `#(` or a `%…` symbol was read, which are errors or not by whether
+    /// they stand in a `#()` (`firstErrorAt`).
+    fn_dependent: bool = false,
     /// Set by the first `fail()` call. Deepest failing frame wins because outer
     /// frames only propagate via `try`; they never call `fail()` themselves.
     diag: ?Diagnostic = null,
@@ -390,13 +393,18 @@ pub const Parser = struct {
     /// that it reports none before `at`: true with `diag` set as that parse
     /// sets it. False when the parser finds nothing wrong there (the reader
     /// that stopped saw what only lowering rejects, or reads less than the
-    /// parser does): the whole tape is then parsed, by another parser.
+    /// parser does), or cannot tell without the forms around `at`: a `#?@`
+    /// belongs to one, and `#(` and `%x` are errors inside a `#()` alone.
+    /// The whole tape is then parsed, by another parser.
     /// Call on a parser of the whole tape that has parsed nothing. O(the
     /// form at `at`); O(1) for `.odd_map`, O(the two keys) for `.repeat`.
     pub fn firstErrorAt(self: *Parser, at: Resume) Allocator.Error!bool {
         self.resumeAt(at) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.UnexpectedToken, error.UnterminatedCollection => return true,
+            error.UnexpectedToken, error.UnterminatedCollection => {
+                if (!self.fn_dependent) return true;
+                self.diag = null;
+            },
         };
         return false;
     }
@@ -405,6 +413,7 @@ pub const Parser = struct {
         switch (at) {
             .form => |f| {
                 self.seek(f.tok, f.depth);
+                if (self.current.tag == .hash_cond_splice and self.opts.read_cond == .allow and self.opts.dialect == .source) return;
                 _ = try self.parseFormAstOpt();
             },
             .odd_map => |close| {
@@ -896,9 +905,7 @@ pub const Parser = struct {
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        if (self.in_fn_literal and tok.token.lexeme[0] == '%')
-            try self.noteFnArg(tok, tok.token.lexeme)
-        else if (!isValidIn(self.opts.dialect, tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
+        if (!try self.isFnArg(tok, tok.token.lexeme) and !isValidIn(self.opts.dialect, tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
         const name = try self.atom(tok.token.lexeme);
         return self.tree.appendSymbol(name, tok.span) catch return error.OutOfMemory;
     }
@@ -1052,9 +1059,8 @@ pub const Parser = struct {
         };
         if (reserved) return self.failAtom(tok, .{ .msg = NO_DISPATCH, .detail = .lexeme, .part = tag_name[0..1] });
         if (readsAsAtom(tag_name)) return self.failAtom(tok, .{ .msg = TAG_NOT_SYMBOL });
-        if (self.in_fn_literal and tag_name[0] == '%')
-            try self.noteFnArg(tok, tag_name)
-        else if (!isValidIn(self.opts.dialect, tag_name)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = tag_name });
+        if (try self.isFnArg(tok, tag_name)) return;
+        if (!isValidIn(self.opts.dialect, tag_name)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = tag_name });
     }
 
     fn parseNamespacedMapAst(self: *Parser) ParseError!ast.NodeId {
@@ -1119,6 +1125,7 @@ pub const Parser = struct {
     /// the JVM draws N from a process-wide counter.
     fn parseFnLiteralAst(self: *Parser) ParseError!ast.NodeId {
         const open = self.bump(); // consume '#('
+        self.fn_dependent = true;
         if (self.in_fn_literal) return self.failMsgAt(open.span, NESTED_FN_LITERAL);
         self.in_fn_literal = true;
         defer self.in_fn_literal = false;
@@ -1201,17 +1208,21 @@ pub const Parser = struct {
         return fnArgIndex(name);
     }
 
-    /// Counts the `%…` symbol `name`, read as (part of) `tok` inside a
-    /// `#()`, among its parameters, or fails if it is none. A parameter
-    /// counts where it is read, as on the JVM: one in a form that is dropped
-    /// (`#_%2`, a branch not taken) too.
-    fn noteFnArg(self: *Parser, tok: SpannedToken, name: []const u8) ParseError!void {
+    /// Whether the symbol `name`, read as (part of) `tok`, is a parameter of
+    /// a `#()` around it, which counts it; fails at a `%…` that is none. A
+    /// parameter counts where it is read, as on the JVM: one in a form that
+    /// is dropped (`#_%2`, a branch not taken) too.
+    fn isFnArg(self: *Parser, tok: SpannedToken, name: []const u8) ParseError!bool {
+        if (name[0] != '%') return false;
+        self.fn_dependent = true;
+        if (!self.in_fn_literal) return false;
         const slot = fnArgSlot(name) orelse return self.failAtom(tok, .{ .msg = BAD_FN_ARG, .part = name });
         if (slot > MAX_FN_ARG) return self.failAtom(tok, .{ .msg = FN_ARG_TOO_LARGE, .part = name });
         if (slot == 0) self.fn_rest = true else self.fn_max = @max(self.fn_max, slot);
+        return true;
     }
 
-    /// Gives every arg literal `noteFnArg` accepted the name of
+    /// Gives every arg literal `isFnArg` accepted the name of
     /// its parameter. O(nodes of the body).
     fn renameFnLiteralArgs(self: *Parser, node_id: ast.NodeId, names: *const [MAX_FN_ARG + 1][]const u8) void {
         const n = self.tree.node(node_id);
