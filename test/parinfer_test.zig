@@ -108,6 +108,9 @@ test "characters, regexes and strings are read as the lexer reads them" {
         .{ "[\\( 1]", "[\\( 1]" },
         .{ "[\\( 1", "[\\( 1]" },
         .{ "[\\[ \\] 1", "[\\[ \\] 1]" },
+        .{ "[\\[ \\] 1]", "[\\[ \\] 1]" },
+        .{ "(\\\"", "(\\\")" },
+        .{ "(a\"b\"", "(a\"b\")" },
         .{ "(\\\" a", "(\\\" a)" },
         .{ "(\\; 1", "(\\; 1)" },
         .{ "(\\newline", "(\\newline)" },
@@ -116,6 +119,19 @@ test "characters, regexes and strings are read as the lexer reads them" {
         .{ "(#\"[\"", "(#\"[\")" },
         .{ "#{#(a {", "#{#(a {})}" },
     }) |c| try expectParinfer(c[0], c[1]);
+}
+
+test "one to three open brackets of each kind" {
+    for ([_][2][]const u8{
+        .{ "(", ")" },  .{ "((", "))" },   .{ "(a (b (c", ")))" },
+        .{ "[", "]" },  .{ "[[", "]]" },   .{ "[1 [2 [3", "]]]" },
+        .{ "{", "}" },  .{ "{1 {", "}}" }, .{ "{1 {2 {3 4", "}}}" },
+        .{ "#{", "}" }, .{ "#{#{", "}}" }, .{ "#{1 #{2 #{3", "}}}" },
+        .{ "#(", ")" }, .{ "[#(", ")]" },  .{ "{1 [#(f %", ")]}" },
+    }) |c| {
+        var buf: [32]u8 = undefined;
+        try expectParinfer(c[0], try std.fmt.bufPrint(&buf, "{s}{s}", .{ c[0], c[1] }));
+    }
 }
 
 test "depth has no limit" {
@@ -132,7 +148,7 @@ test "depth has no limit" {
 }
 
 test "the first bracket error of the text is the one reported" {
-    for ([_][]const u8{ ")", "(a))", "(]", "{(}", "[\\( )", "(a] \"b", "(a] \\" }) |s| try expectRefused(s, error.MismatchedBracket);
+    for ([_][]const u8{ ")", "(a))", "(a]", "(]", "{(}", "[\\( )", "(a] \"b", "(a] \\" }) |s| try expectRefused(s, error.MismatchedBracket);
 }
 
 test "input that closers alone do not make readable is an error" {

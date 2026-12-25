@@ -77,12 +77,12 @@ What a caller may rely on when it lexes, parses, shares, streams or completes a 
 
 | ID | State and action | Expected | Risk | Layer | Covered by |
 |---|---|---|---|---|---|
-| F-47 | Balanced input, empty input, one to three open brackets of each kind, and 64, 65 and 100,000 open brackets | Unchanged, or the missing closers at the end, innermost first, without a limit (R12); a copy the caller owns | high: a finished line is changed, or a limit is reported as a mismatch | unit | part: `parinfer_test` has three levels at most |
-| F-48 | `(a ; c` without and with a final line feed | `(a ; c`, line feed, `)`; no second line feed (R12) | mid: the closer is part of the comment | unit | none |
-| F-49 | Input that ends in an open string, an open regex or a lone backslash: `(a "b`, `(a #"b`, `(a \` | An error that is not `MismatchedBracket` (R12) | mid: the closer becomes a character, `\)`, and closes nothing | unit | none |
-| F-50 | `[\( 1`, `[\[ \] 1]`, `(\"`, `(\; 1`, `(\newline`, `(#"["`, `(a"b"` | Read as the lexer reads them (R12) | mid: valid source is refused | unit | none |
-| F-52 | Any prefix of a valid source, cut after a whole token | Output that starts with the input and that the reader accepts, or an error (R12); this includes `(a '`, `(a #_`, `(a ^:m`, `{:a`, `(a #` | mid: the REPL turns "go on typing" into a syntax error | unit | none |
-| F-53 | `(a]`, `)`, `(a))` | `error.MismatchedBracket` | mid: a typo is closed over | unit | part: `mismatched bracket returns error` has `(+ 1]`; a stray `)` that is ignored passes |
+| F-47 | Balanced input, empty input, one to three open brackets of each kind, and 64, 65 and 100,000 open brackets | Unchanged, or the missing closers at the end, innermost first, without a limit (R12); a copy the caller owns | high: a finished line is changed, or a limit is reported as a mismatch | unit | `parinfer_test`: the balanced sources, "one to three open brackets of each kind", "depth has no limit" |
+| F-48 | `(a ; c` without and with a final line feed | `(a ; c`, line feed, `)`; no second line feed (R12) | mid: the closer is part of the comment | unit | `parinfer_test`: "a comment at the end is closed by a line feed before the closers" |
+| F-49 | Input that ends in an open string, an open regex or a lone backslash: `(a "b`, `(a #"b`, `(a \` | An error that is not `MismatchedBracket` (R12) | mid: the closer becomes a character, `\)`, and closes nothing | unit | `parinfer_test`: "an open string or character is an error" |
+| F-50 | `[\( 1`, `[\[ \] 1]`, `(\"`, `(\; 1`, `(\newline`, `(#"["`, `(a"b"` | Read as the lexer reads them (R12) | mid: valid source is refused | unit | `parinfer_test`: "characters, regexes and strings are read as the lexer reads them" |
+| F-52 | Any prefix of a valid source, cut after a whole token | Output that starts with the input and that the reader accepts, or an error (R12); this includes `(a '`, `(a #_`, `(a ^:m`, `{:a`, `(a #` | mid: the REPL turns "go on typing" into a syntax error | unit | `parinfer_test`: 40 seeded sources cut at every byte, corpus files cut at ten, "input that closers alone do not make readable is an error" |
+| F-53 | `(a]`, `)`, `(a))` | `error.MismatchedBracket` | mid: a typo is closed over | unit | `parinfer_test`: "the first bracket error of the text is the one reported" |
 
 ## Nesting limits and time on hostile input
 
@@ -117,7 +117,7 @@ Found by reading and then run at `9b78690`.
 5. `src/form_tracker.zig:507`: held. With the tracker's first allocation failing at the `(` of `(a) b`, the `feed` repeated with the same input has forgotten the bracket: `balanced`, and a boundary after `a` (F-21). Nothing leaks.
 6. `src/form_tracker.zig:582`: held. The skip takes the keyword after `#_` for a feature (F-45).
 7. `src/parser.zig:602`: held. 512 quotes and the end of input give `Nesting too deep` with `failedAtEnd()` true (F-54, once F-55).
-8. `src/parinfer.zig:78`: held. Closers are appended behind a waiting prefix, an odd map, a comment and an open string (F-48, F-49, F-52).
+8. `src/parinfer.zig:78`: held, and mended since by `91b1081`. Closers were appended behind a waiting prefix, an odd map, a comment and an open string (F-48, F-49, F-52).
 9. `src/tape.zig`, added in the review: `Tape.build` with one allocator leaves its block indexes in the arena, 2.05 times the tape for 1 MB of code, where `features.md` says 1.3 for every tape (F-25).
 10. `src/form_tracker.zig:343`, found by the simulator: the skip asks for the built-in features only, so after a depth error `#?(:bb 1)` with `features = .{"bb"}` takes the next form with it (F-45).
 
