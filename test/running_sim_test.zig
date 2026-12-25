@@ -4,7 +4,7 @@
 //! The generator writes a source together with what a reader must make of it: the forms, where each starts and ends,
 //! after how many bytes it must have been returned, the first error, and where reading goes on after it. That model is
 //! Clojure's reader as docs/features.md describes it and was held against Clojure 1.12.8 over 10,000 cases; nothing in
-//! it comes from this repository's code. What is known to differ today is left out by a flag of `Gaps` each.
+//! it comes from this repository's code.
 //!
 //! Each case is read whole, as a stream a byte at a time, as a stream in random chunks with a tracker that was used and
 //! reset, whose memory fails once and which is reset and goes on from the last form read, and by the parallel tape and
@@ -20,17 +20,6 @@ const A = std.mem.Allocator;
 const Out = std.ArrayListUnmanaged(u8);
 const Dialect = parser.Dialect;
 const Event = st.Event;
-
-/// What the reader is known to do otherwise. Each is left out of the cases while its flag is false; the change that
-/// mends it removes the flag.
-const Gaps = struct {
-    /// R39: a `FormSkip` does not know `Options.features`, so a caller's feature is not generated in what is skipped.
-    caller_feature_in_skip: bool = false,
-    /// R1: a discard or an empty conditional where a `#?(` expects a feature or a form.
-    nothing_in_conditional: bool = false,
-    /// R42: `Feed.end` after an error may lie past the blanks after the token at fault.
-    end_past_blanks: bool = false,
-};
 
 pub const Stats = struct {
     cases: u64 = 0,
@@ -57,6 +46,7 @@ pub const Stats = struct {
     wide_spaces: u64 = 0,
     long_names: u64 = 0,
     deep_unmatched: u64 = 0,
+    deep_conds: u64 = 0,
     chunks: u64 = 0,
     ooms: u64 = 0,
     parallel: u64 = 0,
@@ -172,7 +162,8 @@ const Gen = struct {
     a: A,
     r: std.Random,
     d: Dialect,
-    gaps: Gaps,
+    /// `Options.max_depth`.
+    max: u32,
     bb: bool,
     stats: *Stats,
     o: Out = .empty,
@@ -256,14 +247,14 @@ const Gen = struct {
     const inactive = [_][]const u8{ ":cljs", ":cljr", ":x/y" };
 
     fn feature(g: *Gen, on: bool) []const u8 {
-        if (on) return if (g.bb and (g.gaps.caller_feature_in_skip or !g.refused) and g.pick(3) == 0) ":bb" else g.one([]const u8, &active);
+        if (on) return if (g.bb and (g.refused or g.pick(3) == 0)) ":bb" else g.one([]const u8, &active);
         return if (!g.bb and g.pick(4) == 0) ":bb" else g.one([]const u8, &inactive);
     }
 
     fn branch(g: *Gen, depth: u32, name: []const u8) Error!Form {
-        try if (g.gaps.nothing_in_conditional) g.gap(depth) else g.space();
+        try g.gap(depth);
         _ = try g.tok(name, true);
-        try if (g.gaps.nothing_in_conditional) g.gap(depth) else g.space();
+        try g.gap(depth);
         return g.form(depth);
     }
 
@@ -281,7 +272,7 @@ const Gen = struct {
         _ = try g.tok("#?", false);
         _ = try g.tok("(", false);
         for (0..g.pick(3)) |_| try g.off(depth, g.feature(false));
-        try g.space();
+        try g.gap(depth);
         _ = try g.tok(")", false);
     }
 
@@ -292,7 +283,7 @@ const Gen = struct {
         for (0..g.pick(2)) |_| try g.off(depth, g.feature(false));
         var got = try g.branch(depth, g.feature(true));
         for (0..g.pick(2)) |_| try g.off(depth, g.feature(g.pick(2) == 0));
-        try g.space();
+        try g.gap(depth);
         _ = try g.tok(")", false);
         got.closed = true;
         return got;
@@ -307,12 +298,12 @@ const Gen = struct {
                 g.stats.splices += 1;
                 _ = try g.tok("#?@", false);
                 _ = try g.tok("(", false);
-                try g.space();
+                try g.gap(depth - 1);
                 _ = try g.tok(g.feature(true), true);
-                try g.space();
+                try g.gap(depth - 1);
                 _ = try g.tok("[", false);
                 try t.appendSlice(g.a, try g.elements(depth - 1, "]"));
-                try g.space();
+                try g.gap(depth - 1);
                 _ = try g.tok(")", false);
                 continue;
             }
@@ -534,13 +525,14 @@ const Case = struct { src: []const u8, want: []const Event, opts: parser.Options
 /// How far a case is cut down: items kept, and the depth of their forms.
 const Plan = struct { seed: u64, items: []const u64, depth: u32, cut: bool };
 
-fn build(a: A, plan: Plan, gaps: Gaps, stats: *Stats) Error!Case {
+fn build(a: A, plan: Plan, stats: *Stats) Error!Case {
     var prng = std.Random.DefaultPrng.init(plan.seed);
     const r = prng.random();
     const d: Dialect = if (r.uintLessThan(u32, 3) == 0) .edn else .source;
     const bb = r.boolean();
+    const max: u32 = if (r.boolean()) 64 else 512;
     const cut = plan.cut and r.uintLessThan(u32, 4) == 0;
-    var g: Gen = .{ .a = a, .r = r, .d = d, .gaps = gaps, .bb = bb, .stats = stats };
+    var g: Gen = .{ .a = a, .r = r, .d = d, .max = max, .bb = bb, .stats = stats };
     var want: std.ArrayListUnmanaged(Event) = .empty;
     var closed: std.ArrayListUnmanaged(bool) = .empty;
     var stop = false;
@@ -623,12 +615,12 @@ fn build(a: A, plan: Plan, gaps: Gaps, stats: *Stats) Error!Case {
             e.col += 1;
         };
     }
-    return .{ .src = src, .want = want.items, .opts = .{ .dialect = d, .tagged_data = true, .features = if (bb) &.{"bb"} else &.{} }, .stop_after_error = stop };
+    return .{ .src = src, .want = want.items, .opts = .{ .dialect = d, .tagged_data = true, .max_depth = max, .features = if (bb) &.{"bb"} else &.{} }, .stop_after_error = stop };
 }
 
-/// A form of 500 to 700 levels, read or refused at the first token past 512.
+/// A form of some levels less than the limit to 200 more, read or refused at the first token past it.
 fn deep(g: *Gen, want: *std.ArrayListUnmanaged(Event), closed: *std.ArrayListUnmanaged(bool)) Error!void {
-    const n: usize = if (g.pick(2) == 0) 505 + g.pick(14) else 520 + g.pick(180);
+    const n: usize = if (g.pick(2) == 0) g.max - 7 + g.pick(14) else g.max + 8 + g.pick(180);
     var levels: usize = 0;
     var fail: ?u32 = null;
     var start: ?u32 = null;
@@ -643,19 +635,19 @@ fn deep(g: *Gen, want: *std.ArrayListUnmanaged(Event), closed: *std.ArrayListUnm
         }
         const at = try g.tok(w.o, false);
         if (start == null) start = at;
-        // The first form with 512 levels around it: what comes after the
-        // first token of the opener that is level 512.
+        // The first form with as many levels around it as may be: what comes
+        // after the first token of the opener that is the last of them.
         levels += 1;
-        if (levels == 512) fail = at + w.first;
+        if (levels == g.max) fail = at + w.first;
         if (w.o.len == 5) {
             levels += 1;
-            if (levels == 512) fail = at + 5;
+            if (levels == g.max) fail = at + 5;
         }
         try kinds.append(g.a, k);
     }
     g.refused = fail != null;
     defer g.refused = false;
-    if (n >= 520 and uniform != null and wraps[uniform.?].c.len == 0 and g.pick(3) == 0) {
+    if (n >= g.max + 8 and uniform != null and wraps[uniform.?].c.len == 0 and g.pick(3) == 0) {
         // Prefixes with no form for them: the closer ends the refused form.
         g.stats.deep_refused += 1;
         g.stats.deep_unmatched += 1;
@@ -665,11 +657,20 @@ fn deep(g: *Gen, want: *std.ArrayListUnmanaged(Event), closed: *std.ArrayListUnm
     }
     // Straight after prefixes such a name ends the refused form, so that where
     // the name ends decides what is read next.
-    const x = if (fail == null) try g.atom() else if (g.pick(3) == 0) try g.longName() else try g.form(3);
+    // The same for a conditional there, which reads as a form or as nothing.
+    const x = if (fail == null) try g.atom() else switch (g.pick(if (g.d == .source) 4 else 3)) {
+        0 => try g.longName(),
+        1, 2 => try g.form(3),
+        else => blk: {
+            g.stats.deep_conds += 1;
+            if (g.pick(3) == 0) try g.emptyCond(1);
+            break :blk try g.cond(1);
+        },
+    };
     var i = kinds.items.len;
     var text: []const u8 = x.text;
     var is_closed = x.closed;
-    // Levels past 512 may be of any kind; the discard ones read as the 0 after them.
+    // Levels past the limit may be of any kind; the discard ones read as the 0 after them.
     while (i > 0) {
         i -= 1;
         const w = wraps[kinds.items[i]];
@@ -700,7 +701,7 @@ fn deep(g: *Gen, want: *std.ArrayListUnmanaged(Event), closed: *std.ArrayListUnm
         const len: u32 = @intCast(g.o.items.len);
         // #_x 0 at the top is a refused form and then a 0.
         const zero = wraps[kinds.items[0]].c.len != 0 and wraps[kinds.items[0]].c[0] == ' ';
-        try want.append(g.a, .{ .kind = .err, .start = s, .end = len, .text = if (uniform != null and uniform.? != wraps.len - 1 and levels > 513) "deep" else "deep, seen late" });
+        try want.append(g.a, .{ .kind = .err, .start = s, .end = len, .text = if (uniform != null and uniform.? != wraps.len - 1 and levels > g.max + 1) "deep" else "deep, seen late" });
         if (zero) {
             try closed.append(g.a, false);
             try want.append(g.a, .{ .kind = .form, .start = len - 1, .end = len, .text = "I0" });
@@ -743,7 +744,7 @@ const Once = struct {
 };
 
 /// Where got differs from the model, or null.
-fn differs(want: []const Event, got: []const Event, how: struct { at: bool = false, end: bool = true, first_error: bool = false, loose_last: bool = false, spare: []const u8 = "", chunks: []const u32 = &.{} }) ?usize {
+fn differs(want: []const Event, got: []const Event, how: struct { at: bool = false, end: bool = true, first_error: bool = false, loose_last: bool = false, chunks: []const u32 = &.{} }) ?usize {
     for (want, 0..) |w, i| {
         if (i >= got.len) return i;
         const x = got[i];
@@ -763,8 +764,7 @@ fn differs(want: []const Event, got: []const Event, how: struct { at: bool = fal
             } else unreachable;
             if (x.at != at) return i;
         }
-        if (how.end and w.kind == .err and !is_deep and x.end != w.end and
-            (how.spare.len == 0 or x.end < w.end or !blank(how.spare[w.end..x.end]))) return i;
+        if (how.end and w.kind == .err and !is_deep and x.end != w.end) return i;
         // Past the limit: at the end of the token there, or with the byte after
         // it. Not for prefixes inside brackets, which the tracker does not
         // count, nor for an atom in 512 brackets: that error may come as late
@@ -775,16 +775,6 @@ fn differs(want: []const Event, got: []const Event, how: struct { at: bool = fal
     return if (got.len == want.len) null else want.len;
 }
 
-/// Only whitespace and comments.
-fn blank(s: []const u8) bool {
-    var comment = false;
-    for (s) |c| {
-        if (c == '\n') comment = false else if (c == ';') comment = true;
-        if (!comment and c > ' ' and c != ',' and c < 0x80) return false;
-    }
-    return true;
-}
-
 /// The longest token a deep form fails at, and the byte that ends it.
 const deep_late = 24;
 
@@ -793,7 +783,7 @@ const Failure = struct { what: []const u8, at: usize, got: []const Event };
 const noise = "()[]{}\"\\;'@^~#_?: \nab1/.";
 
 /// Null when every way of reading the case agrees with the model.
-fn check(a: A, case: Case, seed: u64, gaps: Gaps, pool: *reader.work_pool.WorkPool, stats: *Stats) !?Failure {
+fn check(a: A, case: Case, seed: u64, pool: *reader.work_pool.WorkPool, stats: *Stats) !?Failure {
     var prng = std.Random.DefaultPrng.init(seed ^ 0x5157);
     const r = prng.random();
     const src = case.src;
@@ -837,7 +827,7 @@ fn check(a: A, case: Case, seed: u64, gaps: Gaps, pool: *reader.work_pool.WorkPo
             };
         }
         try s.finish(src);
-        const bad = differs(case.want, s.out.items, .{ .at = true, .loose_last = case.stop_after_error, .spare = if (gaps.end_past_blanks) "" else src, .chunks = ends.items });
+        const bad = differs(case.want, s.out.items, .{ .at = true, .loose_last = case.stop_after_error, .chunks = ends.items });
         s.deinit();
         if (bad) |i| return .{ .what = "stream in chunks, reset, one failed allocation", .at = i, .got = s.out.items };
         if (once.live != 0) return .{ .what = "stream leaks", .at = 0, .got = s.out.items };
@@ -871,12 +861,12 @@ fn show(evs: []const Event) void {
     for (evs) |e| std.debug.print("    {t} {d}..{d} after {d} bytes, {d}:{d} {s}\n", .{ e.kind, e.start, e.end, e.at, e.line, e.col, e.text[0..@min(e.text.len, 200)] });
 }
 
-fn tryPlan(gpa: A, plan: Plan, gaps: Gaps, pool: *reader.work_pool.WorkPool, print: bool) !bool {
+fn tryPlan(gpa: A, plan: Plan, pool: *reader.work_pool.WorkPool, print: bool) !bool {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     var scrap: Stats = .{};
-    const case = try build(ar.allocator(), plan, gaps, &scrap);
-    const f = try check(ar.allocator(), case, plan.seed, gaps, pool, &scrap) orelse return false;
+    const case = try build(ar.allocator(), plan, &scrap);
+    const f = try check(ar.allocator(), case, plan.seed, pool, &scrap) orelse return false;
     if (print) {
         std.debug.print("{s} differs at event {d}; {t}, features {d}, {d} bytes:\n{s}\n  hex {x}\n  tail [{s}]\n  model\n", .{ f.what, f.at, case.opts.dialect, case.opts.features.len, case.src.len, case.src[0..@min(case.src.len, 300)], case.src, case.src[case.src.len -| 100..] });
         show(case.want);
@@ -896,18 +886,18 @@ fn planOf(a: A, seed: u64) Error!Plan {
 
 /// Runs cases seeds from seed on; on a difference prints the seed and the
 /// shortest case that still differs, and returns error.Differs.
-pub fn run(gpa: A, seed: u64, cases: u64, gaps: Gaps, pool: *reader.work_pool.WorkPool, stats: *Stats) !void {
+pub fn run(gpa: A, seed: u64, cases: u64, pool: *reader.work_pool.WorkPool, stats: *Stats) !void {
     for (0..cases) |i| {
         var ar = std.heap.ArenaAllocator.init(gpa);
         defer ar.deinit();
         const a = ar.allocator();
         var plan = try planOf(a, seed +% i);
-        const case = try build(a, plan, gaps, stats);
+        const case = try build(a, plan, stats);
         stats.cases += 1;
         stats.bytes += case.src.len;
         if (case.opts.dialect == .edn) stats.edn += 1;
         for (case.want) |e| stats.forms += @intFromBool(e.kind == .form);
-        if (try check(a, case, plan.seed, gaps, pool, stats) == null) continue;
+        if (try check(a, case, plan.seed, pool, stats) == null) continue;
         // Fewer items, then shallower forms.
         var again = true;
         while (again) {
@@ -916,7 +906,7 @@ pub fn run(gpa: A, seed: u64, cases: u64, gaps: Gaps, pool: *reader.work_pool.Wo
                 if (plan.items.len == 1) break;
                 const fewer = try std.mem.concat(a, u64, &.{ plan.items[0..k], plan.items[k + 1 ..] });
                 const p: Plan = .{ .seed = plan.seed, .items = fewer, .depth = plan.depth, .cut = plan.cut };
-                if (try tryPlan(gpa, p, gaps, pool, false)) {
+                if (try tryPlan(gpa, p, pool, false)) {
                     plan = p;
                     again = true;
                     break;
@@ -924,14 +914,14 @@ pub fn run(gpa: A, seed: u64, cases: u64, gaps: Gaps, pool: *reader.work_pool.Wo
             }
             if (!again and plan.depth > 0) {
                 const p: Plan = .{ .seed = plan.seed, .items = plan.items, .depth = plan.depth - 1, .cut = plan.cut };
-                if (try tryPlan(gpa, p, gaps, pool, false)) {
+                if (try tryPlan(gpa, p, pool, false)) {
                     plan = p;
                     again = true;
                 }
             }
         }
         std.debug.print("\nseed {d}: {d} item(s), depth {d}\n", .{ seed +% i, plan.items.len, plan.depth });
-        _ = try tryPlan(gpa, plan, gaps, pool, true);
+        _ = try tryPlan(gpa, plan, pool, true);
         return error.Differs;
     }
 }
@@ -953,12 +943,12 @@ test "a source is read alike whole, as a stream, in chunks and in parallel, and 
     const cases = try number("CLZ_SIM_CASES");
     if (seed != null or cases != null) {
         errdefer stats.print();
-        try run(std.heap.smp_allocator, seed orelse 1, cases orelse 1500, .{}, pool, &stats);
+        try run(std.heap.smp_allocator, seed orelse 1, cases orelse 1500, pool, &stats);
         return stats.print();
     }
-    for ([_]u64{ 1, 20_261_225, 0x7e57_0000_0000 }) |s| try run(std.testing.allocator, s, 500, .{}, pool, &stats);
+    for ([_]u64{ 1, 20_261_225, 0x7e57_0000_0000 }) |s| try run(std.testing.allocator, s, 500, pool, &stats);
     // The seeds reach what the test is for.
-    inline for (.{ "edn", "errors_top", "errors_inside", "cut", "deep_read", "deep_refused", "deep_unmatched", "conds", "empty_conds", "top_splices", "ns_maps", "long_names", "wide_spaces", "ooms", "parallel" }) |f| {
+    inline for (.{ "edn", "errors_top", "errors_inside", "cut", "deep_read", "deep_refused", "deep_unmatched", "deep_conds", "conds", "empty_conds", "top_splices", "ns_maps", "long_names", "wide_spaces", "ooms", "parallel" }) |f| {
         errdefer std.debug.print("few {s}\n", .{f});
         try std.testing.expect(@field(stats, f) >= 5);
     }

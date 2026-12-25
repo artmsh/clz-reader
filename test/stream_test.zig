@@ -302,10 +302,12 @@ test "skip: a form refused for its depth ends where a parser without the limit e
         .{ .open = "[#?@(:clj [", .close = "])]", .edn = false },
     };
     const mids = [_][]const u8{
-        "x",              "\")\"",                "\\)",              "; )\n x",              "#\"]\\\"\"",  "(1 2)",                      "\\(",     "#_(a) b",   "1'a",        "#?(:cljs 1) 2",
-        "'#?(:cljs 1) 3", "##Inf",                "#'a",              "#?@(:clj []) 8",       "#\\a",        "\"\\\"]\"",                  "a\"]\"b", "\\newline", "#_#_ 1 2 3", "\\\xe3\x80\x81",
+        "x",              "\")\"",                "\\)",              "; )\n x",              "#\"]\\\"\"",  "(1 2)",                      "\\(",                                   "#_(a) b",   "1'a",        "#?(:cljs 1) 2",
+        "'#?(:cljs 1) 3", "##Inf",                "#'a",              "#?@(:clj []) 8",       "#\\a",        "\"\\\"]\"",                  "a\"]\"b",                               "\\newline", "#_#_ 1 2 3", "\\\xe3\x80\x81",
         // A feature of the caller's, and what reads as nothing beside it.
         "#?(:bb x)",      "'#?(:cljs 1 :bb x) 2", "'#?(:bb #_1 x) 2", "'#?(#_:cljs :bb x) 2", "'#?(:x 1) 2", "'#?(:bb x :clj #?(:x 1)) 2",
+        // The first active branch is the one that counts: a feature that is not active, so the 1 is dropped.
+        "'#?(#?(:clj :cljs :default :clj) 1) 2",
     };
     var read: usize = 0;
     var ended: usize = 0;
