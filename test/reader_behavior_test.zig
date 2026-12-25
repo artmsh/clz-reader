@@ -1509,6 +1509,37 @@ test "parser: what ends a short escape in a string is the dialect's" {
     }
 }
 
+test "parser: firstErrorAt claims no error where the form's place decides" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Source, the token a read resumes at, whether that shows the first error.
+    for ([_]struct { []const u8, u32, bool }{
+        // `#?@` is a form of the collection around it.
+        .{ "[1 #?@(:clj [2]) 1x]", 2, false }, .{ "[1 #?@(:clj [1x])]", 2, false },
+        // Inside a `#()` another one is an error, and so is `%x`.
+        .{ "#(f [#(g) 1x])", 2, false },       .{ "#(f [%x 1x])", 2, false },
+        .{ "#(f [#%x 1 1x])", 2, false },      .{ "#(f %a/)", 2, false },
+        .{ "[[%x 1x]]", 1, false },            .{ "#(f {%1 1 % 1x})", 2, false },
+        // What comes before those does not depend on it.
+        .{ "#(f [1x #(g)])", 2, true },        .{ "[[a 1x %]]", 1, true },
+        .{ "[1 #?(:clj 1x)]", 2, true },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var whole = try Parser.init(a, c[0], .{});
+        try testing.expectError(error.UnexpectedToken, whole.parseAllAst());
+        var p = try Parser.init(a, c[0], .{});
+        try testing.expectEqual(c[2], try p.firstErrorAt(.{ .form = .{ .tok = c[1], .depth = 1 } }));
+        if (c[2]) try testing.expectEqualDeep(whole.diag, p.diag) else try testing.expectEqual(null, p.diag);
+    }
+    // The two keys are one parameter in a `#()`, and two symbols elsewhere.
+    var p = try Parser.init(a, "#(f {% 1 %1 2})", .{});
+    try testing.expect(!try p.firstErrorAt(.{ .repeat = .{ .first = 3, .again = 5, .depth = 2 } }));
+    // A conditional that is not allowed is not allowed anywhere.
+    var q = try Parser.init(a, "[#?@(:clj [1])]", .{ .read_cond = .reject });
+    try testing.expect(try q.firstErrorAt(.{ .form = .{ .tok = 1, .depth = 1 } }));
+}
+
 test "ast: nodeStartingAt finds the forms of a #()" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
