@@ -1305,10 +1305,8 @@ test "parser: a keyword's diagnostic lexeme has its colon; a lone surrogate has 
 // to F-22, F-54). Limits are written as numbers: a constant that moves is a
 // change of what the reader promises.
 
-/// Every kind of node that both dialects read.
-const EVERY_KIND_EDN = "nil true 1 -2 1.5 \\a \\newline \"s\" \"e\\n\" 1/2 123456789012345678901 0xFFFFFFFFFFFFFFFF 1.5M foo/bar :k (a [b {c d}] #{e}) ^{:m 1} x ^:a ^b y #inst \"x\" #:n{:a 1 _/b 2} #_z ##Inf ##NaN {[1 2] 1 #{1 2} 2 #{2 3} 3 {1 2} 4 (1 2 3) 6 \"s\" 7 1.5M 8}";
-/// And every kind that .source reads besides.
-const EVERY_KIND = EVERY_KIND_EDN ++ " #\"r\" ::k #::{:a 1} 'q \x60(s ~u ~@v ~w#) @d #'v #(+ % %2 %&) #(%) (Object.) #?(:clj [1 2] :cljs 3) [#?@(:clj [4 5])] #?@(:clj [6 7]) #?(:bb 8 :clj 9) #?(:cljs #(x))";
+const EVERY_KIND_EDN = @import("dump_lib.zig").EVERY_KIND_EDN;
+const EVERY_KIND = @import("dump_lib.zig").EVERY_KIND;
 
 test "par_parse: with every option the tree and the plan are those of the whole parse" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1337,6 +1335,16 @@ test "par_parse: with every option the tree and the plan are those of the whole 
         try testing.expect(rep.seq_ok);
         // The plan has room for what these options make of the tokens.
         try testing.expect(rep.every_parallel);
+    }
+    // An error under one option only: a chunk that drops it reads them.
+    for ([_]struct { []const u8, Options }{
+        .{ "(a) (b) #{#t 1 #t 1} (c) (d)", .{ .tagged_data = true } },
+        .{ "(a) (b) #?(:clj 1) (c) (d)", .{ .read_cond = .reject } },
+        .{ "(a) (b) 'c (d) (e)", .{ .dialect = .edn } },
+    }) |case| {
+        errdefer std.debug.print("options {any}\n", .{case[1]});
+        try testing.expect((try checkSource(&ctx, a, case[0], case[0], .{})).seq_ok);
+        try testing.expect(!(try checkSource(&ctx, a, case[0], case[0], case[1])).seq_ok);
     }
     try testing.expectEqual(@as(u64, 0), ctx.mismatches);
 }

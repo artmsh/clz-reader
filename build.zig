@@ -15,6 +15,7 @@ const test_files = [_][]const u8{
     "test/par_parse_test.zig",
     "test/form_tracker_test.zig",
     "test/parinfer_test.zig",
+    "test/running_sim_test.zig",
 };
 
 pub fn build(b: *std.Build) void {
