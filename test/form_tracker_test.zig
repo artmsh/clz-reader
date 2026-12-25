@@ -601,6 +601,17 @@ test "a skip ends an EDN number where the reader does" {
     }
 }
 
+test "a skip ends on malformed conditionals too" {
+    for ([_][]const u8{ "#?) ", "(#?) ", "(a #?@) ", "#?x ", "#?(:clj ]) ", "#?#?) ", "(#?(:clj 1]) ", "#?(:clj #?]) ", "#?} ", "[#?(a #?)] " }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .source);
+        defer skip.deinit();
+        for (src) |b| {
+            if (try skip.feed(b) != null) break;
+        } else return error.TestUnexpectedResult;
+    }
+}
+
 /// `head ++ fill * k ++ tail`.
 fn shape(a: std.mem.Allocator, head: []const u8, fill: []const u8, k: usize, tail: []const u8) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -743,10 +754,20 @@ test "boundary: the limit candidate never comes while the parser still accepts (
 
 test "recovery boundaries agree with the parser through conditional prefixes (clz#599)" {
     for ([_][]const u8{
-        "#?(:cljs 1) x",                      "#?(:clj 1)",                                 "#?(:clj #?(:cljs 1)) x",
+        "#?(:cljs 1) x",                      "#?(:clj 1)",                                 "#?(:clj #?(:cljs 1) 2) x",
         "#?(:cljs '#?(:cljs 1) :clj :clj 2)", "#?(:clj #_1 :default 2) x",                  "#?(:default #?(:cljs 1) :clj 2) x",
         "#_#?(:cljs 1) a b",                  "^#?(:cljs 1) :m #?(:cljs 1) x",              "#?(:clj ^#?(:cljs 1) :m x)",
         "#?(:clj '#?(:cljs 1) x)",            "#?(:cljs #?(:clj 1) :clj #?(:default [1]))",
+        // `#_` and a conditional that yields nothing, where a feature or a
+        // form is expected; what follows the active branch; a feature
+        // without a form; a feature that is a form.
+        "#?(#_a :clj #_b 2) x",
+        "#?(:cljs #_a b #_c :clj 2) x",       "#?(:cljs #_a) x",                            "#?(#?(:cljs :a) :clj 2) x",
+        "#?(:cljs #?(:cljs a) b :clj 2) x",   "#?(:clj 1 2) x",                             "#?(:clj 1 :cljs) x",
+        "#?(:clj 1 :cljs #?(:cljs 1)) x",     "#?(:cljs) x",                                "#?(:cljs 1 :cljr) x",
+        "#?() x",                             "#?(::clj 1) x",                              "#?(#?(:clj :clj) 2) x",
+        "#?(#?(:clj :cljs) 2) x",             "#?(#?(:clj #?(:clj :clj)) #_a 2 3) x",       "#?(:cljs :clj) x",
+        "#?(:cljs :clj :clj 2) x",            "#?(:clj #?(:clj 1 2) #?(:cljs 1)) x",
     }) |body| {
         const src = try std.mem.concat(testing.allocator, u8, &.{ "'", body, " :next " });
         defer testing.allocator.free(src);
