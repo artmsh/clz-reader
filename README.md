@@ -34,7 +34,7 @@ clz, a Clojure interpreter in Zig, needs to read Clojure source the way the JVM 
 ## Features
 
 - Reads the full Clojure reader syntax, including syntax quote, `#()`, metadata, reader conditionals, tagged literals, namespaced maps, regexes, ratios and big numbers; `Options.dialect = .edn` restricts it to EDN. Names may hold any character that Clojure allows in one (`:café`, `a:b`, `:http://x.y/z`), and whitespace is `Character.isWhitespace` plus the comma.
-- Is held to the JVM's own answers: a table of 348 sources with what `LispReader` and `clojure.edn` 1.12 read from each, or that they fail, runs with the tests in both dialects.
+- Is held to the JVM's own answers: a table of 444 sources with what `LispReader` and `clojure.edn` 1.12 read from each, or that they fail, runs with the tests in both dialects.
 - Gives every node a byte span with 1-based line and column, and reports the first error with its line and column and, where the reader has a message for it, the JVM's wording; [docs/features.md](docs/features.md#messages-that-are-not-the-jvms) lists the messages that differ.
 - Resolves `#?` and `#?@` against `:clj`, `:clz`, `:default` and caller-supplied features, or keeps them unresolved with `read_cond = .preserve`; `read_eval = .pass` hands `#=form` to the caller.
 - Lexes with NEON on arm64 and an SSSE3 classifier on x86_64 (picked at run time), checked against the scalar lexer by a differential fuzzer.
@@ -165,7 +165,7 @@ Built for clz and sedn and published as-is: issues on GitHub are read, but no re
 ## Limitations
 
 - The oracle that holds the parser to `grammar.edn` (an Earley engine) and clz's reader suites live in clz, which is not public; outside the author's CI only `zig build test` and the fuzzer run.
-- It differs from the JVM reader in some corners: `#!` starts no comment, a record literal (`#user.Point[1 2]`) is a tagged literal the caller builds the record from, and a `'` that starts a form is an error in EDN, where `clojure.edn` reads it as part of a symbol. The list is in [docs/features.md](docs/features.md#accepted-differences-from-the-jvm).
+- It differs from the JVM reader in some corners: `#!` is an error and starts no comment, a record literal (`#user.Point[1 2]`) is a tagged literal the caller builds the record from, and a `'` that starts a form is an error in EDN, where `clojure.edn` reads it as part of a symbol. The list is in [docs/features.md](docs/features.md#accepted-differences-from-the-jvm).
 - The tree has no nodes for comments and whitespace, and nothing writes a tree back to text.
 - The parallel paths need 64-bit atomics (`work_pool.SUPPORTED`); on a 32-bit target they compile to the sequential ones.
 - CI runs on Linux only. The suite also passes on macOS arm64, where the SSSE3 test is skipped; Windows is untested.
