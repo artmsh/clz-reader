@@ -636,3 +636,20 @@ test "LazyWorkPool: a creation that runs out of memory is not tried again" {
         try testing.expectEqual(asked, fail.index);
     }
 }
+
+test "work_pool: a creation that runs out of memory frees what it had" {
+    const alloc_lib = @import("alloc_lib.zig");
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        // Over the testing allocator, which finds the leaks.
+        var fail: alloc_lib.FailAt = .{ .at = at };
+        const pool = WorkPool.create(fail.allocator(), 3) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            try testing.expect(fail.induced);
+            continue;
+        };
+        pool.destroy(fail.allocator());
+        if (!fail.induced) break;
+    }
+    try testing.expect(at >= 1);
+}
