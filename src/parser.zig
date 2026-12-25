@@ -59,7 +59,7 @@ pub const META_TARGET = "Metadata can only be applied to IMetas";
 pub const COND_ODD = "read-cond requires an even number of forms.";
 pub const COND_FEATURE = "Feature should be a keyword"; // lexeme
 /// The features no conditional may name.
-const COND_RESERVED = [_]struct { name: []const u8, msg: []const u8 }{
+pub const COND_RESERVED = [_]struct { name: []const u8, msg: []const u8 }{
     .{ .name = "else", .msg = "Feature name :else is reserved." },
     .{ .name = "none", .msg = "Feature name :none is reserved." },
 };
