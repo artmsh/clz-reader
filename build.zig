@@ -14,6 +14,7 @@ const test_files = [_][]const u8{
     "test/par_tape_test.zig",
     "test/par_parse_test.zig",
     "test/form_tracker_test.zig",
+    "test/reader_sim_test.zig",
     "test/parinfer_test.zig",
     "test/running_sim_test.zig",
     "test/stream_test.zig",
@@ -79,7 +80,8 @@ pub fn build(b: *std.Build) void {
 }
 
 /// The files under `test/corpus`. The tests read them at run time, so without
-/// them as inputs a changed corpus would be answered from the cache.
+/// them as inputs a changed corpus would be answered from the cache, and
+/// without the directories as inputs of this script a file added to it.
 fn corpusFiles(b: *std.Build) ![]const []const u8 {
     const io = b.graph.io;
     const arena = b.graph.arena;
@@ -89,11 +91,17 @@ fn corpusFiles(b: *std.Build) ![]const []const u8 {
         else => return err,
     };
     defer dir.close(io);
+    b.dependOnDirectoryContents(b.path("test/corpus"));
     var walker = try dir.walk(arena);
     defer walker.deinit();
     var files: std.ArrayList([]const u8) = .empty;
     while (try walker.next(io)) |entry| {
-        if (entry.kind == .file) try files.append(arena, b.pathJoin(&.{ "test/corpus", entry.path }));
+        const path = b.pathJoin(&.{ "test/corpus", entry.path });
+        switch (entry.kind) {
+            .file => try files.append(arena, path),
+            .directory => b.dependOnDirectoryContents(b.path(path)),
+            else => {},
+        }
     }
     return files.items;
 }

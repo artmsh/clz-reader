@@ -44,8 +44,8 @@ pub const NodeTag = enum {
     tagged_literal,
     // Namespaced map `#:ns{...}`/`#::{...}`/`#::alias{...}`: two children
     // [spec_symbol, map] where spec_symbol holds the lexeme minus '#' (":ns",
-    // "::", "::alias") and map is a normal .map node. Keys are qualified at
-    // lowering (`datum.lower`'s resolver, or the compiler), which has ns context.
+    // "::", "::alias") and map is a normal .map node. Qualifying the keys is
+    // the caller's, who knows the namespaces.
     namespaced_map,
 };
 
@@ -268,7 +268,11 @@ pub const Ast = struct {
             const n = self.node(at.id);
             if (n.span.start == start) return at;
             if (payloadTable(n.tag) != .ranges) return null;
-            const inside = for (self.children(at.id)) |kid| {
+            // From the last child: `fn*` and the parameters of a `#()` have
+            // the span of the literal, as the body after them does, and only
+            // the body has forms of the source. No other siblings overlap.
+            var kids = std.mem.reverseIterator(self.children(at.id));
+            const inside = while (kids.next()) |kid| {
                 const span = self.node(kid).span;
                 if (span.start <= start and start < span.end) break kid;
             } else return null;

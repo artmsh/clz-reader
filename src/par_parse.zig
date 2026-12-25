@@ -13,8 +13,8 @@
 //!   2. chunks  — `chunker.split` cuts the tape at top-level boundaries.
 //!   3. plans   — per chunk (parallel): tag histogram, each `#(`'s largest
 //!                `%N` → exact reservations and the slab bytes they need
-//!                (clz#481). A `%N` past `MAX_FN_PARAM` or `#(` nested past
-//!                `MAX_FN_NEST` declines the plan: sequential parse.
+//!                (clz#481). A `%N` past `MAX_FN_PARAM` or a `#(` inside a
+//!                `#(` declines the plan: sequential parse.
 //!   4. slabs   — one caller-thread allocation, carved into a slab per chunk;
 //!                the last `allocator` allocation before the parse, so a
 //!                fallback frees it LIFO from an arena.
@@ -295,8 +295,8 @@ const Plan = struct {
     /// Slab bytes: the reservations with their alignment padding, the atom
     /// copies, and slack. A multiple of 16.
     slab: usize = 0,
-    /// False when no plan is made (a `%N` past `MAX_FN_PARAM`, `#(` nested
-    /// past `MAX_FN_NEST`, or a count past u32): the parse runs sequentially.
+    /// False when no plan is made (a `%N` past `MAX_FN_PARAM`, a `#(`
+    /// inside a `#(`, or a count past u32): the parse runs sequentially.
     fits: bool = true,
 };
 

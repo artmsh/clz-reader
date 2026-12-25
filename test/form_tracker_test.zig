@@ -318,7 +318,7 @@ test "probe: every depth-0 token inside a chain, in a span the parser can judge 
     try expectProbes("''x ", &.{ .{ 0, 0 }, .{ 1, 1 } });
     // A dispatch prefix alone (`#=x`, `#?` without :allow), then with the
     // token after it (`#:x @`, `#?[`).
-    try expectProbes("'#=x ", &.{ .{ 0, 0 }, .{ 4, 1 } });
+    try expectProbes("'#=x ", &.{ .{ 0, 0 }, .{ 2, 1 } });
     try expectProbes("#:x @", &.{ .{ 3, 0 }, .{ 4, 0 } });
     try expectProbes("^ #?[", &.{ .{ 0, 0 }, .{ 4, 2 } });
     try expectProbes("#a #b x ", &.{ .{ 2, 0 }, .{ 5, 0 } });
@@ -329,6 +329,55 @@ test "probe: every depth-0 token inside a chain, in a span the parser can judge 
     try expectProbes("' #(a 'b #=c) ", &.{ .{ 0, 0 }, .{ 3, 2 } });
     // No probe where a boundary parses the whole input anyway.
     try expectProbes("x (a) :k ", &.{.{ 2, 2 }});
+}
+
+test "#= is a prefix of the form after it" {
+    // A token of its own, final where it stands; its form ends as any form.
+    try expectHits("#=x y ", &.{ 3, 5 });
+    try expectHits("#=(f) y ", &.{ 4, 7 });
+    try expectHits("'#= 1 y ", &.{ 5, 7 });
+    try expectHits("^#=a b ", &.{6});
+    try expectIncremental("[#=(a #=b) #=#=c]");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An error at once where it is not read, and never a form that ends no
+    // sooner than the next one.
+    try testing.expectEqual(2, try rejectedAfter(a, "#=x[7] ", .{}));
+    try testing.expectEqual(3, try rejectedAfter(a, "'#=(f) ", .{}));
+    // What it reads as is the caller's to say, also where tags are data.
+    for ([_]bool{ false, true }) |tagged_data| {
+        const opts: reader.parser.Options = .{ .read_eval = .pass, .tagged_data = tagged_data };
+        for ([_][]const u8{ "^#= #_z 1 x ", "^:m #= #_z 1 y ", "^:m #=(f) y " }) |src| {
+            errdefer std.debug.print("{s}\n", .{src});
+            try testing.expectEqual(null, try rejectedAfter(a, src, opts));
+        }
+    }
+    // A skip ends with that form, and takes no more.
+    for ([_]struct { []const u8, usize }{ .{ "#=x y ", 3 }, .{ "#=(f) y ", 5 }, .{ "#= 1 y ", 4 } }) |c| {
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .source);
+        defer skip.deinit();
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const end = for (c[0], 1..) |b, i| {
+            if (try skip.feed(b)) |past| break i - past.len;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(c[1], end);
+    }
+}
+
+test "probe: #! and #< are known to be errors as soon as the token ends" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "#<x> |1 ", "#! |a ", "'#!/b/c |a ", "^:m #<|[a] ", "#_#<x> |1 " }) |case| {
+        errdefer std.debug.print("{s}\n", .{case});
+        const at = std.mem.indexOfScalar(u8, case, '|').?;
+        const src = try std.mem.concat(arena.allocator(), u8, &.{ case[0..at], case[at + 1 ..] });
+        const want = if (src[at - 1] == ' ') at else at + 1;
+        for ([_]reader.parser.Options{ .{}, .{ .dialect = .edn } }) |opts| {
+            if (opts.dialect == .edn and src[0] == '\'') continue;
+            try testing.expectEqual(want, try rejectedAfter(arena.allocator(), src, opts));
+        }
+    }
 }
 
 /// How much of `src`, fed a byte at a time, a reader has seen when it knows
@@ -601,6 +650,46 @@ test "a skip ends an EDN number where the reader does" {
     }
 }
 
+test "a skip ends where the parser's form does, over random conditionals" {
+    const pieces = [_][]const u8{ "#?(", "#?(", "#?(", ")", ")", ")", ")", ":clj ", ":clj ", ":cljs ", ":cljs ", "a ", "#_", "'", "^:m ", "[", "]", ":default " };
+    var prng = std.Random.DefaultPrng.init(0x599);
+    const rnd = prng.random();
+    var compared: usize = 0;
+    var src: std.ArrayListUnmanaged(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    for (0..60_000) |_| {
+        src.clearRetainingCapacity();
+        try src.appendSlice(testing.allocator, "'#?(");
+        for (0..rnd.intRangeAtMost(usize, 3, 16)) |_| try src.appendSlice(testing.allocator, pieces[rnd.uintLessThan(usize, pieces.len)]);
+        try src.appendSlice(testing.allocator, " :next ");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var p = try reader.parser.Parser.init(arena.allocator(), src.items, .{});
+        _ = p.parseFormAst() catch continue;
+        const want = p.consumedEnd();
+        compared += 1;
+        errdefer std.debug.print("{s}\n", .{src.items});
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .source);
+        defer skip.deinit();
+        const end = for (src.items[1..], 1..) |b, i| {
+            if (try skip.feed(b)) |past| break i + 1 - past.len;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, want), end);
+    }
+    try testing.expect(compared > 3000);
+}
+
+test "a skip ends on malformed conditionals too" {
+    for ([_][]const u8{ "#?) ", "(#?) ", "(a #?@) ", "#?x ", "#?(:clj ]) ", "#?#?) ", "(#?(:clj 1]) ", "#?(:clj #?]) ", "#?} ", "[#?(a #?)] " }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .source);
+        defer skip.deinit();
+        for (src) |b| {
+            if (try skip.feed(b) != null) break;
+        } else return error.TestUnexpectedResult;
+    }
+}
+
 /// `head ++ fill * k ++ tail`.
 fn shape(a: std.mem.Allocator, head: []const u8, fill: []const u8, k: usize, tail: []const u8) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -743,10 +832,20 @@ test "boundary: the limit candidate never comes while the parser still accepts (
 
 test "recovery boundaries agree with the parser through conditional prefixes (clz#599)" {
     for ([_][]const u8{
-        "#?(:cljs 1) x",                      "#?(:clj 1)",                                 "#?(:clj #?(:cljs 1)) x",
+        "#?(:cljs 1) x",                      "#?(:clj 1)",                                 "#?(:clj #?(:cljs 1) 2) x",
         "#?(:cljs '#?(:cljs 1) :clj :clj 2)", "#?(:clj #_1 :default 2) x",                  "#?(:default #?(:cljs 1) :clj 2) x",
         "#_#?(:cljs 1) a b",                  "^#?(:cljs 1) :m #?(:cljs 1) x",              "#?(:clj ^#?(:cljs 1) :m x)",
         "#?(:clj '#?(:cljs 1) x)",            "#?(:cljs #?(:clj 1) :clj #?(:default [1]))",
+        // `#_` and a conditional that yields nothing, where a feature or a
+        // form is expected; what follows the active branch; a feature
+        // without a form; a feature that is a form.
+        "#?(#_a :clj #_b 2) x",
+        "#?(:cljs #_a b #_c :clj 2) x",       "#?(:cljs #_a) x",                            "#?(#?(:cljs :a) :clj 2) x",
+        "#?(:cljs #?(:cljs a) b :clj 2) x",   "#?(:clj 1 2) x",                             "#?(:clj 1 :cljs) x",
+        "#?(:clj 1 :cljs #?(:cljs 1)) x",     "#?(:cljs) x",                                "#?(:cljs 1 :cljr) x",
+        "#?() x",                             "#?(::clj 1) x",                              "#?(#?(:clj :clj) 2) x",
+        "#?(#?(:clj :cljs) 2) x",             "#?(#?(:clj #?(:clj :clj)) #_a 2 3) x",       "#?(:cljs :clj) x",
+        "#?(:cljs :clj :clj 2) x",            "#?(:clj #?(:clj 1 2) #?(:cljs 1)) x",
     }) |body| {
         const src = try std.mem.concat(testing.allocator, u8, &.{ "'", body, " :next " });
         defer testing.allocator.free(src);

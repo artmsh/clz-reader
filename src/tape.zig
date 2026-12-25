@@ -125,8 +125,8 @@ pub const Tape = struct {
     }
 
     /// Reference build: `Lexer.next()` per token plus a vector newline scan.
-    /// The differential reference for `build` and the bench baseline
-    /// (`tape_scalar`). O(n) time; O(tokens + lines) space.
+    /// The differential reference for `build`. O(n) time; O(tokens + lines)
+    /// space.
     pub fn buildScalar(allocator: Allocator, source: []const u8) BuildError!Tape {
         // `>=`, not `>`: token count is at most `source.len + 1` (one token
         // per byte, plus the trailing `.eof`), and that sum must itself fit

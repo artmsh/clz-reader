@@ -9,7 +9,7 @@ const dup_keys = @import("dup_keys.zig");
 
 /// Reader conditional features recognized at read time. Source order within a
 /// `#?` form determines first-match precedence; this set just tells us which
-/// keywords are "active". Design (removed in clz#284): git show 38d6080:docs/archive/specs/2026-04-24-reader-conditionals-design.md
+/// keywords are "active".
 const ACTIVE_FEATURES = std.StaticStringMap(void).initComptime(.{
     .{ "clz", {} },
     .{ "clj", {} },
@@ -32,8 +32,7 @@ pub const NESTED_FN_LITERAL = "Nested #()s are not allowed";
 pub const BAD_FN_ARG = "arg literal must be %, %& or %integer";
 /// Most bytes of a synthesized parameter name: `rest__4294967295#`.
 pub const FN_ARG_NAME_MAX = "rest__".len + 10 + 1;
-/// `Diagnostic.msg` of a number token with no value (`08`, `37r1`, `3/0`),
-/// the JVM reader's wording.
+/// `Diagnostic.msg` of a number token with no value (`08`, `37r1`).
 pub const INVALID_NUMBER = "Invalid number";
 /// `Diagnostic.msg` of the other atoms with no value, in the JVM reader's
 /// words. The comment names the `Detail` each comes with.
@@ -58,6 +57,11 @@ pub const META_FORM_EDN = "Metadata must be Symbol,Keyword,String or Map";
 pub const META_TARGET = "Metadata can only be applied to IMetas";
 pub const COND_ODD = "read-cond requires an even number of forms.";
 pub const COND_FEATURE = "Feature should be a keyword"; // lexeme
+/// The features no conditional may name.
+pub const COND_RESERVED = [_]struct { name: []const u8, msg: []const u8 }{
+    .{ .name = "else", .msg = "Feature name :else is reserved." },
+    .{ .name = "none", .msg = "Feature name :none is reserved." },
+};
 pub const COND_NO_LIST = "read-cond body must be a list";
 pub const COND_SPLICE_NO_LIST = "Spliced form list in read-cond-splicing must implement java.util.List";
 /// A ratio with a zero denominator: the JVM's `ArithmeticException`.
@@ -118,8 +122,8 @@ pub const Dialect = enum { source, edn };
 pub const ReadCond = enum { allow, reject, preserve };
 
 /// What `#=form` is: an error (`.reject`, default), or a `.tagged_literal`
-/// node with the tag symbol `=` for the caller to evaluate (`.pass`). The
-/// lexer reads `#=name` as one token, so there the value is the symbol `name`.
+/// node of the tag symbol `=` and the form, for the caller to evaluate
+/// (`.pass`).
 pub const ReadEval = enum { reject, pass };
 
 pub const Options = struct {
@@ -132,8 +136,8 @@ pub const Options = struct {
     /// AST atom payloads (symbols, keywords, unescape-free strings, regexes,
     /// big numbers) alias the source instead of being copied. Only for a
     /// caller that lowers the AST while the source is alive and keeps no AST
-    /// slice afterwards (value reads: `edn_builtins.readAttempt`). The
-    /// compiler keeps AST names in chunks, so it parses with the default.
+    /// slice afterwards, as clz's `read-string` does; its compiler keeps
+    /// names, so it parses with the default.
     borrow_source: bool = false,
     /// Most `parseFormAstOpt` frames that may nest (every recursion passes
     /// through it). A form nested deeper fails with "Nesting too deep".
@@ -152,20 +156,18 @@ pub const Options = struct {
     tagged_data: bool = false,
 };
 
-/// Deepest nesting any read accepts (clz#540): source files, `require`,
-/// `read-string`, `clojure.edn/read-string` and `(read)` all parse with it,
-/// so input nested deeper is a syntax error instead of a stack overflow.
-/// One level is one `parseFormAstOpt` frame: a collection, a prefix (`'x`,
-/// `@x`, `#_x`, `#tag x`) or each `^m` of a metadata chain.
+/// `Options.max_depth` unless the caller sets it (clz#540): input nested
+/// deeper is a syntax error instead of a stack overflow. One level is one
+/// `parseFormAstOpt` frame: a collection, a prefix (`'x`, `@x`, `#_x`,
+/// `#tag x`), a `#?(...)`, each `^m` of a metadata chain, and the innermost
+/// atom. So 512 nested empty vectors are read, and 512 around a `1` are not.
 ///
-/// Sized for the smallest stack a read runs on, the 8 MiB main thread
-/// (futures and `thread` get 16 MiB), in a Debug build, whose frames are the
-/// largest. Every consumer of a value this deep must fit as well: lowering
-/// (`datum.lower`), printing, `=`, and compiling the form. Measured there
-/// (2026-10): the data consumers still run at twice this depth; the
-/// compiler does for plain forms, but overflows between 1.5x and 2x under
-/// `when` or syntax-quote and between 1x and 1.25x under `for`.
-/// clz's `src/zig/reader/CONTEXT.md` has the numbers.
+/// Sized for an 8 MiB main thread in a debug build, whose frames are the
+/// largest. Every consumer of a value this deep must fit as well: lowering,
+/// printing, `=`, and compiling the form. Measured in clz (2026-10): the data
+/// consumers still run at twice this depth; the compiler does for plain
+/// forms, but overflows between 1.5x and 2x under `when` or syntax-quote and
+/// between 1x and 1.25x under `for`.
 pub const MAX_DEPTH: u32 = 512;
 
 /// First parse error encountered, with the offending token's lexeme and 1-based
@@ -180,17 +182,20 @@ pub const Diagnostic = struct {
     /// (lowering failures: duplicate key, bad metadata, tags). Contract: any
     /// message reachable from `parseAllAst` is static (it outlives the parser —
     /// `par_parse` copies the diagnostic out of a parser it then deinits).
-    /// Only `failMsgAt`, used by datum lowering, may pass a parser-allocator-
+    /// Only `failMsgAt`, for a caller's lowering, may pass a parser-allocator-
     /// owned message (valid until the parser's `deinit`).
     msg: ?[]const u8 = null,
     /// What completes `msg` (`writeMessage`).
     detail: Detail = .none,
     /// Tape index of the failing token.
     pos: u32 = 0,
+    /// The input ends inside the form that failed, and more of it may
+    /// complete the form (`Parser.failedAtEnd`).
+    at_end: bool = false,
 
-    /// `msg` with what completes it, the JVM reader's wording: `Invalid
-    /// number: 1x`, `Unsupported escape character: \q`. Nothing if `msg` is
-    /// null.
+    /// `msg` with what completes it: `Invalid number: 1x`, `Unsupported
+    /// escape character: \q`. The JVM reader's wording but for the messages
+    /// docs/features.md lists. Nothing if `msg` is null.
     pub fn writeMessage(self: Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll(self.msg orelse return);
         switch (self.detail) {
@@ -222,17 +227,20 @@ pub const Fault = struct {
     msg: ?[]const u8 = null,
     detail: Detail = .none,
     part: ?[]const u8 = null,
+    /// The atom ends inside an escape, which more of it may complete.
+    cut: bool = false,
 };
 
 /// Whole-source parses this process has started: each `Parser.parseAllAst`,
 /// plus each parallel `par_parse.parseAllAstPar` that did not fall back to it.
-/// A test/debug hook (clz#565): `CLZ_CACHE_DEBUG` reports how many of these a
-/// script run spent on its own source. Lock-free, `.monotonic`: a counter
+/// A test/debug hook (clz#565): clz's `CLZ_CACHE_DEBUG` reports how many of
+/// these a script run spent on its own source. Lock-free, `.monotonic`: a counter
 /// nothing synchronizes on.
 pub var whole_parses: std.atomic.Value(u32) = .init(0);
 
 /// Where a parse picks up after a reader that read every token before that
-/// point without error (the direct reader, `direct.zig`) and could not go on.
+/// point without error (clz's `direct.zig`, which builds values straight from
+/// the tape) and could not go on.
 /// `Parser.firstErrorAt` looks for the parser's own error there, so a read
 /// that fails late does not parse the whole tape again to say so (clz#587).
 pub const Resume = union(enum) {
@@ -267,6 +275,13 @@ pub const Parser = struct {
     child_stack: std.ArrayListUnmanaged(ast.NodeId),
     /// True while the body of a `#(` is parsed: a `#(` there is an error.
     in_fn_literal: bool = false,
+    /// The parameters that body has named so far (`isFnArg`): the largest
+    /// `%N`, and whether `%&` is one.
+    fn_max: u32 = 0,
+    fn_rest: bool = false,
+    /// A `#(` or a `%…` symbol was read, which are errors or not by whether
+    /// they stand in a `#()` (`firstErrorAt`).
+    fn_dependent: bool = false,
     /// Set by the first `fail()` call. Deepest failing frame wins because outer
     /// frames only propagate via `try`; they never call `fail()` themselves.
     diag: ?Diagnostic = null,
@@ -376,13 +391,18 @@ pub const Parser = struct {
     /// that it reports none before `at`: true with `diag` set as that parse
     /// sets it. False when the parser finds nothing wrong there (the reader
     /// that stopped saw what only lowering rejects, or reads less than the
-    /// parser does): the whole tape is then parsed, by another parser.
+    /// parser does), or cannot tell without the forms around `at`: a `#?@`
+    /// belongs to one, and `#(` and `%x` are errors inside a `#()` alone.
+    /// The whole tape is then parsed, by another parser.
     /// Call on a parser of the whole tape that has parsed nothing. O(the
     /// form at `at`); O(1) for `.odd_map`, O(the two keys) for `.repeat`.
     pub fn firstErrorAt(self: *Parser, at: Resume) Allocator.Error!bool {
         self.resumeAt(at) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.UnexpectedToken, error.UnterminatedCollection => return true,
+            error.UnexpectedToken, error.UnterminatedCollection => {
+                if (!self.fn_dependent) return true;
+                self.diag = null;
+            },
         };
         return false;
     }
@@ -391,6 +411,7 @@ pub const Parser = struct {
         switch (at) {
             .form => |f| {
                 self.seek(f.tok, f.depth);
+                if (self.current.tag == .hash_cond_splice and self.opts.read_cond == .allow and self.opts.dialect == .source) return;
                 _ = try self.parseFormAstOpt();
             },
             .odd_map => |close| {
@@ -439,12 +460,14 @@ pub const Parser = struct {
             // and `bump` must still find the real cursor where it left it.
             var cur = self.line_cursor;
             const at = cur.lineCol(self.tape.newlines, self.tape.starts[self.pos]);
+            const tag = self.current.tag;
             self.diag = .{
                 .err = err,
                 .lexeme = self.tape.lexeme(self.pos),
                 .line = at.line,
                 .col = at.col,
                 .pos = self.pos,
+                .at_end = tag == .eof or (tag == .err and self.tape.ends[self.pos] == self.tape.source.len),
             };
         }
         return err;
@@ -457,7 +480,10 @@ pub const Parser = struct {
     fn failMsg(self: *Parser, msg: []const u8) ParseError {
         const first = self.diag == null;
         const err = self.fail(error.UnexpectedToken);
-        if (first) self.diag.?.msg = msg;
+        if (first) {
+            self.diag.?.msg = msg;
+            self.diag.?.at_end = false;
+        }
         return err;
     }
 
@@ -467,11 +493,28 @@ pub const Parser = struct {
         return if (self.current.tag == .eof) self.fail(error.UnexpectedToken) else self.failMsg(msg);
     }
 
+    /// The failure at an `.err` token: an open string, regex or character, or
+    /// a `#` that dispatches on nothing. A string left open after an escape
+    /// that no more of it completes fails as the closed string does.
+    fn failErrToken(self: *Parser) ParseError {
+        const start = self.tape.starts[self.pos];
+        if (self.tape.source[start] == '"') {
+            var fault: Fault = .{};
+            if (unescapeFault(self.opts.dialect, self.scratch, self.tape.source[start + 1 .. self.tape.ends[self.pos]], &fault)) |text| {
+                self.scratch.free(text);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadEscape => if (!fault.cut) return self.failAtom(self.bump(), fault),
+            }
+        }
+        return self.fail(error.UnexpectedToken);
+    }
+
     /// Like `failMsg`, but at a source `span` (a lowering failure found after
     /// the form was parsed, e.g. a duplicate key). First failure wins.
     pub fn failMsgAt(self: *Parser, span: ast.Span, msg: []const u8) ParseError {
         if (self.diag == null) {
-            // Tape index of the token starting the span, for `failedAtEnd`.
+            // Tape index of the token starting the span.
             const pos = std.sort.lowerBound(u32, self.tape.starts, span.start, orderU32);
             self.diag = .{
                 .err = error.UnexpectedToken,
@@ -554,14 +597,12 @@ pub const Parser = struct {
         };
     }
 
-    /// True iff the parser's diagnostic (set by the last failed parse) points
-    /// at the tape's trailing `.eof`, or at an `.err` token that runs to the
-    /// end of source (an unterminated string/regex) — i.e. the input was
-    /// truncated rather than malformed. Valid only after a `ParseError`.
+    /// True iff the last failed parse failed at the end of the input, or at a
+    /// token open there (a string, a regex, a lone `#`), and more input may
+    /// complete the form: it was truncated rather than malformed. Valid only
+    /// after a `ParseError`.
     pub fn failedAtEnd(self: *const Parser) bool {
-        const d = self.diag orelse return false;
-        const t = self.tape.tags[d.pos];
-        return t == .eof or (t == .err and self.tape.ends[d.pos] == self.tape.source.len);
+        return if (self.diag) |d| d.at_end else false;
     }
 
     /// Byte end of the last token consumed by `bump` (0 if none consumed yet).
@@ -659,7 +700,7 @@ pub const Parser = struct {
             },
             .rparen, .rbracket, .rbrace => self.fail(error.UnexpectedToken),
             .eof => self.fail(error.UnexpectedToken),
-            .err => self.fail(error.UnexpectedToken),
+            .err => self.failErrToken(),
         };
     }
 
@@ -674,43 +715,49 @@ pub const Parser = struct {
         }
     }
 
-    /// Shared pair-reading loop for #?(...) and #?@(...).
+    /// The body of a `#?(...)` or `#?@(...)`, as the JVM's
+    /// `readCondDelimited` reads it: features, each with a form that is
+    /// dropped, up to the first active one; the form of that one, which is
+    /// the answer; then forms that are read and dropped, no features among
+    /// them. `#_` and conditionals that yield nothing are skipped wherever
+    /// a feature or a form is expected. Null if no feature is active.
     /// Precondition: the opening '(' has been consumed.
-    /// Reads (KEYWORD form)* pairs until ')'; returns the NodeId of the first
-    /// matching branch, or null if no branch matched. Losing branches are still
-    /// parsed to advance the token stream; their NodeIds are discarded.
-    /// Keyword lexeme does NOT include the leading ':' (lexer sets kw_start after ':').
-    fn parseReaderCondPairs(self: *Parser) ParseError!?ast.NodeId {
-        var picked = false;
-        var winner: ?ast.NodeId = null;
-        while (self.current.tag != .rparen) {
-            if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
-            if (self.current.tag != .keyword) {
-                // A closer that closes nothing here is that error, not this
-                // one: the JVM's "Unmatched delimiter".
-                if (self.current.tag == .rbracket or self.current.tag == .rbrace) return self.fail(error.UnexpectedToken);
-                const first = self.diag == null;
-                const err = self.failMsg(COND_FEATURE);
-                if (first) self.diag.?.detail = .lexeme;
-                return err;
-            }
-            const kw = self.bump();
-            const is_match = !picked and self.featureActive(kw.token.lexeme);
-            if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
-            if (self.current.tag == .rparen) return self.failMsg(COND_ODD);
-            const form_opt = try self.parseFormAstOpt();
-            if (is_match) {
-                picked = true; // first-match latch — later matching keys are ignored
-                winner = form_opt; // null if winning branch was itself a skipping #?
-            }
-        }
+    fn parseReaderCondBody(self: *Parser) ParseError!?ast.NodeId {
+        const winner = while (try self.nextInCond()) |feature| {
+            const active = try self.featureActive(feature);
+            const form = try self.nextInCond() orelse {
+                if (active) return self.failMsg(COND_ODD);
+                break null;
+            };
+            if (active) break form;
+        } else null;
+        while (try self.nextInCond()) |_| {}
         _ = self.bump(); // consume ')'
         return winner;
     }
 
-    fn featureActive(self: *const Parser, keyword_name: []const u8) bool {
-        if (isActiveFeature(keyword_name)) return true;
-        for (self.opts.features) |feature| if (std.mem.eql(u8, feature, keyword_name)) return true;
+    /// The next form of a conditional's body; null at its `)`.
+    fn nextInCond(self: *Parser) ParseError!?ast.NodeId {
+        while (self.current.tag != .rparen) {
+            if (try self.parseFormAstOpt()) |id| return id;
+        }
+        return null;
+    }
+
+    /// Whether `feature`, a form read where a feature is expected, is an
+    /// active one. A qualified keyword is active only if `Options.features`
+    /// has it, and a `::k` never: what it stands for is the caller's to say.
+    fn featureActive(self: *Parser, feature: ast.NodeId) ParseError!bool {
+        const n = self.tree.node(feature);
+        switch (n.tag) {
+            .keyword => {},
+            .auto_keyword => return false,
+            else => return self.failNaming(n.span, COND_FEATURE),
+        }
+        const name = self.tree.keywordValue(feature);
+        for (COND_RESERVED) |reserved| if (std.mem.eql(u8, name, reserved.name)) return self.failMsgAt(n.span, reserved.msg);
+        if (isActiveFeature(name)) return true;
+        for (self.opts.features) |f| if (std.mem.eql(u8, f, name)) return true;
         return false;
     }
 
@@ -720,7 +767,7 @@ pub const Parser = struct {
     fn parsePreservedCond(self: *Parser, tag: []const u8) ParseError!ast.NodeId {
         const tok = self.bump();
         const tag_node = self.tree.appendSymbol(try self.atom(tag), tok.span) catch return error.OutOfMemory;
-        if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
+        if (self.current.tag != .lparen) return self.failUnlessEof(COND_NO_LIST);
         const body = try self.parseListAst();
         const children = [_]ast.NodeId{ tag_node, body };
         return self.tree.appendChildren(.tagged_literal, &children, self.spanFromTokenToNode(tok.span, body)) catch return error.OutOfMemory;
@@ -740,11 +787,12 @@ pub const Parser = struct {
         _ = self.bump(); // consume .hash_cond_splice
         if (self.current.tag != .lparen) return self.failUnlessEof(COND_NO_LIST);
         _ = self.bump(); // consume '('
-        const winner = try self.parseReaderCondPairs();
+        const winner = try self.parseReaderCondBody();
         if (winner) |id| {
-            switch (self.tree.node(id).tag) {
-                .list, .vector => return self.tree.children(id),
-                else => return self.failMsg(COND_SPLICE_NO_LIST),
+            const list = dup_keys.target(&self.tree, id);
+            switch (self.tree.node(list).tag) {
+                .list, .vector => return self.tree.children(list),
+                else => return self.failMsgAt(self.tree.node(id).span, COND_SPLICE_NO_LIST),
             }
         }
         return &[_]ast.NodeId{};
@@ -757,7 +805,7 @@ pub const Parser = struct {
         _ = self.bump(); // consume .hash_cond
         if (self.current.tag != .lparen) return self.failUnlessEof(COND_NO_LIST);
         _ = self.bump(); // consume '('
-        return self.parseReaderCondPairs();
+        return self.parseReaderCondBody();
     }
 
     /// Append the next form (or spliced forms) to `child_stack`. Handles
@@ -838,7 +886,7 @@ pub const Parser = struct {
         const value = if (std.mem.indexOfScalar(u8, raw, '\\') == null)
             try self.atom(raw)
         else
-            try self.owned(unescapeFault(self.allocator, raw, &fault) catch |e| switch (e) {
+            try self.owned(unescapeFault(self.opts.dialect, self.allocator, raw, &fault) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadEscape => return self.failAtom(tok, fault),
             });
@@ -855,7 +903,7 @@ pub const Parser = struct {
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        if (!isValidIn(self.opts.dialect, tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
+        if (!try self.isFnArg(tok, tok.token.lexeme) and !isValidIn(self.opts.dialect, tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
         const name = try self.atom(tok.token.lexeme);
         return self.tree.appendSymbol(name, tok.span) catch return error.OutOfMemory;
     }
@@ -986,23 +1034,11 @@ pub const Parser = struct {
 
     fn parseTaggedLiteralAst(self: *Parser) ParseError!ast.NodeId {
         // `#=` is the JVM's read-eval dispatch; the lexer reads it as a tag.
-        if (std.mem.startsWith(u8, self.tape.lexeme(self.pos), "#=")) {
-            if (self.opts.read_eval == .reject or self.opts.dialect == .edn) return self.failMsg("#= not supported");
-            const eval_tok = self.bump();
-            const eval_tag = self.tree.appendSymbol(try self.atom("="), eval_tok.span) catch return error.OutOfMemory;
-            const glued = eval_tok.token.lexeme[2..];
-            const form = if (glued.len > 0)
-                self.tree.appendSymbol(try self.atom(glued), eval_tok.span) catch return error.OutOfMemory
-            else
-                try self.parseFormAst();
-            const pair = [_]ast.NodeId{ eval_tag, form };
-            return self.tree.appendChildren(.tagged_literal, &pair, self.spanFromTokenToNode(eval_tok.span, form)) catch return error.OutOfMemory;
-        }
+        const eval = lexer_mod.isReadEval(self.tape.lexeme(self.pos));
+        if (eval and (self.opts.read_eval == .reject or self.opts.dialect == .edn)) return self.failMsg("#= not supported");
         const tok = self.bump(); // consume `#<tag>` (lexeme includes leading '#')
         const tag_name = tok.token.lexeme[1..]; // strip '#'
-        if (self.opts.dialect == .edn and tag_name[0] < 0x80 and !std.ascii.isAlphabetic(tag_name[0])) return self.failAtom(tok, .{ .msg = NO_DISPATCH, .detail = .lexeme, .part = tag_name[0..1] });
-        if (readsAsAtom(tag_name)) return self.failAtom(tok, .{ .msg = TAG_NOT_SYMBOL });
-        if (!isValidIn(self.opts.dialect, tag_name)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = tag_name });
+        if (!eval) try self.checkTag(tok, tag_name);
         const tag_node = self.tree.appendSymbol(try self.atom(tag_name), tok.span) catch return error.OutOfMemory;
         // Require a following form; a dangling `#foo` at EOF/terminator fails
         // cleanly via parseFormAst.
@@ -1011,17 +1047,29 @@ pub const Parser = struct {
         return self.tree.appendChildren(.tagged_literal, &children, self.spanFromTokenToNode(tok.span, value)) catch return error.OutOfMemory;
     }
 
+    /// Fails if `tag_name`, the text of `tok` after its `#`, is no tag.
+    fn checkTag(self: *Parser, tok: SpannedToken, tag_name: []const u8) ParseError!void {
+        // Never tags: `#!` starts a comment on the JVM and `#<` is what it
+        // prints for an object that has no reader syntax.
+        const reserved = switch (self.opts.dialect) {
+            .source => tag_name[0] == '!' or tag_name[0] == '<',
+            .edn => tag_name[0] < 0x80 and !std.ascii.isAlphabetic(tag_name[0]),
+        };
+        if (reserved) return self.failAtom(tok, .{ .msg = NO_DISPATCH, .detail = .lexeme, .part = tag_name[0..1] });
+        if (readsAsAtom(tag_name)) return self.failAtom(tok, .{ .msg = TAG_NOT_SYMBOL });
+        if (try self.isFnArg(tok, tag_name)) return;
+        if (!isValidIn(self.opts.dialect, tag_name)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = tag_name });
+    }
+
     fn parseNamespacedMapAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump(); // consume `#:...` (lexeme includes leading '#')
         const spec = tok.token.lexeme[1..]; // strip '#'; keeps leading ':' (":ns" / "::" / "::alias")
         const spec_node = self.tree.appendSymbol(try self.atom(spec), tok.span) catch return error.OutOfMemory;
-        // A map literal must follow. Namespace resolution + key qualification
-        // happen at lowering (`datum.lower`, or the compiler's AST walk).
+        // A map literal must follow. Resolving the namespace and qualifying the
+        // keys is the caller's.
         if (self.current.tag != .lbrace) return self.failUnlessEof(NS_MAP_NO_MAP);
-        const map_node = try self.parseMapAst(dup_keys.specNs(spec));
-        // After the map, as the JVM does: a reader of a stream has then read
-        // all of the form it rejects.
         if (invalidMapNs(spec)) |name| return self.failAtom(tok, .{ .msg = NS_MAP_NS, .detail = .lexeme, .part = name });
+        const map_node = try self.parseMapAst(dup_keys.specNs(spec));
         const children = [_]ast.NodeId{ spec_node, map_node };
         return self.tree.appendChildren(.namespaced_map, &children, self.spanFromTokenToNode(tok.span, map_node)) catch return error.OutOfMemory;
     }
@@ -1075,9 +1123,12 @@ pub const Parser = struct {
     /// the JVM draws N from a process-wide counter.
     fn parseFnLiteralAst(self: *Parser) ParseError!ast.NodeId {
         const open = self.bump(); // consume '#('
+        self.fn_dependent = true;
         if (self.in_fn_literal) return self.failMsgAt(open.span, NESTED_FN_LITERAL);
         self.in_fn_literal = true;
         defer self.in_fn_literal = false;
+        self.fn_max = 0;
+        self.fn_rest = false;
         // '#(' already consumed the opening paren. Parse all forms until ')' and
         // wrap them into a single list node: #(f x y) → body list = (f x y).
         const scratch_start = self.child_stack.items.len;
@@ -1094,11 +1145,9 @@ pub const Parser = struct {
         const body_list = self.tree.appendChildren(.list, self.child_stack.items[scratch_start..], span) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(scratch_start);
 
-        // Walk the body for the largest `%N` and for `%&`. `max_n` <=
-        // MAX_FN_ARG: a larger `%N` fails here, before any name is made.
-        var max_n: u32 = 0;
-        var has_rest: bool = false;
-        try self.collectFnLiteralArgs(body_list, &max_n, &has_rest);
+        // `max_n` <= MAX_FN_ARG: a larger `%N` failed where it was read.
+        const max_n = self.fn_max;
+        const has_rest = self.fn_rest;
 
         // Slot 0 is the rest parameter's name, slot N the Nth parameter's.
         var names: [MAX_FN_ARG + 1][]const u8 = undefined;
@@ -1157,30 +1206,21 @@ pub const Parser = struct {
         return fnArgIndex(name);
     }
 
-    fn collectFnLiteralArgs(self: *Parser, node_id: ast.NodeId, max_n: *u32, has_rest: *bool) ParseError!void {
-        const n = self.tree.node(node_id);
-        switch (n.tag) {
-            .symbol => {
-                const name = self.tree.symbolName(node_id);
-                if (name.len == 0 or name[0] != '%') return;
-                const slot = fnArgSlot(name) orelse return self.failMsgAt(n.span, BAD_FN_ARG);
-                if (slot == 0) {
-                    has_rest.* = true;
-                    return;
-                }
-                if (slot > MAX_FN_ARG) return self.failMsgAt(n.span, FN_ARG_TOO_LARGE);
-                if (slot > max_n.*) max_n.* = slot;
-            },
-            .list, .vector, .map, .set, .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote, .meta, .namespaced_map, .tagged_literal => {
-                for (self.tree.children(node_id)) |child_id| {
-                    try self.collectFnLiteralArgs(child_id, max_n, has_rest);
-                }
-            },
-            .nil, .boolean, .integer, .float, .character, .string, .ratio, .big_int, .big_decimal, .regex, .keyword, .auto_keyword => {},
-        }
+    /// Whether the symbol `name`, read as (part of) `tok`, is a parameter of
+    /// a `#()` around it, which counts it; fails at a `%…` that is none. A
+    /// parameter counts where it is read, as on the JVM: one in a form that
+    /// is dropped (`#_%2`, a branch not taken) too.
+    fn isFnArg(self: *Parser, tok: SpannedToken, name: []const u8) ParseError!bool {
+        if (name[0] != '%') return false;
+        self.fn_dependent = true;
+        if (!self.in_fn_literal) return false;
+        const slot = fnArgSlot(name) orelse return self.failAtom(tok, .{ .msg = BAD_FN_ARG, .part = name });
+        if (slot > MAX_FN_ARG) return self.failAtom(tok, .{ .msg = FN_ARG_TOO_LARGE, .part = name });
+        if (slot == 0) self.fn_rest = true else self.fn_max = @max(self.fn_max, slot);
+        return true;
     }
 
-    /// Gives every arg literal `collectFnLiteralArgs` accepted the name of
+    /// Gives every arg literal `isFnArg` accepted the name of
     /// its parameter. O(nodes of the body).
     fn renameFnLiteralArgs(self: *Parser, node_id: ast.NodeId, names: *const [MAX_FN_ARG + 1][]const u8) void {
         const n = self.tree.node(node_id);
@@ -1236,20 +1276,25 @@ pub const Parser = struct {
         return fresh;
     }
 
-    /// `unescapeFault` for a caller that only needs to know there is no
-    /// value. Shared with `direct.zig` (clz#466).
+    /// `unescapeIn` in the source dialect.
     pub fn unescape(allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
+        return unescapeIn(.source, allocator, raw);
+    }
+
+    /// `unescapeFault` for a caller that only needs to know there is no
+    /// value, such as clz's `direct.zig` (clz#466).
+    pub fn unescapeIn(dialect: Dialect, allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
         var fault: Fault = .{};
-        return unescapeFault(allocator, raw, &fault);
+        return unescapeFault(dialect, allocator, raw, &fault);
     }
 
     /// Decodes a string literal's body (`stringBody`) as the JVM reader
     /// does: `\n`-style escapes, `\uXXXX` (surrogate pairs joined) and octal
     /// `\0` to `\377`. `BadEscape` sets `fault`: any other escape, a `\u`
     /// without four hex digits, a one or two digit octal escape not followed
-    /// by whitespace or a macro character, and, clz's own, a lone surrogate
+    /// by whitespace or a macro character of `dialect`, and, clz's own, a lone surrogate
     /// half (the JVM keeps it; UTF-8 has no encoding for it). O(raw).
-    pub fn unescapeFault(allocator: Allocator, raw: []const u8, fault: *Fault) error{ OutOfMemory, BadEscape }![]const u8 {
+    pub fn unescapeFault(dialect: Dialect, allocator: Allocator, raw: []const u8, fault: *Fault) error{ OutOfMemory, BadEscape }![]const u8 {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer buf.deinit(allocator);
         // An escape is never shorter than what it stands for.
@@ -1272,14 +1317,16 @@ pub const Parser = struct {
                 'b' => buf.appendAssumeCapacity(0x08),
                 'f' => buf.appendAssumeCapacity(0x0c),
                 'u' => {
-                    var cp: u21 = try stringHex4(raw, i + 1, fault);
+                    var cp: u21 = try stringHex4(dialect, raw, i + 1, fault);
                     i += 4;
                     // A high surrogate must pair with an immediately following
                     // `\uDC00`-`\uDFFF`; lone halves (either order) are rejected.
                     if (cp >= 0xDC00 and cp <= 0xDFFF) return error.BadEscape;
                     if (cp >= 0xD800 and cp <= 0xDBFF) {
-                        if (i + 2 >= raw.len or raw[i + 1] != '\\' or raw[i + 2] != 'u') return error.BadEscape;
-                        const lo = try stringHex4(raw, i + 3, fault);
+                        const next = raw[i + 1 ..];
+                        fault.cut = next.len == 0 or (next.len == 1 and next[0] == '\\');
+                        if (next.len < 2 or next[0] != '\\' or next[1] != 'u') return error.BadEscape;
+                        const lo = try stringHex4(dialect, raw, i + 3, fault);
                         if (lo < 0xDC00 or lo > 0xDFFF) return error.BadEscape;
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                         i += 6;
@@ -1295,7 +1342,7 @@ pub const Parser = struct {
                     var n: usize = 0;
                     while (n < 3) : (n += 1) {
                         const at = i + n;
-                        if (n > 0 and (at == raw.len or endsEscape(raw[at]))) break;
+                        if (n > 0 and (at == raw.len or endsEscape(dialect, raw, at))) break;
                         if (raw[at] < '0' or raw[at] > '7') {
                             fault.* = .{ .msg = INVALID_DIGIT, .detail = .lexeme, .part = charAt(raw, at) };
                             return error.BadEscape;
@@ -1324,7 +1371,7 @@ pub const Parser = struct {
 
     /// The four hex digits of a string's `\u` at `raw[at..]`, or `BadEscape`
     /// with the JVM's `fault` for what is there in their place.
-    fn stringHex4(raw: []const u8, at: usize, fault: *Fault) error{BadEscape}!u16 {
+    fn stringHex4(dialect: Dialect, raw: []const u8, at: usize, fault: *Fault) error{BadEscape}!u16 {
         var value: u16 = 0;
         var n: usize = 0;
         while (n < 4) : (n += 1) {
@@ -1336,10 +1383,11 @@ pub const Parser = struct {
             fault.* = if (n == 0)
                 // The JVM names the closing quote when the string ends here.
                 .{ .msg = INVALID_UNICODE_ESCAPE, .detail = .lexeme, .part = if (i < raw.len) raw[at - 2 .. i + charAt(raw, i).len] else "\\u\"" }
-            else if (i == raw.len or endsEscape(raw[i]))
+            else if (i == raw.len or endsEscape(dialect, raw, i))
                 .{ .msg = UNICODE_LENGTH[n - 1] }
             else
                 .{ .msg = INVALID_DIGIT, .detail = .lexeme, .part = charAt(raw, i) };
+            fault.cut = i == raw.len;
             return error.BadEscape;
         }
         return value;
@@ -1351,18 +1399,20 @@ pub const Parser = struct {
         return raw[at..@min(raw.len, at + len)];
     }
 
-    /// Whether `c` ends a short escape in a string: the JVM reader's
-    /// whitespace (ASCII part) and macro characters.
-    fn endsEscape(c: u8) bool {
+    /// Whether the character at `raw[at]` ends a short escape in a string: the
+    /// whitespace and macro characters of the JVM's reader of `dialect`.
+    fn endsEscape(dialect: Dialect, raw: []const u8, at: usize) bool {
+        const c = raw[at];
         return switch (c) {
-            '\t'...'\r', 0x1c...0x1f, ' ', ',', '"', ';', '\'', '@', '^', '`', '~', '(', ')', '[', ']', '{', '}', '\\', '%', '#' => true,
-            else => false,
+            '"', ';', '^', '(', ')', '[', ']', '{', '}', '\\', '#' => true,
+            '\'', '@', '`', '~', '%' => dialect == .source,
+            else => lexer_mod.char_class[c] & lexer_mod.WHITESPACE != 0 or lexer_mod.unicodeSpaceAt(raw, at) != 0,
         };
     }
 };
 
 // --- Atom decoders (clz#466) ------------------------------------------------
-// Token lexeme → literal value, shared by the AST parser above and the direct
+// Token lexeme → literal value, shared by the AST parser above and clz's direct
 // value reader (`direct.zig`), so both read every atom identically. Pure: no
 // allocation; a big-number payload is a slice of the lexeme (or, for a ratio
 // that reduced to an integer outside i64, a magnitude the caller formats).
@@ -1391,7 +1441,9 @@ pub const BigMag = struct {
 
 /// Decodes an `.integer` lexeme: hex (`0x10`, `-0xFF`), radix (`2r101`),
 /// ratio (`3/4`, reduced; integral → integer), octal (`017` is 15), `N` big
-/// ints, decimal (an i64 overflow becomes a big int). O(lexeme).
+/// ints, decimal. An i64 overflow becomes a big int. Decimal digits have no
+/// bound; the magnitude in any other radix is below 2^128, or the literal is
+/// invalid. O(lexeme).
 ///
 /// A leading zero is the JVM reader's (`LispReader.intPattern`): more digits
 /// after it are octal, so `08` and `018` are invalid, and a radix prefix has
@@ -1422,8 +1474,8 @@ pub fn decodeInteger(lex: []const u8) IntLiteral {
         const digits = lex[radix_marker + 1 ..];
         if (digits.len == 0) return .invalid;
         for (digits) |c| _ = std.fmt.charToDigit(c, radix) catch return .invalid;
-        const mag = std.fmt.parseInt(i64, digits, radix) catch return .invalid;
-        return .{ .integer = if (negate) -mag else mag };
+        const mag = std.fmt.parseInt(u128, digits, radix) catch return .invalid;
+        return integerMagnitude(mag, negate, false);
     }
     if (std.mem.indexOfScalar(u8, lex, '/')) |slash| {
         const lhs = lex[0..slash];
@@ -1530,7 +1582,7 @@ pub fn decodeFloat(lex: []const u8) FloatLiteral {
     if (std.mem.endsWith(u8, lex, "M")) {
         var raw = lex[0 .. lex.len - 1];
         if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
-        if (!decimalShape(raw)) return .invalid;
+        if (!decimalShape(raw) or !scaleFits(raw)) return .invalid;
         return .{ .big_decimal = raw };
     }
     if (!decimalShape(lex)) return .invalid;
@@ -1579,6 +1631,16 @@ fn decimalShape(raw: []const u8) bool {
         if (i == exponent) return false;
     }
     return i == raw.len;
+}
+
+/// Whether the scale of the decimal `raw` (`decimalShape` holds), its digits
+/// after the point less its exponent, is one a `java.math.BigDecimal` has: a
+/// 32-bit int. O(bytes).
+fn scaleFits(raw: []const u8) bool {
+    const e = std.mem.indexOfAny(u8, raw, "eE") orelse return true;
+    const point = std.mem.indexOfScalar(u8, raw[0..e], '.') orelse e - 1;
+    const exponent = std.fmt.parseInt(i64, raw[e + 1 ..], 10) catch return false;
+    return std.math.cast(i32, @as(i128, e - 1 - point) - exponent) != null;
 }
 
 /// `characterOf` for a caller that only needs to know there is no value.

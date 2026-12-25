@@ -72,8 +72,7 @@ fn appendCb(ctx: *CorpusBuf, _: std.mem.Allocator, _: []const u8, src: []const u
     try ctx.buf.append(ctx.a, '\n');
 }
 
-/// The corpus concatenation of `bench/reader_bench.zig` `appendCorpus`:
-/// every file of both roots, each followed by `'\n'`. Owned by `a`.
+/// Every file of both roots, each followed by `'\n'`. Owned by `a`.
 fn loadCorpus(a: std.mem.Allocator) ![]const u8 {
     var ctx: CorpusBuf = .{ .a = a };
     _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, &ctx, appendCb);

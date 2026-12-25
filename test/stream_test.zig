@@ -374,8 +374,8 @@ test "firstErrorAt: the diagnostic of the whole parse, or false where nothing is
         .{ "(a (b", form(2, 1), true },
         .{ "x \"\\q\"", form(1, 0), true },
         .{ "[^1 x]", form(1, 1), true },
-        .{ "#(a #(b))", form(0, 0), true },
-        // Inside a #() it does not know that it is.
+        // Whether a #( is an error depends on what is around it.
+        .{ "#(a #(b))", form(0, 0), false },
         .{ "#(a #(b))", form(2, 1), false },
     }) |c| {
         errdefer std.debug.print("[{s}] {any}\n", .{ c[0], c[1] });
