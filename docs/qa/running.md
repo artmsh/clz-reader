@@ -70,7 +70,7 @@ What a caller may rely on when it lexes, parses, shares, streams or completes a 
 |---|---|---|---|---|---|
 | F-43 | A form refused for its depth, made of each bracket and prefix, closed properly and followed by `:next`: `FormSkip` is fed what follows `end` | It ends where the form ends for a parser without a limit; the bytes it hands back and those after them read as `:next` | high: part of a refused form is run | integration | part: 11 conditionals behind one quote |
 | F-44 | The skipped rest holds brackets in strings, regexes, comments and character literals, names of 1 MB and strings of 1 MB | As F-43, in constant memory | mid: `")"` closes the form, or the buffer overruns | unit | part: names of up to 400 characters |
-| F-45 | The skipped rest holds `#?(…)` with `#_` or a conditional where a feature or a form is expected: `#?(:clj #_a b)`, `#?(#_:cljs :clj 1)` | Skipped as the parser reads them (R1, R22) | mid: the prefix takes the wrong form | unit | part: `#?(:clj #_1 :default 2)`, whose reading R1 changes |
+| F-45 | The skipped rest holds `#?(…)` on a feature of `Options.features`; with `#_` or a conditional where a feature or a form is expected: `#?(:clj #_a b)`, `#?(#_:cljs :clj 1)` | Skipped as the parser reads them (R1, R22) | mid: the prefix takes the wrong form | unit | part: `#?(:clj #_1 :default 2)`, whose reading R1 changes |
 | F-46 | EDN: `1'a` in the skipped rest; a form that ends at an atom, `''x[1]`; a closer with nothing open; end of input before the end | The atom is one token; `[1]` is handed back; the closer ends the skip; nothing is returned, and `deinit` frees all | low: the dialects differ in recovery only | unit | part: "a skip ends an EDN number where the reader does" has the atom; the other three are left out |
 
 ## Closing brackets for a user
@@ -111,14 +111,15 @@ Here the user is the developer of the reader. A layer "tool" is a check of the b
 Found by reading and then run at `9b78690`.
 
 1. `src/dup_keys.zig:576`: held, and mended since by `f461633`. Two equal sets were sorted before they were compared, so a set in a key was compared with its equal four times per level (F-58, once F-59): 106 KB took 1.4 s, 426 KB 22.9 s.
-2. `src/form_tracker.zig:733`: held in part. Under `read_eval = .pass` no form is lost, but `#=x ` gives its boundary only after the next form (F-35).
+2. `src/form_tracker.zig:733`: held in part. Under `read_eval = .pass` the tracker loses no form, but `#=x ` gives its boundary only after the next form (F-35); in the rest of a refused form, `FormSkip` takes the next form with it.
 3. `src/form_tracker.zig:794`: held. The limit is 512 whatever `Options.max_depth` is; past a lower one the error shows at the closer (F-38).
 4. `src/form_tracker.zig:710`: held. An error under an open bracket shows at the closer, in a form never closed not at all (F-30).
-5. `src/form_tracker.zig:507`: did not hold. A `feed` repeated after `OutOfMemory` loses nothing (F-21).
+5. `src/form_tracker.zig:507`: held. With the tracker's first allocation failing at the `(` of `(a) b`, the `feed` repeated with the same input has forgotten the bracket: `balanced`, and a boundary after `a` (F-21). Nothing leaks.
 6. `src/form_tracker.zig:582`: held. The skip takes the keyword after `#_` for a feature (F-45).
 7. `src/parser.zig:602`: held. 512 quotes and the end of input give `Nesting too deep` with `failedAtEnd()` true (F-54, once F-55).
 8. `src/parinfer.zig:78`: held. Closers are appended behind a waiting prefix, an odd map, a comment and an open string (F-48, F-49, F-52).
 9. `src/tape.zig`, added in the review: `Tape.build` with one allocator leaves its block indexes in the arena, 2.05 times the tape for 1 MB of code, where `features.md` says 1.3 for every tape (F-25).
+10. `src/form_tracker.zig:343`, found by the simulator: the skip asks for the built-in features only, so after a depth error `#?(:bb 1)` with `features = .{"bb"}` takes the next form with it (F-45).
 
 ## Requirement trace
 
