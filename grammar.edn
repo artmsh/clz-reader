@@ -153,7 +153,7 @@
   ;; stands before an array class's `/N`. A sign before a digit starts a number.
   :symbol/a [["/"] [:plain :tail] [:sign] [:sign :sign-tail]]
   :symbol/h [["%" :tail]]
-  ;; `#_`, `#?` and `#=` are dispatches of their own.
+  ;; `#_`, `#?` and `#=` are dispatches of their own, `#!` and `#<` errors.
   :tag_symbol [["#/"] ["#" :tag-char :tail] ["#%" :tail]
                ["#" :sign] ["#" :sign :sign-tail]]
   :map-ns [[:plain :rest] ["%" :rest] [:sign] [:sign :name]]
@@ -184,9 +184,9 @@
   ;; either; plain: one a symbol may start with (as `%` and a sign may).
   :ch [[:nd] [:digit]]
   :nd [[:plain] [:sign] [[:in "#'%"]]]
-  :plain [[:tag-char] [[:in "_?="]]]
+  :plain [[:tag-char] [[:in "_?=!<"]]]
   ;; All that is no whitespace, no macro character and none of the above.
-  :tag-char [[[:not-in "\t\n\u000b\f\r\u001c\u001d\u001e\u001f ,\"();@[\\]^`{}~\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u30000123456789#'%+-/:_?="]]]
+  :tag-char [[[:not-in "\t\n\u000b\f\r\u001c\u001d\u001e\u001f ,\"();@[\\]^`{}~\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u30000123456789#'%+-/:_?=!<"]]]
   :sign [["+"] ["-"]]
 
   ;; ---- numbers (as lexer.zig readNumber + parser.zig parse{Integer,Float}Ast) ----
