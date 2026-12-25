@@ -17,6 +17,12 @@
 //!   repeat on the JVM (`#{`a `a}`); here that is left to the caller.
 //! - a regex (two `Pattern` objects), a NaN (as in `=`), `#=form` and, unless
 //!   `Options.tagged_data`, a tagged literal (its reader fn decides the value).
+//! With `tagged_data`, two tagged literals are equal when their tags are and
+//! their forms are as Java's `equals` has it (`Key.strict`): `#t 1` is not
+//! `#t 1N`, nor `#t 1.0M` `#t 1.00M`. Inside a set or a map's keys under a tag
+//! the JVM goes back to `=`, by its hashes at times; here it stays `equals`,
+//! so `#{#t #{1} #t #{1N}}` is read.
+//!
 //! So the check never rejects a literal whose keys may differ; a caller that
 //! builds the values (clz's `datum.lower`) still checks what is left.
 //!
@@ -35,7 +41,9 @@
 //! their hashes first (of the whole value; kept in `Memo`, so each literal is
 //! hashed once per parse, O(S) in all) and sorts their elements to compare
 //! them in full only when the hashes tie: they are equal then, short of a
-//! 64-bit collision.
+//! 64-bit collision. `Memo` keeps that they are, so the literals around them
+//! do not compare them again: each full comparison makes one of two groups of
+//! equal literals, and a literal's elements are sorted O(1) times in all.
 //!
 //! The sort's array is on the stack up to 128 keys and in `scratch` past
 //! that, freed before returning.
@@ -69,15 +77,37 @@ const Entry = u128;
 /// only, where tests bound the work on adversarial input by it.
 pub threadlocal var test_node_pairs: usize = 0;
 
+/// Links `target` has followed on this thread; as `test_node_pairs`.
+pub threadlocal var test_target_steps: usize = 0;
+
 /// Bytes of `firstDuplicate`'s sort array for `n` keys (0 up to
 /// `PAIRWISE_MAX`), aligned as `SCRATCH_ALIGN`. An upper bound on what it
-/// takes from `scratch` unless two sets or maps are compared; `par_parse`
-/// plans a chunk's slab with it (a chunk that needs more is parsed again
-/// sequentially).
+/// takes from `scratch` unless two sets or maps are compared (`nestedBytes`);
+/// `par_parse` plans a chunk's slab with it (a chunk that needs more is
+/// parsed again sequentially).
 pub fn scratchBytes(n: usize) usize {
     return if (n <= PAIRWISE_MAX) 0 else n * @sizeOf(Entry);
 }
 pub const SCRATCH_ALIGN = @alignOf(Entry);
+
+/// Bytes the comparison of sets and maps takes from `scratch` in a source
+/// with `n` `{}` and `#{}` literals inside others, none with more than
+/// `max_keys` elements in it, at any depth: a `Memo` reserved for
+/// `memoEntries(n)` before the first check, and the sorted elements of the
+/// literals being compared, which are all inside one literal.
+pub fn nestedBytes(n: u32, max_keys: usize, opts: Options) usize {
+    if (n == 0) return 0;
+    // `HashMapUnmanaged`: one block with a header, then a byte, a key and a
+    // value per slot, at most 80 % full, a power of two of them.
+    const slots = std.math.ceilPowerOfTwoAssert(u64, @as(u64, memoEntries(n, opts)) * 5 / 4 + 1);
+    const block = 64 + @max(slots, 8) * (1 + @sizeOf(Literal) + @sizeOf(Known));
+    return @intCast(block + 16 + max_keys * @sizeOf(u32) + @alignOf(u32));
+}
+
+/// Most `Memo` entries for `n` literals that are elements of others.
+pub fn memoEntries(n: u32, opts: Options) u32 {
+    return if (opts.tagged_data) n *| 2 else n;
+}
 
 pub const Options = struct {
     /// Compare tagged literals as data, equal when tag and value are (the
@@ -88,9 +118,18 @@ pub const Options = struct {
     fn_args: bool = false,
 };
 
-/// Hashes of the set and map nodes compared so far. Belongs to one tree:
-/// clear it with the tree. In `scratch`.
-pub const Memo = std.AutoHashMapUnmanaged(ast.NodeId, u64);
+/// What is known of the set and map nodes compared so far. Belongs to one
+/// tree: clear it with the tree. In `scratch`.
+pub const Memo = std.AutoHashMapUnmanaged(Literal, Known);
+
+/// A set or map node, and how its elements are compared (`Key.strict`).
+const Literal = struct { id: ast.NodeId, strict: bool };
+
+const Known = struct {
+    hash: u64,
+    /// A node it was found equal to, or itself: `Compare.leader`.
+    same: ast.NodeId,
+};
 
 /// The first key of a literal that repeats an earlier one, or null. `items`
 /// are the literal's children: every `stride`-th one is a key (1 for a set,
@@ -168,7 +207,10 @@ pub fn firstDuplicate(
 /// The form a `^m x` chain annotates.
 pub fn target(tree: *const ast.Ast, id: ast.NodeId) ast.NodeId {
     var cur = id;
-    while (tree.node(cur).tag == .meta) cur = tree.children(cur)[1];
+    while (tree.node(cur).tag == .meta) {
+        if (builtin.is_test) test_target_steps += 1;
+        cur = tree.children(cur)[1];
+    }
     return cur;
 }
 
@@ -189,7 +231,13 @@ const Class = enum(u8) { nil, boolean, integer, ratio, float, decimal, character
 
 /// A form, and the namespace its literal gives it if it is a key of a
 /// `#:ns{}` map.
-const Key = struct { id: ast.NodeId, ns: ?[]const u8 = null };
+const Key = struct {
+    id: ast.NodeId,
+    ns: ?[]const u8 = null,
+    /// It is under a tag: a number equals one of its own type and scale only,
+    /// `0.0` is not `-0.0`, and a NaN equals itself.
+    strict: bool = false,
+};
 
 /// A symbol's or keyword's name as the JVM splits it, at the first slash.
 const Name = struct {
@@ -271,6 +319,9 @@ const Decimal = struct {
     hi: usize,
     negative: bool,
     point: i128,
+    /// Digits after the point as the JVM's `scale` counts them: `1.00M` has
+    /// 2, `1E3M` -3. No part of the value.
+    scale: i128,
     /// The whole text, set when the exponent is out of all range (the JVM
     /// has no such decimal): compared as written.
     huge: ?[]const u8 = null,
@@ -288,7 +339,10 @@ const Decimal = struct {
             .hi = 0,
             .negative = signed and text[0] == '-',
             .point = 0,
+            .scale = 0,
         };
+        const exponent: ?i64 = if (e < body.len) std.fmt.parseInt(i64, body[e + 1 ..], 10) catch null else 0;
+        d.scale = @as(i128, @intCast(d.frac.len)) - (exponent orelse 0);
         d.hi = d.whole.len + d.frac.len;
         while (d.lo < d.hi and d.digit(d.lo) == '0') d.lo += 1;
         while (d.hi > d.lo and d.digit(d.hi - 1) == '0') d.hi -= 1;
@@ -297,10 +351,8 @@ const Decimal = struct {
             d.negative = false;
             return d;
         }
-        d.point = @as(i128, @intCast(d.whole.len)) - @as(i128, @intCast(d.lo));
-        if (e < body.len) {
-            if (std.fmt.parseInt(i64, body[e + 1 ..], 10)) |x| d.point += x else |_| d.huge = text;
-        }
+        d.point = @as(i128, @intCast(d.whole.len)) - @as(i128, @intCast(d.lo)) + (exponent orelse 0);
+        if (exponent == null) d.huge = text;
         return d;
     }
 
@@ -384,8 +436,8 @@ const Unordered = struct {
         };
     }
 
-    fn key(self: Unordered, i: usize) Key {
-        return .{ .id = self.kids[i], .ns = self.ns };
+    fn key(self: Unordered, i: usize, strict: bool) Key {
+        return .{ .id = self.kids[i], .ns = self.ns, .strict = strict };
     }
 };
 
@@ -415,14 +467,14 @@ const Compare = struct {
     }
 
     /// `id` is no `.meta` (`target`).
-    fn class(self: *const Compare, id: ast.NodeId) Class {
+    fn class(self: *const Compare, id: ast.NodeId, strict: bool) Class {
         const tree = self.tree;
         return switch (tree.node(id).tag) {
             .nil => .nil,
             .boolean => .boolean,
             .integer, .big_int => .integer,
             .ratio => .ratio,
-            .float => if (std.math.isNan(tree.floatValue(id))) .identity else .float,
+            .float => if (!strict and std.math.isNan(tree.floatValue(id))) .identity else .float,
             .big_decimal => .decimal,
             .character => .character,
             .string => .string,
@@ -446,7 +498,7 @@ const Compare = struct {
     fn sketch(self: *const Compare, k: Key) u64 {
         const tree = self.tree;
         const n = target(tree, k.id);
-        const c = self.class(n);
+        const c = self.class(n, k.strict);
         const bits: u64 = switch (c) {
             .nil => 0,
             .boolean => @intFromBool(tree.booleanValue(n)),
@@ -479,15 +531,24 @@ const Compare = struct {
         const tree = self.tree;
         const a = target(tree, x.id);
         const b = target(tree, y.id);
-        const c = self.class(a);
-        const cb = self.class(b);
+        const strict = x.strict;
+        std.debug.assert(strict == y.strict);
+        const c = self.class(a, strict);
+        const cb = self.class(b, strict);
         if (c != cb) return std.math.order(@backingInt(c), @backingInt(cb));
         return switch (c) {
             .nil => .eq,
             .boolean => std.math.order(@intFromBool(tree.booleanValue(a)), @intFromBool(tree.booleanValue(b))),
-            .integer => Int.order(.of(tree, a), .of(tree, b)),
-            // No NaN here (an identity form); IEEE order, so 0.0 is -0.0 as in `=`.
-            .float => std.math.order(tree.floatValue(a), tree.floatValue(b)),
+            .integer => blk: {
+                const by_value = Int.order(.of(tree, a), .of(tree, b));
+                break :blk if (by_value != .eq or !strict) by_value else std.math.order(@intFromBool(isBigInt(tree, a)), @intFromBool(isBigInt(tree, b)));
+            },
+            // No NaN here (an identity form) unless strict; IEEE order, so
+            // 0.0 is -0.0 as in `=`.
+            .float => if (strict)
+                std.math.order(@as(u64, @bitCast(tree.floatValue(a))), @as(u64, @bitCast(tree.floatValue(b))))
+            else
+                std.math.order(tree.floatValue(a), tree.floatValue(b)),
             .ratio => blk: {
                 const p = tree.ratioValue(a);
                 const q = tree.ratioValue(b);
@@ -497,49 +558,50 @@ const Compare = struct {
             .decimal => blk: {
                 const p: Decimal = .of(tree.bigDecimalValue(a));
                 const q: Decimal = .of(tree.bigDecimalValue(b));
-                break :blk p.order(&q);
+                const by_value = p.order(&q);
+                break :blk if (by_value != .eq or !strict) by_value else std.math.order(p.scale, q.scale);
             },
             .character => std.math.order(tree.characterValue(a), tree.characterValue(b)),
             .string => orderBytes(tree.stringValue(a), tree.stringValue(b)),
             .symbol => Name.order(.of(self.symbol(a), x.ns), .of(self.symbol(b), y.ns)),
             .keyword => Name.order(.of(tree.keywordValue(a), x.ns), .of(tree.keywordValue(b), y.ns)),
             .auto_keyword => orderBytes(tree.keywordValue(a), tree.keywordValue(b)),
-            .seq => self.orderSeqs(.of(tree, a), .of(tree, b)),
-            .set, .map => self.orderUnordered(a, b),
+            .seq => self.orderSeqs(.of(tree, a), .of(tree, b), strict),
+            .set, .map => self.orderUnordered(a, b, strict),
             .auto_map => blk: {
                 const by_spec = orderBytes(tree.symbolName(tree.children(a)[0]), tree.symbolName(tree.children(b)[0]));
-                break :blk if (by_spec != .eq) by_spec else self.orderUnordered(a, b);
+                break :blk if (by_spec != .eq) by_spec else self.orderUnordered(a, b, strict);
             },
             .tagged => blk: {
                 const p = tree.children(a);
                 const q = tree.children(b);
                 const by_tag = orderBytes(tree.symbolName(p[0]), tree.symbolName(q[0]));
-                break :blk if (by_tag != .eq) by_tag else self.order(.{ .id = p[1] }, .{ .id = q[1] });
+                break :blk if (by_tag != .eq) by_tag else self.order(.{ .id = p[1], .strict = true }, .{ .id = q[1], .strict = true });
             },
             .identity => std.math.order(a, b),
         };
     }
 
-    fn orderSeqs(self: *Compare, a: Seq, b: Seq) Order {
+    fn orderSeqs(self: *Compare, a: Seq, b: Seq, strict: bool) Order {
         if (a.len() != b.len()) return std.math.order(a.len(), b.len());
         for (0..a.len()) |i| {
-            const o = self.orderItems(a.item(i), b.item(i));
+            const o = self.orderItems(a.item(i), b.item(i), strict);
             if (o != .eq) return o;
         }
         return .eq;
     }
 
-    fn orderItems(self: *Compare, a: Item, b: Item) Order {
+    fn orderItems(self: *Compare, a: Item, b: Item, strict: bool) Order {
         switch (a) {
             .form => |x| switch (b) {
-                .form => |y| return self.order(.{ .id = x }, .{ .id = y }),
-                .symbol => return self.orderItems(b, a).invert(),
+                .form => |y| return self.order(.{ .id = x, .strict = strict }, .{ .id = y, .strict = strict }),
+                .symbol => return self.orderItems(b, a, strict).invert(),
             },
             .symbol => |name| switch (b) {
                 .symbol => |other| return Name.order(.of(name, null), .of(other, null)),
                 .form => |id| {
                     const n = target(self.tree, id);
-                    const c = self.class(n);
+                    const c = self.class(n, strict);
                     if (c != .symbol) return std.math.order(@backingInt(Class.symbol), @backingInt(c));
                     return Name.order(.of(name, null), .of(self.tree.symbolName(n), null));
                 },
@@ -549,31 +611,49 @@ const Compare = struct {
 
     /// Two sets or two maps: by size, hash, then element by element in
     /// `order` of their keys.
-    fn orderUnordered(self: *Compare, a_id: ast.NodeId, b_id: ast.NodeId) Order {
+    fn orderUnordered(self: *Compare, a_id: ast.NodeId, b_id: ast.NodeId, strict: bool) Order {
         const a: Unordered = .of(self.tree, a_id);
         const b: Unordered = .of(self.tree, b_id);
         if (a.kids.len != b.kids.len) return std.math.order(a.kids.len, b.kids.len);
         if (a.kids.len == 0) return .eq;
-        const ha = self.hash(.{ .id = a_id });
-        const hb = self.hash(.{ .id = b_id });
+        const ha = self.hash(.{ .id = a_id, .strict = strict });
+        const hb = self.hash(.{ .id = b_id, .strict = strict });
         if (ha != hb) return std.math.order(ha, hb);
-        const xs = self.sorted(a) orelse return .eq;
+        const la = self.leader(.{ .id = a_id, .strict = strict });
+        const lb = self.leader(.{ .id = b_id, .strict = strict });
+        if (la == lb) return .eq;
+        const xs = self.sorted(a, strict) orelse return .eq;
         defer self.scratch.free(xs);
-        const ys = self.sorted(b) orelse return .eq;
+        const ys = self.sorted(b, strict) orelse return .eq;
         defer self.scratch.free(ys);
         for (xs, ys) |i, j| {
-            const by_key = self.order(a.key(i), b.key(j));
+            const by_key = self.order(a.key(i, strict), b.key(j, strict));
             if (by_key != .eq) return by_key;
             if (a.stride == 1) continue;
-            const by_value = self.order(.{ .id = a.kids[i + 1] }, .{ .id = b.kids[j + 1] });
+            const by_value = self.order(.{ .id = a.kids[i + 1], .strict = strict }, .{ .id = b.kids[j + 1], .strict = strict });
             if (by_value != .eq) return by_value;
         }
+        // Absent only without memory for it (`oom`).
+        if (self.memo.getPtr(.{ .id = lb, .strict = strict })) |known| known.same = la;
         return .eq;
+    }
+
+    /// The node that stands for all those `l` was found equal to, itself if
+    /// there is none. Halves the way there, so O(log n) amortized.
+    fn leader(self: *Compare, l: Literal) ast.NodeId {
+        var id = l.id;
+        while (self.memo.getPtr(.{ .id = id, .strict = l.strict })) |known| {
+            if (known.same == id) break;
+            const next = self.memo.get(.{ .id = known.same, .strict = l.strict }) orelse return known.same;
+            known.same = next.same;
+            id = next.same;
+        }
+        return id;
     }
 
     /// Positions of the keys of `u` in its children, in `order`; null (and
     /// `oom`) without memory for them. Caller frees.
-    fn sorted(self: *Compare, u: Unordered) ?[]u32 {
+    fn sorted(self: *Compare, u: Unordered, strict: bool) ?[]u32 {
         const at = self.scratch.alloc(u32, u.kids.len / u.stride) catch {
             self.oom = true;
             return null;
@@ -582,12 +662,13 @@ const Compare = struct {
         const Ctx = struct {
             cmp: *Compare,
             u: Unordered,
+            strict: bool,
 
             fn lessThan(c: @This(), i: u32, j: u32) bool {
-                return c.cmp.order(c.u.key(i), c.u.key(j)) == .lt;
+                return c.cmp.order(c.u.key(i, c.strict), c.u.key(j, c.strict)) == .lt;
             }
         };
-        std.sort.pdq(u32, at, Ctx{ .cmp = self, .u = u }, Ctx.lessThan);
+        std.sort.pdq(u32, at, Ctx{ .cmp = self, .u = u, .strict = strict }, Ctx.lessThan);
         return at;
     }
 
@@ -596,38 +677,40 @@ const Compare = struct {
     fn hash(self: *Compare, k: Key) u64 {
         const tree = self.tree;
         const n = target(tree, k.id);
-        const c = self.class(n);
+        const strict = k.strict;
+        const c = self.class(n, strict);
         switch (c) {
             .seq => {
                 const s: Seq = .of(tree, n);
                 var h: u64 = @backingInt(c);
                 for (0..s.len()) |i| h = mix(h, switch (s.item(i)) {
-                    .form => |id| self.hash(.{ .id = id }),
+                    .form => |id| self.hash(.{ .id = id, .strict = strict }),
                     .symbol => |name| hashName(.symbol, .of(name, null)),
                 });
                 return mix(h, s.len());
             },
             .set, .map, .auto_map => {
-                if (self.memo.get(n)) |h| return h;
+                const literal: Literal = .{ .id = n, .strict = strict };
+                if (self.memo.get(literal)) |known| return known.hash;
                 const u: Unordered = .of(tree, n);
                 // A sum: the elements come in any order.
                 var sum: u64 = 0;
                 var i: usize = 0;
                 while (i < u.kids.len) : (i += u.stride) {
-                    const key = self.hash(u.key(i));
-                    sum +%= mix(key, if (u.stride == 1) 0 else self.hash(.{ .id = u.kids[i + 1] }));
+                    const key = self.hash(u.key(i, strict));
+                    sum +%= mix(key, if (u.stride == 1) 0 else self.hash(.{ .id = u.kids[i + 1], .strict = strict }));
                 }
                 const h = mix(@backingInt(c), sum);
-                self.memo.put(self.scratch, n, h) catch {
+                self.memo.put(self.scratch, literal, .{ .hash = h, .same = n }) catch {
                     self.oom = true;
                 };
                 return h;
             },
             .tagged => {
                 const kids = tree.children(n);
-                return mix(self.hashAtom(c, .{ .id = n }), self.hash(.{ .id = kids[1] }));
+                return mix(self.hashAtom(c, .{ .id = n }), self.hash(.{ .id = kids[1], .strict = true }));
             },
-            else => return self.hashAtom(c, .{ .id = n, .ns = k.ns }),
+            else => return self.hashAtom(c, .{ .id = n, .ns = k.ns, .strict = strict }),
         }
     }
 
@@ -640,12 +723,15 @@ const Compare = struct {
         switch (c) {
             .nil => {},
             .boolean => h.update(&.{@intFromBool(tree.booleanValue(n))}),
-            .integer => switch (Int.of(tree, n)) {
-                .small => |v| h.update(std.mem.asBytes(&v)),
-                .big => |text| h.update(text),
+            .integer => {
+                if (k.strict) h.update(&.{@intFromBool(isBigInt(tree, n))});
+                switch (Int.of(tree, n)) {
+                    .small => |v| h.update(std.mem.asBytes(&v)),
+                    .big => |text| h.update(text),
+                }
             },
             .float => {
-                const v: f64 = if (tree.floatValue(n) == 0) 0 else tree.floatValue(n);
+                const v: f64 = if (!k.strict and tree.floatValue(n) == 0) 0 else tree.floatValue(n);
                 h.update(std.mem.asBytes(&v));
             },
             .ratio => {
@@ -655,6 +741,7 @@ const Compare = struct {
             .decimal => {
                 const d: Decimal = .of(tree.bigDecimalValue(n));
                 d.hash(&h);
+                if (k.strict) h.update(std.mem.asBytes(&d.scale));
             },
             .character => h.update(std.mem.asBytes(&@as(u32, tree.characterValue(n)))),
             .string => h.update(tree.stringValue(n)),
@@ -668,6 +755,12 @@ const Compare = struct {
         return h.final();
     }
 };
+
+/// The JVM reads it as a `BigInt` and not a `Long`: it ends in `N` or is too
+/// long for one.
+fn isBigInt(tree: *const ast.Ast, id: ast.NodeId) bool {
+    return tree.node(id).tag == .big_int;
+}
 
 fn hashName(c: Class, name: Name) u64 {
     var h: Wyhash = .init(@backingInt(c));

@@ -370,14 +370,15 @@ test "role: a form that is no metadata, or takes none, is rejected at its end" {
     const a = arena.allocator();
     // `|` in a case is where the read must fail; none, that it must not.
     for ([_][]const u8{
-        "^1 |x ",             "^:m 1 |",             "^^:m 1 |x ",         "^^:m (a)| x ",
-        "^ #_z 1 |x ",        "^^:m {} \"s\"| x ",   "#_ ^^{} \"s\"| x ",  "~#_ ^:m :k |1 ",
-        "'^:m ^:n 1 |x ",     "^'a |x ",             "^' #_z a |x ",       "^:m ' #_z 1 x ",
-        "^^:m ' #_z a |x ",   "^:m @ #_z a x ",      "^:m ## #_z Inf |",   "^## #_z Inf |x ",
-        "'## #_z Foo |x ",    "'## #_z Inf x ",      "^ #?(:clj 1)| x ",   "^ #?(:clj :a) x ",
-        "^:m #?(:clj 1)| x ", "^ #?(:cljs 1) :m x ", "^^:m #?(:clj 1)| x", "^#?(:clj #_a (b))| x ",
-        "^`a x ",             "^:m ` #_z 1 x ",      "^#t 1 x ",           "^:m #t #_z 1 x ",
-        "^#:a{:b 1} x ",      "^^#:a{} #:b{} x ",    "^^:m x y ",          "#_^:m x 1 ",
+        "^1 |x ",              "^:m 1 |",            "^^:m 1 |x ",            "^^:m (a)| x ",
+        "^ #_z 1 |x ",         "^^:m {} \"s\"| x ",  "#_ ^^{} \"s\"| x ",     "~#_ ^:m :k |1 ",
+        "'^:m ^:n 1 |x ",      "^'a |x ",            "^' #_z a |x ",          "^:m ' #_z 1 x ",
+        "^^:m ' #_z a |x ",    "^:m @ #_z a x ",     "^:m ## #_z Inf |",      "^## #_z Inf |x ",
+        "'## #_z Foo |x ",     "'## #_z Inf x ",     "^ #?(:clj 1)| x ",      "^ #?(:clj :a) x ",
+        "^## 'Inf |x ",        "^## ' #_z Inf |x ",  "'## ^:m Inf #_y x ",    "^:m #?(:clj 1)| x ",
+        "^ #?(:cljs 1) :m x ", "^^:m #?(:clj 1)| x", "^#?(:clj #_a (b))| x ", "^`a x ",
+        "^:m ` #_z 1 x ",      "^#t 1 x ",           "^:m #t #_z 1 x ",       "^#:a{:b 1} x ",
+        "^^#:a{} #:b{} x ",    "^^:m x y ",          "#_^:m x 1 ",
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case});
         const at = std.mem.indexOfScalar(u8, case, '|');
@@ -585,6 +586,18 @@ test "a skip ends at a Unicode space, after a name of any length" {
             for ("\u{3000}"[0..2]) |c| try testing.expectEqual(null, try skip.feed(c));
             try testing.expect(try skip.feed("\u{3000}"[2]) != null);
         }
+    }
+}
+
+test "a skip ends an EDN number where the reader does" {
+    for ([_]struct { reader.parser.Dialect, usize }{ .{ .edn, 3 }, .{ .source, 1 } }) |case| {
+        const dialect, const want = case;
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "#_", dialect);
+        defer skip.deinit();
+        const end = for ("1'a [2] ", 1..) |b, i| {
+            if (try skip.feed(b)) |past| break i - past.len;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(want, end);
     }
 }
 

@@ -56,7 +56,7 @@ A *form* is one readable thing in the source; a *node* is its place in the tree 
 - … have a map with an odd number of forms refused with `Map literal must contain an even number of forms` at its `}`, in order not to guess which value is missing. Forms are counted after `#_` and conditionals: `{:a #?(:cljs 1)}` is odd, `{#?@(:clj [1 2])}` is not. (`84a986e`, `868fafc`, JVM table)
 - … have a key or set element that repeats an earlier one refused with `Duplicate key: X` at the repeat, in order that no entry is lost silently. Two are duplicates when their values are equal in Clojure: `1` and `1N`, `1.0M` and `1.00M`, `[1]` and `(1)`, `'x` and `(quote x)`, sets and maps in any order, `:b` and `:a/b` inside `#:a{}`, and a key with metadata and the same without. The check covers every literal: quoted, discarded, in metadata, in a branch that is not active. sedn's checks showed that `{1 :a 1N :b}` and `#{[1] (1)}` were accepted. (`868fafc`, clz#560 → `b49c23c`, JVM table)
 - … never have a literal refused whose keys may differ once evaluated, in order that valid source always loads. Equal to nothing, not even to the same text, are `#()` with parameters, a syntax-quoted form, a regex, `##NaN`, `#=form` and, unless `Options.tagged_data` is set, a tagged literal. `::a` and the keys of `#::{}` are compared as written, because the caller resolves the namespace; `{::a 1 ::a 2}` is a duplicate, `{::a 1 :user/a 2}` is left to the caller. (`b49c23c`, `src/dup_keys.zig`)
-- … read a literal with many or deeply nested keys in O(S log n) comparisons for S nodes and n keys, in order that hostile input cannot make the check quadratic. Up to 32 keys are compared pairwise, more are sorted; the sort needs no allocation up to 128 keys. (`b49c23c`, `src/dup_keys.zig`)
+- … read a literal with many or deeply nested keys in O(S log n) comparisons for S nodes and n keys, in order that hostile input cannot make the check quadratic. Up to 32 keys are compared pairwise, more are sorted; the sort needs no allocation up to 128 keys, and two nested sets or maps found equal once are not compared again. (`b49c23c`, `src/dup_keys.zig`)
 
 ## Attaching metadata
 
@@ -67,7 +67,7 @@ A *form* is one readable thing in the source; a *node* is its place in the tree 
 ## Reading tags, namespaced maps and discards
 
 - … have `#tag form` handed over as a `tagged_literal` node with the tag symbol and the form, in order to apply my own data readers. No tag is built in, `#inst` and `#uuid` included. A tag that is no symbol is `Reader tag must be a symbol`; in `.edn` a tag that does not start with a letter is `No dispatch macro for: X`. (`3de3a2a`, `b49c23c`, JVM table)
-- … treat tagged literals as plain data with `Options.tagged_data = true`, in order to match Clojure with `tagged-literal` as its reader function: `#{#a 1 #a 1}` is then a duplicate, and a tagged literal neither is nor has metadata. (`b49c23c`)
+- … treat tagged literals as plain data with `Options.tagged_data = true`, in order to match Clojure with `tagged-literal` as its reader function: `#{#a 1 #a 1}` is then a duplicate, and a tagged literal neither is nor has metadata. Under a tag numbers are equal only with the same type and scale, so `{#money 1.0M :a #money 1.00M :b}` is read. (`b49c23c`)
 - … have `#:ns{…}`, `#::{…}` and `#::alias{…}` read as a `namespaced_map` node with the prefix as a symbol and the map as written, in order to qualify keys with the embedder's namespaces. The reader does not qualify them and does not know whether an alias exists. Whitespace may stand before `{`. Errors are `Namespaced map must specify a map` and `Namespaced map must specify a valid namespace: X`; `#::` is an error in `.edn`. (`e1510d4`, `b49c23c`, `DEVELOPMENT`, JVM table)
 - … drop exactly one form with `#_`, in order to comment out a form in place. `#_ #_ 1 2 3` is `3`, `[#_ 1]` is `[]`; the dropped form must itself be readable, and `[#_]` or `#_` at the end is an error. (`5d6a803`, `dcef41a`, JVM table)
 - … call `#=form` an error by default (`#= not supported`) or receive it as a `tagged_literal` with the tag `=` by `read_eval = .pass`, in order that reading never runs code unless the caller does it. `#=name` gives the symbol. In `.edn` it is always an error. (`8d20433`)
@@ -160,6 +160,8 @@ These are decided, so a test expects them. The first six are the list in `DEVELO
 - `:clz` is an active feature beside `:clj` and `:default`, so `#?(:clz 1 :clj 2)` is `1` for every embedder (`84a986e`, `src/parser.zig:13`).
 - `#?@` at top level splices into the roots; the JVM refuses it (`68bf0c2`).
 - A list whose head is the symbol `Object.` is read with the head `clz/sentinel`, in both dialects and under a quote, because clz has no Java objects (`251899a`, `src/parser.zig:894`).
+- With `tagged_data`, sets and map keys under a tag are compared as strictly as the rest under it, so `#{#t #{1} #t #{1N}}` is read; the JVM goes back to `=` there and finds a duplicate, though not for `#{#t #{1.0M} #t #{1.00M}}` (`src/dup_keys.zig`).
+- A tag in EDN may start with any character that is not ASCII, as in `#€a 1`; `clojure.edn` fails on most with an exception of its own, `Index 8364 out of bounds for length 256`.
 - Two equal syntax-quoted keys are read, although the JVM refuses them when they hold no `x#` (`src/dup_keys.zig`).
 - Regex patterns are not compiled, so `#"("` is read.
 

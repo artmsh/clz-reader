@@ -202,7 +202,7 @@ test "chunker: prefix and reader-conditional probes" {
         "#inst \"2020-01-01\"", "#:ns{:a 1}",       "#::{:a 1}",
         "#?@(:clj [a b])",      "#_ #?(:cljs x) y", "^:m #?(:cljs x) y",
         "' #?(:cljs x) y",      "#(+ %1 %5)",       "(Object.)",
-        "a ; c\r\n b",
+        "a ; c\r\n b",          "## Inf",           "'## #_ a Inf",
     };
     for (probes) |probe| {
         const src = try std.fmt.allocPrint(a, "(x) (x)\n{s}\n(x) (x)", .{probe});

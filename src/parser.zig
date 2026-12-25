@@ -1042,7 +1042,7 @@ pub const Parser = struct {
         return switch (self.tree.node(dup_keys.target(&self.tree, id)).tag) {
             .symbol, .keyword, .auto_keyword, .string, .map, .namespaced_map => true,
             .vector => self.opts.dialect != .edn,
-            .tagged_literal => !self.opts.tagged_data,
+            .tagged_literal => self.callerReads(dup_keys.target(&self.tree, id)),
             .syntax_quote => true,
             .nil, .boolean, .integer, .float, .character, .ratio, .big_int, .big_decimal, .regex, .list, .set, .quote, .unquote, .unquote_splicing, .deref, .var_quote => false,
             .meta => unreachable, // `target`
@@ -1052,13 +1052,20 @@ pub const Parser = struct {
     /// Whether `id` reads as a value that can have metadata (a symbol or
     /// collection), or as what only the caller knows.
     pub fn takesMeta(self: *const Parser, id: ast.NodeId) bool {
-        return switch (self.tree.node(dup_keys.target(&self.tree, id)).tag) {
+        return switch (self.tree.node(id).tag) {
+            // Checked when its own `^` was.
+            .meta => true,
             .symbol, .list, .vector, .map, .set, .namespaced_map, .quote, .unquote, .unquote_splicing, .deref, .var_quote => true,
-            .tagged_literal => !self.opts.tagged_data,
+            .tagged_literal => self.callerReads(id),
             .syntax_quote => true,
             .nil, .boolean, .integer, .float, .character, .string, .ratio, .big_int, .big_decimal, .regex, .keyword, .auto_keyword => false,
-            .meta => unreachable, // `target`
         };
+    }
+
+    /// Whether only the caller knows what the tagged literal `id` reads as:
+    /// it applies a reader function, or evaluates a `#=form`.
+    fn callerReads(self: *const Parser, id: ast.NodeId) bool {
+        return !self.opts.tagged_data or std.mem.eql(u8, self.tree.symbolName(self.tree.children(id)[0]), "=");
     }
 
     /// `#(f % %2 %&)` as the JVM reader hands it on:
