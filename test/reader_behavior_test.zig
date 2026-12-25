@@ -788,10 +788,27 @@ test "failedAtEnd is false for what no more input repairs, up to the end" {
         try testing.expect(p.failedAtEnd());
         try testing.expectEqual(null, p.diag.?.msg);
     }
-    // At the nesting limit no form can follow.
-    var p = try Parser.init(arena.allocator(), "'''", .{ .max_depth = 3 });
-    try testing.expect(std.meta.isError(p.parseAllAst()));
-    try testing.expect(!p.failedAtEnd());
+    // At the nesting limit no form can follow a prefix, but a closer can
+    // follow a bracket.
+    const limit = reader.parser.MAX_DEPTH;
+    for ([_]struct { []const u8, usize, []const u8, bool }{
+        .{ "'", limit, "", false },      .{ "#_", limit, " ", false },     .{ "^", limit, "", false },
+        .{ "[", limit - 1, "'", false }, .{ "[", limit, "\"a", false },    .{ "'", limit - 1, "", true },
+        .{ "[", limit, "", true },       .{ "[", limit - 1, "'(", false }, .{ "[", limit - 2, "'(", true },
+    }) |c| {
+        const src = try std.mem.concat(arena.allocator(), u8, &.{ try strTimes(arena.allocator(), c[0], c[1]), c[2] });
+        errdefer std.debug.print("{d} of {s}, then {s}\n", .{ c[1], c[0], c[2] });
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expectEqual(c[3], p.failedAtEnd());
+        if (c[3]) try testing.expectEqual(null, p.diag.?.msg) else try testing.expectEqualStrings(reader.parser.TOO_DEEP, p.diag.?.msg.?);
+    }
+}
+
+fn strTimes(a: std.mem.Allocator, s: []const u8, n: usize) ![]const u8 {
+    const out = try a.alloc(u8, s.len * n);
+    for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+    return out;
 }
 
 test "consumedEnd is the end of the last consumed token" {
@@ -1194,10 +1211,49 @@ test "parser syntax: an integer in any radix but ten has up to 128 bits" {
         const tree = try p.parseAllAst();
         try testing.expectEqualStrings(c[1], tree.bigIntValue(tree.roots()[0]));
     }
+    // Around the ends of a long, and the limit itself, in every notation.
+    for (1..37) |n| {
+        // 1 stands for `0x`; octal is `8` with its own prefix as well.
+        const base: u8 = if (n == 1) 16 else @intCast(n);
+        if (base == 10) continue;
+        const prefixes: []const []const u8 = if (n == 1) &.{"0x"} else if (n == 8) &.{ "8r", "0" } else &.{try std.fmt.allocPrint(a, "{d}r", .{n})};
+        for (prefixes) |prefix| {
+            const long: u128 = 1 << 63;
+            for ([_]struct { []const u8, u128, bool }{ .{ "", long - 1, false }, .{ "", long, true }, .{ "-", long, false }, .{ "-", long + 1, true }, .{ "", std.math.maxInt(u128), true } }) |c| {
+                const src = try std.mem.concat(a, u8, &.{ c[0], prefix, try digitsIn(a, c[1], base) });
+                errdefer std.debug.print("{s}\n", .{src});
+                const want = try std.fmt.allocPrint(a, "{s}{d}", .{ c[0], c[1] });
+                var p = try Parser.init(a, src, .{});
+                const tree = try p.parseAllAst();
+                const root = tree.roots()[0];
+                try testing.expectEqual(if (c[2]) ast.NodeTag.big_int else .integer, tree.node(root).tag);
+                try testing.expectEqualStrings(want, if (c[2]) tree.bigIntValue(root) else try std.fmt.allocPrint(a, "{d}", .{tree.integerValue(root)}));
+            }
+            // 2^128: the last digits that are the largest turn to 0, and the one before goes up.
+            const over = try std.mem.concat(a, u8, &.{ "0", try digitsIn(a, std.math.maxInt(u128), base) });
+            var i = over.len - 1;
+            while (try std.fmt.charToDigit(over[i], base) == base - 1) : (i -= 1) over[i] = '0';
+            over[i] = std.fmt.digitToChar(try std.fmt.charToDigit(over[i], base) + 1, .lower);
+            const src = try std.mem.concat(a, u8, &.{ prefix, if (over[0] == '0') over[1..] else over });
+            try expectFailure(src, .{}, reader.parser.INVALID_NUMBER, src);
+        }
+    }
     // The smallest long, and what is one digit past the limit.
     try testing.expectEqual(std.math.minInt(i64), reader.parser.decodeInteger("-2r1" ++ zeros[0..63]).integer);
     for ([_][]const u8{ "2r1" ++ zeros, "36rF5LXX1ZZ5PNORYNQGLHZMSP34", "04" ++ zeros[0..42], "0x1" ++ zeros[0..32], "10r5N" }) |src|
         try expectFailure(src, .{}, reader.parser.INVALID_NUMBER, src);
+}
+
+/// The digits of `n` in `base`.
+fn digitsIn(a: std.mem.Allocator, n: u128, base: u8) ![]u8 {
+    var buf: [128]u8 = undefined;
+    var i = buf.len;
+    var rest = n;
+    while (rest > 0) : (rest /= base) {
+        i -= 1;
+        buf[i] = std.fmt.digitToChar(@intCast(rest % base), .lower);
+    }
+    return a.dupe(u8, buf[i..]);
 }
 
 test "parser syntax: the scale of a decimal fits an int" {
@@ -1457,6 +1513,17 @@ test "parser: #! and #< are errors where they stand, in either dialect" {
         try expectFailure("#!/bin/x\n(a)", opts, reader.parser.NO_DISPATCH, "!");
         try expectFailure("#! x", opts, reader.parser.NO_DISPATCH, "!");
         try expectFailure("#_#!x 1", opts, reader.parser.NO_DISPATCH, "!");
+        // A `#` before a space or a comment has no message.
+        for ([_][]const u8{ "[a # b]", "[a #;c\n b]", "[a #\tb 1x]" }) |src| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var p = try Parser.init(arena.allocator(), src, opts);
+            try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+            const d = p.diag.?;
+            try testing.expectEqual(null, d.msg);
+            try testing.expectEqualStrings("#", d.lexeme);
+            try testing.expectEqual([2]u32{ 1, 4 }, [2]u32{ d.line, d.col });
+        }
     }
     // Other tags of these characters are tags.
     try expectParses("#a<b 1 #a! 2 #>x 3", .{});
@@ -1468,6 +1535,13 @@ test "parser: the namespace of a #:ns{} is checked before its map" {
         try expectFailure(c[0], .{}, NS, c[1]);
     // That there is a map at all comes first.
     try expectFailure("#:n/m 1", .{}, reader.parser.NS_MAP_NO_MAP, "1");
+    for ([_]reader.parser.Dialect{ .source, .edn }) |dialect| {
+        const opts: reader.parser.Options = .{ .dialect = dialect };
+        try expectFailure("#:a [1]", opts, reader.parser.NS_MAP_NO_MAP, "[");
+        try expectFailure("#:a/b{}", opts, NS, "a/b");
+        // No space after the `#:`, in EDN either.
+        try expectFailure("#: a{:b 1}", opts, reader.parser.NS_MAP_NO_MAP, "a");
+    }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     for ([_]struct { []const u8, bool }{ .{ "#:n/m{:a 1", false }, .{ "#:n/m", true }, .{ "#:n{:a 1", true } }) |c| {

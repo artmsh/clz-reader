@@ -136,7 +136,7 @@ fn checkSplit(a: std.mem.Allocator, src: []const u8) !bool {
     var p = try pairs_mod.build(a, t);
     defer p.deinit(a);
     if (!p.balanced or p.has_err) return false;
-    var bp = try Parser.initFromTape(a, a, t, .{});
+    var bp = try Parser.initFromTape(a, a, t, .{ .read_eval = .pass });
     defer bp.deinit();
     var bounds: std.ArrayListUnmanaged(u32) = .empty;
     defer bounds.deinit(a);
@@ -203,6 +203,7 @@ test "chunker: prefix and reader-conditional probes" {
         "#?@(:clj [a b])",      "#_ #?(:cljs x) y", "^:m #?(:cljs x) y",
         "' #?(:cljs x) y",      "#(+ %1 %5)",       "(Object.)",
         "a ; c\r\n b",          "## Inf",           "'## #_ a Inf",
+        "#=x",                  "#=(f)",            "#= #_a #=1",
     };
     for (probes) |probe| {
         const src = try std.fmt.allocPrint(a, "(x) (x)\n{s}\n(x) (x)", .{probe});
