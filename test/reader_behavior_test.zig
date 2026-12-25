@@ -462,6 +462,18 @@ test "lexer: namespaced map literals tokenize as .namespaced_map" {
     try testing.expectEqual(TokenTag.lbrace, alias.next().tag);
 }
 
+test "lexer: #= is a token of its own" {
+    var lx = Lexer.init("#=a #=1 #=(b) #a= #=#=");
+    for ([_]struct { TokenTag, []const u8 }{
+        .{ .tagged_literal, "#=" }, .{ .symbol, "a" }, .{ .tagged_literal, "#=" },  .{ .integer, "1" },         .{ .tagged_literal, "#=" }, .{ .lparen, "(" },
+        .{ .symbol, "b" },          .{ .rparen, ")" }, .{ .tagged_literal, "#a=" }, .{ .tagged_literal, "#=" }, .{ .tagged_literal, "#=" }, .{ .eof, "" },
+    }) |want| {
+        const t = lx.next();
+        try testing.expectEqual(want[0], t.tag);
+        try testing.expectEqualStrings(want[1], t.lexeme);
+    }
+}
+
 test "lexer: explicit hash macros still take priority over tagged literal" {
     // #_ #' ## #? must match before the generic tagged-literal branch.
     var disc = Lexer.init("#_");

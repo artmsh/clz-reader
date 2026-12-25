@@ -318,7 +318,7 @@ test "probe: every depth-0 token inside a chain, in a span the parser can judge 
     try expectProbes("''x ", &.{ .{ 0, 0 }, .{ 1, 1 } });
     // A dispatch prefix alone (`#=x`, `#?` without :allow), then with the
     // token after it (`#:x @`, `#?[`).
-    try expectProbes("'#=x ", &.{ .{ 0, 0 }, .{ 4, 1 } });
+    try expectProbes("'#=x ", &.{ .{ 0, 0 }, .{ 2, 1 } });
     try expectProbes("#:x @", &.{ .{ 3, 0 }, .{ 4, 0 } });
     try expectProbes("^ #?[", &.{ .{ 0, 0 }, .{ 4, 2 } });
     try expectProbes("#a #b x ", &.{ .{ 2, 0 }, .{ 5, 0 } });
@@ -329,6 +329,40 @@ test "probe: every depth-0 token inside a chain, in a span the parser can judge 
     try expectProbes("' #(a 'b #=c) ", &.{ .{ 0, 0 }, .{ 3, 2 } });
     // No probe where a boundary parses the whole input anyway.
     try expectProbes("x (a) :k ", &.{.{ 2, 2 }});
+}
+
+test "#= is a prefix of the form after it" {
+    // A token of its own, final where it stands; its form ends as any form.
+    try expectHits("#=x y ", &.{ 3, 5 });
+    try expectHits("#=(f) y ", &.{ 4, 7 });
+    try expectHits("'#= 1 y ", &.{ 5, 7 });
+    try expectHits("^#=a b ", &.{6});
+    try expectIncremental("[#=(a #=b) #=#=c]");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An error at once where it is not read, and never a form that ends no
+    // sooner than the next one.
+    try testing.expectEqual(2, try rejectedAfter(a, "#=x[7] ", .{}));
+    try testing.expectEqual(3, try rejectedAfter(a, "'#=(f) ", .{}));
+    // What it reads as is the caller's to say, also where tags are data.
+    for ([_]bool{ false, true }) |tagged_data| {
+        const opts: reader.parser.Options = .{ .read_eval = .pass, .tagged_data = tagged_data };
+        for ([_][]const u8{ "^#= #_z 1 x ", "^:m #= #_z 1 y ", "^:m #=(f) y " }) |src| {
+            errdefer std.debug.print("{s}\n", .{src});
+            try testing.expectEqual(null, try rejectedAfter(a, src, opts));
+        }
+    }
+    // A skip ends with that form, and takes no more.
+    for ([_]struct { []const u8, usize }{ .{ "#=x y ", 3 }, .{ "#=(f) y ", 5 }, .{ "#= 1 y ", 4 } }) |c| {
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .source);
+        defer skip.deinit();
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const end = for (c[0], 1..) |b, i| {
+            if (try skip.feed(b)) |past| break i - past.len;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(c[1], end);
+    }
 }
 
 test "probe: #! and #< are known to be errors as soon as the token ends" {

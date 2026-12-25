@@ -425,3 +425,35 @@ test "read-eval: passed on as a tagged node of the form that follows" {
     try testing.expectEqualStrings("java.lang.String", p.tree.symbolName(p.tree.children(items[2])[1]));
     try testing.expectEqual(@as(i64, 9), p.tree.integerValue(items[3]));
 }
+
+test "read-eval: the form after #= is read by the ordinary rules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const opts: reader.parser.Options = .{ .read_eval = .pass };
+    for ([_]struct { []const u8, ast.NodeTag }{
+        .{ "#=1", .integer },  .{ "#=-1.5 ", .float },         .{ "#=:a", .keyword },   .{ "#=::a", .auto_keyword },    .{ "#=nil", .nil },
+        .{ "#='a", .quote },   .{ "#=\"s\"", .string },        .{ "#=#_x y", .symbol }, .{ "#=#t 1", .tagged_literal }, .{ "#=#=a", .tagged_literal },
+        .{ "#=^:a b", .meta }, .{ "#=#?(:clj [1])", .vector }, .{ "#=a.b/c", .symbol },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try Parser.init(arena.allocator(), c[0], opts);
+        const tree = try p.parseAllAst();
+        try testing.expectEqual(1, tree.roots().len);
+        const parts = tree.children(tree.roots()[0]);
+        try testing.expectEqualStrings("=", tree.symbolName(parts[0]));
+        try testing.expectEqual(c[1], tree.node(parts[1]).tag);
+    }
+    for ([_][2][]const u8{ .{ "#=a/", "Invalid token" }, .{ "#=1x", "Invalid number" }, .{ "#(f #=%x)", reader.parser.BAD_FN_ARG } }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try Parser.init(arena.allocator(), c[0], opts);
+        try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+        try testing.expectEqualStrings(c[1], p.diag.?.msg.?);
+    }
+    // The parameters of a `#()` count in it.
+    var p = try Parser.init(arena.allocator(), "#(f #=%2)", opts);
+    const tree = try p.parseAllAst();
+    try testing.expectEqual(2, tree.children(tree.children(tree.roots()[0])[1]).len);
+    var q = try Parser.init(arena.allocator(), "[#=", opts);
+    try testing.expect(std.meta.isError(q.parseAllAst()));
+    try testing.expect(q.failedAtEnd());
+}
