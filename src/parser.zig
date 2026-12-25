@@ -32,8 +32,7 @@ pub const NESTED_FN_LITERAL = "Nested #()s are not allowed";
 pub const BAD_FN_ARG = "arg literal must be %, %& or %integer";
 /// Most bytes of a synthesized parameter name: `rest__4294967295#`.
 pub const FN_ARG_NAME_MAX = "rest__".len + 10 + 1;
-/// `Diagnostic.msg` of a number token with no value (`08`, `37r1`, `3/0`),
-/// the JVM reader's wording.
+/// `Diagnostic.msg` of a number token with no value (`08`, `37r1`).
 pub const INVALID_NUMBER = "Invalid number";
 /// `Diagnostic.msg` of the other atoms with no value, in the JVM reader's
 /// words. The comment names the `Detail` each comes with.
@@ -186,9 +185,9 @@ pub const Diagnostic = struct {
     /// Tape index of the failing token.
     pos: u32 = 0,
 
-    /// `msg` with what completes it, the JVM reader's wording: `Invalid
-    /// number: 1x`, `Unsupported escape character: \q`. Nothing if `msg` is
-    /// null.
+    /// `msg` with what completes it: `Invalid number: 1x`, `Unsupported
+    /// escape character: \q`. The JVM reader's wording but for the messages
+    /// docs/features.md lists. Nothing if `msg` is null.
     pub fn writeMessage(self: Diagnostic, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll(self.msg orelse return);
         switch (self.detail) {
