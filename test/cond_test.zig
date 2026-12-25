@@ -272,6 +272,81 @@ test "reader-cond splice: a branch with metadata splices its elements" {
     }
 }
 
+/// The integers of the vector `src` reads as.
+fn expectInts(src: []const u8, opts: reader.parser.Options, want: []const i64) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    errdefer std.debug.print("{s}\n", .{src});
+    var p = try Parser.init(arena.allocator(), src, opts);
+    const items = p.tree.children(try p.parseFormAst());
+    try testing.expectEqual(want.len, items.len);
+    for (want, items) |n, id| try testing.expectEqual(n, p.tree.integerValue(id));
+}
+
+/// The message `src` fails with, and the source text it is about.
+fn expectError(src: []const u8, msg: ?[]const u8, lexeme: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    errdefer std.debug.print("{s}\n", .{src});
+    var p = try Parser.init(arena.allocator(), src, .{});
+    try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    const d = p.diag.?;
+    if (msg) |text| {
+        var out: std.Io.Writer.Allocating = .init(arena.allocator());
+        try d.writeMessage(&out.writer);
+        try testing.expectEqualStrings(text, out.written());
+    } else try testing.expectEqual(null, d.msg);
+    try testing.expectEqualStrings(lexeme, d.lexeme);
+}
+
+test "reader-cond: #_ and a conditional that yields nothing are skipped inside a conditional" {
+    for ([_][]const u8{
+        "[1 #?(:clj #_a 2)]",     "[1 #?(#_a :clj 2)]",             "[1 #?(:clj #?(:cljs 1) 2)]",
+        "[1 #?(:clj 2 #_a)]",     "[1 #?(:cljs #_a b :clj 2)]",     "[1 #?(:cljs #?(:cljs a) b :clj 2)]",
+        "[1 #?@(:clj #_a [2])]",  "[1 #?(#?(:cljs :a) :clj 2)]",    "[1 #?(:cljs #_a) #?(#_a) 2]",
+        "[1 #?(:clj #_#_a b 2)]", "[1 #?(:clj #?(:clj #?() 2) 3)]", "[1 #?@(#_a :cljs [3] #_a :clj [2] #_a)]",
+    }) |src| try expectInts(src, .{}, &.{ 1, 2 });
+    for ([_][]const u8{ "[1 #?(:clj #_a)]", "[1 #?(:clj #?(:cljs 1))]", "[1 #?(:cljs 1 :clj #_a)]" }) |src|
+        try expectError(src, reader.parser.COND_ODD, ")");
+}
+
+test "reader-cond: after the active branch forms are read, not features and not in pairs" {
+    for ([_][]const u8{
+        "[1 #?(:clj 2 3)]", "[1 #?(:clj 2 3 (4) x)]", "[1 #?(:clj 2 :cljs)]", "[1 #?(:clj 2 :else 3)]", "[1 #?@(:clj [2] 4)]", "[1 #?(:clj #?(:clj 2 3) 4)]",
+    }) |src| try expectInts(src, .{}, &.{ 1, 2 });
+    // A feature that is not active needs no form.
+    try expectInts("[1 #?(:cljs) #?(:cljs 5 :cljr) #?@(:cljs) 2]", .{}, &.{ 1, 2 });
+    // They are checked all the same.
+    try expectError("[#?(:clj 1 2 1x)]", "Invalid number: 1x", "1x");
+    try expectError("[#?(:clj 1 :a/)]", "Invalid token: :a/", ":a/");
+    try expectError("[#?(:clj 1 {:a 1 :a 2})]", "Duplicate key: :a", ":a");
+    try expectError("[#?(:clj 1 ])]", null, "]");
+}
+
+test "reader-cond: a feature is a form, read by the ordinary rules" {
+    try expectInts("[1 #?(::clj 1 :clj 2)]", .{}, &.{ 1, 2 });
+    try expectInts("[1 #?(:a/clj 1 :clj 2)]", .{}, &.{ 1, 2 });
+    try expectInts("[1 #?(#?(:clj :clj) 2)]", .{}, &.{ 1, 2 });
+    try expectInts("[1 #?(#?(:clj :foo) 2)]", .{ .features = &.{"foo"} }, &.{ 1, 2 });
+    for ([_][2][]const u8{
+        .{ "#?(:a/ 1 :clj 2)", "Invalid token: :a/" },                   .{ "#?(: 1 :clj 2)", "Invalid token: :" },
+        .{ "#?(1x 1)", "Invalid number: 1x" },                           .{ "#?([a 1x] 1)", "Invalid number: 1x" },
+        .{ "#?((a) 1)", "Feature should be a keyword: (a)" },            .{ "#?(a 1)", "Feature should be a keyword: a" },
+        .{ "#?(nil 1)", "Feature should be a keyword: nil" },            .{ "#?(:cljs 1 'a 2)", "Feature should be a keyword: 'a" },
+        .{ "#?(^:a :clj 2)", "Metadata can only be applied to IMetas" },
+    }) |c| {
+        const colon = std.mem.lastIndexOf(u8, c[1], ": ");
+        try expectError(c[0], c[1], if (colon) |i| c[1][i + 2 ..] else ":clj");
+    }
+}
+
+test "reader-cond: :else and :none are reserved where a feature is read" {
+    try expectError("#?(:else 1 :clj 2)", "Feature name :else is reserved.", ":else");
+    try expectError("[#?@(:cljs 1 :none [2])]", "Feature name :none is reserved.", ":none");
+    try expectError("#?(:else)", "Feature name :else is reserved.", ":else");
+    try expectInts("[#?(:cljs :else :clj 1) #?(:clj 2 :none 3)]", .{}, &.{ 1, 2 });
+}
+
 test "reader-cond: a caller's feature is active beside the built-in ones" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
