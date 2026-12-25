@@ -26,14 +26,15 @@
 //! `1e` may become `1e5`, and `1xyz` must be rejected as one number token.
 //! An unterminated string or `;` comment resumes where its scan stopped, and
 //! a token left open at the end that only grows (`Grow`) is not re-lexed, so
-//! feeding byte by byte scans each byte O(1) times. A run of non-ASCII bytes
-//! outside a string is one token, so no parse attempt splits a UTF-8
-//! sequence.
+//! feeding byte by byte scans each byte O(1) times. A non-ASCII character
+//! outside a string is part of a name, or whitespace that ends one once its
+//! last byte is there, so no parse attempt splits a UTF-8 sequence.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lexer_mod = @import("lexer.zig");
 const pairs = @import("pairs.zig");
 const parser = @import("parser.zig");
+const ast = @import("ast.zig");
 
 const Lexer = lexer_mod.Lexer;
 const TokenTag = lexer_mod.TokenTag;
@@ -99,9 +100,40 @@ pub const Feed = struct {
     cond: ?u32 = null,
     /// `probe_depth` for the `cond` span.
     cond_depth: u32 = 0,
+    /// What the form the `probe` span ends with must be, and the form the
+    /// `cond` span reads as: the caller asks `Role.fits`. Exact after
+    /// `feedOne`; after a `feed` of several tokens, the last form's.
+    probe_role: Role = .{},
+    cond_role: Role = .{},
     /// `feedOne` stopped at `end` with input left to lex: handle this
     /// result, then call it again with the same input.
     more: bool = false,
+};
+
+/// What the prefixes before a span make of its last form. The parser rejects
+/// a form that is no metadata right after it, and one that takes none, but a
+/// span cut after the `^` does not show it whose form it is (`^^:m 1 x`:
+/// the span ` 1`).
+pub const Role = struct {
+    /// The metadata of a `^`.
+    metadata: bool = false,
+    /// The target of a `^`.
+    target: bool = false,
+    /// The name of a `##`.
+    symbolic: bool = false,
+    /// A tagged literal around the form is the metadata or target of a `^`.
+    tagged: bool = false,
+    /// No form will do: `^'x` has a quoted form for its metadata.
+    never: bool = false,
+
+    /// True iff the parser accepts `form`, read by `p`, in this role. O(1)
+    /// and the metadata chain on `form`.
+    pub fn fits(self: Role, p: *const parser.Parser, form: ast.NodeId) bool {
+        if (self.never or (self.tagged and p.opts.tagged_data)) return false;
+        if (self.metadata and !p.isMetaForm(form)) return false;
+        if (self.target and !p.takesMeta(form)) return false;
+        return !self.symbolic or p.symbolicForm(form) != null;
+    }
 };
 
 /// Bracket status of `input`. O(n) time, O(depth) space.
@@ -132,10 +164,15 @@ pub const FormTracker = struct {
     checked: u32 = 0,
     /// The prefixes left waiting there.
     checked_frames: u32 = 0,
-    /// Start of the probe span of the current `feed` (`Feed.probe`), and
-    /// the prefixes waiting where it starts (`Feed.probe_depth`).
+    /// Start of the probe span of the current `feed` (`Feed.probe`), the
+    /// prefixes waiting where it starts (`Feed.probe_depth`), and what the
+    /// form it ends with is to them (`Feed.probe_role`).
     probe: ?u32 = null,
     probe_frames: u32 = 0,
+    role: Role = .{},
+    /// What the input is read as. It sets where a number ends
+    /// (`parser.numberEnd`) and outlives `reset`.
+    dialect: parser.Dialect = .source,
     /// A depth-0 `#?(` is open or just closed (`Feed.cond`); it starts
     /// here, with `cond_frames` prefixes waiting before it.
     cond_start: u32 = 0,
@@ -233,12 +270,19 @@ pub const FormTracker = struct {
 
     /// What a depth-0 prefix still needs, as `Parser` reads it.
     const Prefix = enum(u8) {
-        /// One form, and the prefix is then a form itself: `'` `` ` `` `~`
-        /// `~@` `@` `#'` `#tag` `#:ns` `#?` `#?@`, and `^` once it has its
-        /// metadata.
+        /// One form, and the prefix is then a form itself, a list of the
+        /// two: `'` `~` `~@` `@` `#'`.
         wrap,
+        /// As `wrap`; the form is what lowering makes of it: `` ` ``.
+        syntax_quote,
+        /// As `wrap`: `#tag`.
+        tag,
+        /// As `wrap`; the form is a float: `##`.
+        symbolic,
         /// `^`: the metadata form, then the target.
         meta,
+        /// `^` with its metadata: the target.
+        target,
         /// `#?`, `#?@`, `#:ns`: as `wrap`, but one parser frame together
         /// with the bracket that must follow.
         fused,
@@ -256,7 +300,18 @@ pub const FormTracker = struct {
         comment: u32,
     };
 
-    const Tok = struct { tag: TokenTag, start: u32, end: u32, active_feature: bool = false };
+    const Tok = struct {
+        tag: TokenTag,
+        start: u32,
+        end: u32,
+        active_feature: bool = false,
+        /// A `##` before its form (`Lexer` tags it `.float`).
+        prefix: bool = false,
+
+        fn of(token: lexer_mod.Token, start: u32, end: u32) Tok {
+            return .{ .tag = token.tag, .start = start, .end = end, .prefix = token.tag == .float and lexer_mod.isSymbolicPrefix(token.lexeme) };
+        }
+    };
 
     pub fn deinit(self: *FormTracker, allocator: Allocator) void {
         self.open.deinit(allocator);
@@ -269,26 +324,24 @@ pub const FormTracker = struct {
     pub fn reset(self: *FormTracker) void {
         self.open.clearRetainingCapacity();
         self.prefixes.clearRetainingCapacity();
-        self.* = .{ .open = self.open, .prefixes = self.prefixes };
+        self.* = .{ .open = self.open, .prefixes = self.prefixes, .dialect = self.dialect };
     }
 
     /// Replays the failed read's final tokens into recovery state. This
     /// preserves which conditional branch yields, including a conditional
     /// already open at the error. O(input); space O(relevant conditionals),
     /// constant for ordinary bracket nesting and prefix chains.
-    pub fn counting(input: []const u8, allocator: Allocator) Allocator.Error!FormTracker {
-        var t: FormTracker = .{ .counts = .{} };
+    pub fn counting(input: []const u8, dialect: parser.Dialect, allocator: Allocator) Allocator.Error!FormTracker {
+        var t: FormTracker = .{ .counts = .{}, .dialect = dialect };
         errdefer t.deinit(allocator);
         var lx = Lexer.init(input);
         while (true) {
             const tok = lx.next();
             if (tok.tag == .eof) break;
-            _ = try t.count(allocator, &t.counts.?, .{
-                .tag = tok.tag,
-                .start = lx.tok_start,
-                .end = lx.pos,
-                .active_feature = tok.tag == .keyword and parser.isActiveFeature(tok.lexeme),
-            });
+            if (tok.tag == .integer or tok.tag == .float) lx.pos = parser.numberEnd(dialect, input, lx.tok_start, lx.pos);
+            var applied: Tok = .of(tok, lx.tok_start, lx.pos);
+            applied.active_feature = tok.tag == .keyword and parser.isActiveFeature(tok.lexeme);
+            _ = try t.count(allocator, &t.counts.?, applied);
         }
         t.form_end = null;
         return t;
@@ -345,13 +398,14 @@ pub const FormTracker = struct {
         const prev = self.fed;
         self.fed = n;
         self.probe = null;
+        self.role = .{};
         self.form_end = null;
         // A `#?(...)` the caller did not resolve counts as a form.
         const carried = self.cond_closed and self.resolveCond(true);
         if (self.bad) |m| return .{ .status = .{ .invalid = m }, .boundary = carried, .end = self.pos };
         // The open token only grew: nothing became final. Keeps a long token
         // fed byte by byte O(1) per byte instead of a re-lex of the token.
-        if (self.tail) |g| if (grows(g, input[prev..])) {
+        if (self.tail) |g| if (grows(g, input, prev)) {
             self.scanned += n - prev;
             return .{ .status = self.status(), .boundary = carried, .end = self.pos };
         };
@@ -396,13 +450,13 @@ pub const FormTracker = struct {
             var lx: Lexer = .{ .source = input, .pos = self.pos, .tok_start = self.pos };
             const token = lx.next();
             const tag = token.tag;
-            var t: Tok = .{ .tag = tag, .start = lx.tok_start, .end = lx.pos, .active_feature = self.counts != null and tag == .keyword and parser.isActiveFeature(token.lexeme) };
-            // A run of non-ASCII bytes outside a string (each its own `.err`
-            // token) is one token here: a parse attempt inside a UTF-8
-            // sequence would split it across two syntax errors.
-            if (tag == .err and input[t.start] >= 0x80) {
-                while (t.end < n and input[t.end] >= 0x80) t.end += 1;
-            }
+            var t: Tok = .of(token, lx.tok_start, lx.pos);
+            const is_number = (tag == .integer or tag == .float) and !t.prefix;
+            const run_on = is_number and blk: {
+                t.end = parser.numberEnd(self.dialect, input, t.start, t.end);
+                break :blk t.end != lx.pos;
+            };
+            t.active_feature = self.counts != null and tag == .keyword and parser.isActiveFeature(token.lexeme);
             self.scanned += t.end - self.pos;
             if (tag == .eof) {
                 if (held) |h| {
@@ -447,11 +501,11 @@ pub const FormTracker = struct {
             }
             if (open_at_end) {
                 self.pos = t.start;
-                self.tail = growClass(tag, input[t.start..]);
+                self.tail = if (run_on) .run_on else growClass(tag, input[t.start..]);
                 break;
             }
             self.pos = t.end;
-            if (tag == .integer or tag == .float) {
+            if (is_number) {
                 held = t;
                 continue;
             }
@@ -463,8 +517,10 @@ pub const FormTracker = struct {
             .end = self.pos,
             .probe = self.probe,
             .probe_depth = self.probe_frames,
+            .probe_role = self.role,
             .cond = if (self.cond_closed) self.cond_start else null,
             .cond_depth = self.cond_frames,
+            .cond_role = if (self.cond_closed) roleOf(self.prefixes.items[0..self.cond_frames], self.cond_frames) else .{},
             .more = more,
         };
     }
@@ -556,7 +612,13 @@ pub const FormTracker = struct {
                 c.depth -= 1;
                 break :blk c.depth == level;
             },
-            .integer, .float, .character, .string, .regex, .symbol, .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false => c.depth == level,
+            .integer, .float, .character, .string, .regex, .symbol, .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false => blk: {
+                if (t.prefix) {
+                    if (c.depth == level) c.forms.prefix(t.tag);
+                    return false;
+                }
+                break :blk c.depth == level;
+            },
             .meta, .hash_discard, .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote, .namespaced_map, .tagged_literal => {
                 if (c.depth == level) c.forms.prefix(t.tag);
                 return false;
@@ -644,6 +706,7 @@ pub const FormTracker = struct {
                 return self.formEnd(t);
             },
             .integer, .float, .character, .string, .regex, .symbol, .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false => {
+                if (t.prefix) return self.wrapPrefix(allocator, t.tag, top_level, inner, alone, before);
                 if (!top_level) {
                     if (last == .inner_meta) self.inner = inner;
                     return false;
@@ -663,7 +726,7 @@ pub const FormTracker = struct {
                     self.inner = inner + @intFromBool(!fused);
                     return self.tooDeep();
                 }
-                try self.prefixes.append(allocator, if (fused) .fused else .wrap);
+                try self.prefixes.append(allocator, if (fused) .fused else .tag);
                 self.probeFrom(alone, before);
                 self.after = switch (t.tag) {
                     .hash_cond => .cond,
@@ -675,22 +738,27 @@ pub const FormTracker = struct {
             },
             // The datum a prefix applies to ends later; EDN rejects these
             // where they stand.
-            .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote, .meta, .hash_discard => {
-                if (!top_level) {
-                    self.inner = inner + 1;
-                    if (t.tag == .meta) self.last = .inner_meta;
-                    return self.tooDeep();
-                }
-                try self.prefixes.append(allocator, switch (t.tag) {
-                    .meta => .meta,
-                    .hash_discard => .discard,
-                    else => .wrap,
-                });
-                self.probeFrom(alone, before);
-                return self.tooDeep();
-            },
+            .quote, .deref, .backtick, .unquote, .splice_unquote, .var_quote, .meta, .hash_discard => return self.wrapPrefix(allocator, t.tag, top_level, inner, alone, before),
             .eof => return false,
         }
+    }
+
+    /// `commitToken` for a prefix whose form is all it still needs.
+    fn wrapPrefix(self: *FormTracker, allocator: Allocator, tag: TokenTag, top_level: bool, inner: u32, alone: u32, before: u32) Allocator.Error!bool {
+        if (!top_level) {
+            self.inner = inner + 1;
+            if (tag == .meta) self.last = .inner_meta;
+            return self.tooDeep();
+        }
+        try self.prefixes.append(allocator, switch (tag) {
+            .meta => .meta,
+            .hash_discard => .discard,
+            .backtick => .syntax_quote,
+            .float => .symbolic,
+            else => .wrap,
+        });
+        self.probeFrom(alone, before);
+        return self.tooDeep();
     }
 
     /// The depth-0 form ending with token `t`: `popPrefixes`, and while
@@ -699,6 +767,7 @@ pub const FormTracker = struct {
     fn formEnd(self: *FormTracker, t: Tok) bool {
         const from = self.checked;
         const frames = self.checked_frames;
+        self.role = roleOf(self.prefixes.items, frames);
         const done = self.popPrefixes(t.end);
         self.checked = t.end;
         self.checked_frames = @intCast(self.prefixes.items.len);
@@ -727,6 +796,44 @@ pub const FormTracker = struct {
         return true;
     }
 
+    /// The role of a form that ends now with `prefixes` waiting. The span the
+    /// form is probed in starts after the first `before` of them; the ones
+    /// in it are part of the form the caller reads. O(prefixes completed).
+    fn roleOf(prefixes: []const Prefix, before: u32) Role {
+        var role: Role = .{};
+        // What the prefixes so far have made of the form.
+        var node: enum { form, list, syntax_quote, tagged, float } = .form;
+        var i = prefixes.len;
+        while (i > 0) {
+            i -= 1;
+            const p = prefixes[i];
+            if (i < before) switch (p) {
+                .wrap => node = .list,
+                .syntax_quote => node = .syntax_quote,
+                .tag => node = .tagged,
+                .symbolic => {
+                    if (node == .form) role.symbolic = true else role.never = true;
+                    node = .float;
+                },
+                .meta, .target => switch (node) {
+                    .form => if (p == .meta) {
+                        role.metadata = true;
+                    } else {
+                        role.target = true;
+                    },
+                    .list => role.never = role.never or p == .meta,
+                    .syntax_quote => {},
+                    .tagged => role.tagged = true,
+                    .float => role.never = true,
+                },
+                // An opener follows these at once: never before the span.
+                .fused, .discard => {},
+            };
+            if (p == .meta or p == .discard) break;
+        }
+        return role;
+    }
+
     /// A form ended at depth 0, at `end`: gives it to the prefixes waiting
     /// for one, innermost first, as `Parser` does (`#_` drops its form and
     /// leaves the prefix around it waiting; `^` takes two). True iff none is
@@ -735,10 +842,10 @@ pub const FormTracker = struct {
     fn popPrefixes(self: *FormTracker, end: u32) bool {
         while (self.prefixes.pop()) |p| switch (p) {
             // Completed: the prefix is itself the form its parent waits for.
-            .wrap, .fused => {},
+            .wrap, .syntax_quote, .tag, .symbolic, .target, .fused => {},
             .meta => {
                 // Its slot was just freed: no allocation.
-                self.prefixes.appendAssumeCapacity(.wrap);
+                self.prefixes.appendAssumeCapacity(.target);
                 return false;
             },
             .discard => {
@@ -754,13 +861,12 @@ pub const FormTracker = struct {
 /// The bytes that extend a token open at the input end, as the lexer scans
 /// it, so a feed of only such bytes needs no re-lex.
 const Grow = enum {
-    /// `Lexer` symbol characters: symbols, keywords, tagged literals,
-    /// `#:ns`, `##Inf`, radix numbers.
+    /// `lexer.SYMBOL_CHAR`: every atom but a number.
     symbol,
-    /// Anything but a `Lexer.isDelimiter` byte: a char literal's body.
-    char_body,
-    /// Non-ASCII bytes outside a string (one `.err` run).
-    high,
+    /// `lexer.NUMBER_CHAR`.
+    number,
+    /// `parser.numberEnd`: an EDN number past a `'` or `%`.
+    run_on,
 };
 
 /// What extends the open token `tok` (it runs to the input end); null when
@@ -770,29 +876,28 @@ fn growClass(tag: TokenTag, tok: []const u8) ?Grow {
     return switch (tag) {
         // A lone `+`/`-` turns into a number before a digit.
         .symbol => if (tok.len == 1 and (tok[0] == '+' or tok[0] == '-')) null else .symbol,
-        .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false, .tagged_literal => .symbol,
-        // `#:` may still take a second `:`.
-        .namespaced_map => if (tok.len == 2) null else .symbol,
-        .character => .char_body,
-        .integer, .float => .symbol,
-        .err => if (tok[0] >= 0x80) .high else null,
-        .string, .regex, .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .quote, .deref, .meta, .hash_set, .hash_fn, .hash_cond, .hash_cond_splice, .hash_discard, .var_quote, .backtick, .unquote, .splice_unquote, .eof => null,
+        .keyword, .auto_keyword, .kw_nil, .kw_true, .kw_false, .tagged_literal, .namespaced_map => .symbol,
+        // Whatever follows a lone `\` belongs to it.
+        .character => if (tok.len == 1) null else .symbol,
+        .integer => .number,
+        // A `#` after `##` is the next token's.
+        .float => if (lexer_mod.isSymbolicPrefix(tok)) null else if (tok[0] == '#') .symbol else .number,
+        .string, .regex, .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .quote, .deref, .meta, .hash_set, .hash_fn, .hash_cond, .hash_cond_splice, .hash_discard, .var_quote, .backtick, .unquote, .splice_unquote, .eof, .err => null,
     };
 }
 
-/// True iff every byte of `new` extends a token of class `g`. O(new.len).
-fn grows(g: Grow, new: []const u8) bool {
-    for (new) |c| {
-        const ok = switch (g) {
-            .symbol => lexer_mod.char_class[c] & lexer_mod.SYMBOL_CHAR != 0,
-            .char_body => switch (c) {
-                ' ', '\t', '\r', '\n', ',', '(', ')', '[', ']', '{', '}' => false,
-                else => true,
-            },
-            .high => c >= 0x80,
-        };
-        if (!ok) return false;
-    }
+/// True iff every byte of `input[prev..]` extends the token of class `g`
+/// that ran to `prev`. A Unicode whitespace character ends it, also one
+/// begun before `prev`: until its last byte its bytes are a name's.
+/// O(input.len - prev).
+fn grows(g: Grow, input: []const u8, prev: u32) bool {
+    const class = switch (g) {
+        .symbol => lexer_mod.SYMBOL_CHAR,
+        .number => lexer_mod.NUMBER_CHAR,
+        .run_on => lexer_mod.SYMBOL_CHAR,
+    };
+    for (input[prev..]) |c| if (lexer_mod.char_class[c] & class == 0 or (g == .run_on and c == '#')) return false;
+    for (prev -| 2..input.len) |i| if (lexer_mod.unicodeSpaceAt(input, i) != 0) return false;
     return true;
 }
 

@@ -1,15 +1,15 @@
 ;; clz reader grammar of record (clz#456).
 ;;
 ;; Scannerless context-free grammar over Unicode codepoints, in the
-;; clz/earley-compile spec shape. In the clz repository,
-;; test/reader_grammar_oracle_test.zig runs it through the Earley engine
-;; (src/zig/reader/earley.zig) and checks it against the hand reader
+;; clz/earley-compile spec shape, of the source dialect. In the clz
+;; repository, test/reader_grammar_oracle_test.zig runs it through the Earley
+;; engine (src/zig/reader/earley.zig) and checks it against the hand reader
 ;; (src/lexer.zig + src/parser.zig here) on every corpus file and fixture.
 ;; This repository's .forgejo/workflows/ci.yml runs that oracle and the
 ;; lowering/stream reader suites against the PR's tree before merge. The
 ;; oracle fixtures live in clz's test/fixtures/reader/.
 ;;
-;; Projection: a rule whose name minus a "/t" or "/c" suffix is an ast.NodeTag
+;; Projection: a rule whose name up to the first "/" is an ast.NodeTag
 ;; becomes an oracle node; tag_symbol and ns_map_spec project to `symbol`;
 ;; discard, reader_cond, reader_cond_splice and fn_literal are projected under
 ;; their own names and normalized by the oracle. All other rules are transparent.
@@ -17,56 +17,82 @@
 ;; Repetition is LEFT-recursive ([[] [:xs :x]]): Earley is linear on left
 ;; recursion, quadratic on right recursion.
 ;;
-;; Separation. A "/t" (tail) form ends in a symbol-ish char and must be
-;; followed by a separator (whitespace, comma, comment), an opening delimiter,
-;; a closer, or end of input. "/c" (closed) forms may be followed by anything.
-;; This is STRICTER than the maximal-munch lexer, which reads `a"s"` as two
-;; forms; such inputs are pinned in test/fixtures/reader/divergent/.
+;; Separation. Two forms may touch where the second one's first character ends
+;; the first one's token, as in the JVM's readers: `a"s"`, `1#_2`, `\a;c`. The
+;; suffix of a rule says what a form starts and ends with.
+;;   Starts: d  a macro character that ends any token: " ; @ ^ ` ~ ( [ { \
+;;           h  one that ends only a number: # ' %
+;;           a  any other: a symbol, keyword or number
+;;   Ends:   c  closed: whatever starts next is a form of its own
+;;           t  a token (symbol, keyword, character): only d may touch it
+;;           n  a number: d and h may
+;; A separator (whitespace, comma, comment) or a closer may follow all three.
 ;;
 ;; Not encoded (checked by the hand parser after reading, pinned in
-;; test/fixtures/reader/semantic/): map and #? pairing, radix 2..36, numeric
-;; overflow of hex/ratio parts, #?@ winner must be a list or vector, a `#()`
-;; inside a `#()` and its `%` symbols, the two halves of a surrogate pair
-;; in a string (`"\uD83D\uDE00"`; one alone is no string).
+;; test/fixtures/reader/semantic/): map and #? pairing, duplicate keys, radix
+;; 2..36 and its digits, numeric overflow of hex/ratio parts, #?@ winner must
+;; be a list or vector, a `#()` inside a `#()` and its `%` symbols, the two
+;; halves of a surrogate pair in a string (`"\uD83D\uDE00"`; one alone is no
+;; string), which forms can be metadata or have it, `nil`, `true` and `false`
+;; as a tag or the namespace of a `#:ns{}`, U+0085 in a namespace. The hand
+;; parser also takes metadata and reader conditionals between `##` and its name.
 {:start :file
  :rules
- {;; ---- file and form sequences ----
-  :file [[:seq] [:seq/o :comment-eof] [:seq/t :comment-eof]]
-  :seq [[:seq/o] [:seq/t]]
-  ;; seq/o: may be followed directly by any item. seq/t: ends in a tail item.
-  :seq/o [[]
-          [:seq/o :sep] [:seq/t :sep]
-          [:seq/o :form/d] [:seq/t :form/d]
-          [:seq/o :form/c]
-          [:seq/o :discard/c]]
-  :seq/t [[:seq/o :form/t] [:seq/o :discard/t]]
+ {;; ---- file and form sequences; the suffix is the end of the last form ----
+  :file [[:seq] [:seq :comment-eof]]
+  :seq [[:seq/c] [:seq/t] [:seq/n]]
+  :seq/cn [[:seq/c] [:seq/n]]
+  :seq/c [[] [:seq :sep]
+          [:seq :form/dc] [:seq/cn :form/hc] [:seq/cn :discard/c]]
+  :seq/t [[:seq :form/dt] [:seq/cn :form/ht] [:seq/c :form/at] [:seq/cn :discard/t]]
+  :seq/n [[:seq :form/dn] [:seq/cn :form/hn] [:seq/c :form/an] [:seq/cn :discard/n]]
 
   ;; ---- gap between a prefix and its form: separators and discards ----
-  :gap/o [[] [:gap+/o]]
-  :gap+/o [[:gap/o :sep] [:gap/t :sep] [:gap/o :discard/c]]
-  :gap/t [[:gap/o :discard/t]]
+  :gap [[:gap/c] [:gap/t] [:gap/n]]
+  :gap/cn [[:gap/c] [:gap/n]]
+  :gap/c [[] [:gap+/c]]
+  :gap/t [[:gap/cn :discard/t]]
+  :gap/n [[:gap/cn :discard/n]]
+  :gap+ [[:gap+/c] [:gap/t] [:gap/n]]
+  :gap+/cn [[:gap+/c] [:gap/n]]
+  :gap+/c [[:gap :sep] [:gap/cn :discard/c]]
   :seps [[] [:seps :sep]]
 
-  ;; ---- what follows a prefix; /t or /c is the tail class of the result ----
-  :after/t [[:gap/o :form/t]]
-  :after/c [[:gap/o :form/c] [:gap/o :form/d] [:gap/t :form/d]]
+  ;; ---- what follows a prefix; the suffix is the end of the result ----
+  :after/c [[:gap :form/dc] [:gap/cn :form/hc]]
+  :after/t [[:gap :form/dt] [:gap/cn :form/ht] [:gap/c :form/at]]
+  :after/n [[:gap :form/dn] [:gap/cn :form/hn] [:gap/c :form/an]]
   ;; after "~": a deref needs a gap first, else "~@" is unquote-splicing
-  :after-nd/t [[:form-nd/t] [:gap+/o :form/t]]
-  :after-nd/c [[:form-nd/c] [:form/d] [:gap+/o :form/c] [:gap+/o :form/d] [:gap/t :form/d]]
-  ;; after a tail prefix (#tag, ^:kw): a separator or an opening delimiter first
-  :after-t/t [[:sep :gap/o :form/t]]
-  :after-t/c [[:form/d] [:sep :gap/o :form/c] [:sep :gap/o :form/d] [:sep :gap/t :form/d]]
+  :after-nd/c [[:form-nd/dc] [:form/hc] [:gap+ :form/dc] [:gap+/cn :form/hc]]
+  :after-nd/t [[:form-nd/dt] [:form/ht] [:form/at]
+               [:gap+ :form/dt] [:gap+/cn :form/ht] [:gap+/c :form/at]]
+  :after-nd/n [[:form-nd/dn] [:form/hn] [:form/an]
+               [:gap+ :form/dn] [:gap+/cn :form/hn] [:gap+/c :form/an]]
+  ;; after a token (#tag, ^:kw)
+  :after-t/c [[:form/dc] [:sep :gap :form/dc] [:sep :gap/cn :form/hc]]
+  :after-t/t [[:form/dt] [:sep :gap :form/dt] [:sep :gap/cn :form/ht] [:sep :gap/c :form/at]]
+  :after-t/n [[:form/dn] [:sep :gap :form/dn] [:sep :gap/cn :form/hn] [:sep :gap/c :form/an]]
+  ;; after a number (^#tag 1)
+  :after-n/c [[:form/dc] [:form/hc] [:gap+ :form/dc] [:gap+/cn :form/hc]]
+  :after-n/t [[:form/dt] [:form/ht] [:gap+ :form/dt] [:gap+/cn :form/ht] [:gap+/c :form/at]]
+  :after-n/n [[:form/dn] [:form/hn] [:gap+ :form/dn] [:gap+/cn :form/hn] [:gap+/c :form/an]]
 
-  ;; ---- form classes ----
-  :form/d [[:list] [:vector] [:map]]
-  :form/c [[:form-nd/c] [:deref/c]]
-  :form/t [[:form-nd/t] [:deref/t]]
-  :form-nd/c [[:string] [:regex] [:set] [:fn_literal] [:reader_cond] [:reader_cond_splice]
-              [:namespaced_map] [:quote/c] [:syntax_quote/c] [:unquote/c]
-              [:unquote_splicing/c] [:var_quote/c] [:meta/c] [:tagged_literal/c]]
-  :form-nd/t [[:symbol] [:keyword] [:auto_keyword] [:number] [:character]
-              [:quote/t] [:syntax_quote/t] [:unquote/t] [:unquote_splicing/t]
-              [:var_quote/t] [:meta/t] [:tagged_literal/t]]
+  ;; ---- form classes: start, then end ----
+  :form/dc [[:form-nd/dc] [:deref/c]]
+  :form/dt [[:form-nd/dt] [:deref/t]]
+  :form/dn [[:form-nd/dn] [:deref/n]]
+  :form-nd/dc [[:list] [:vector] [:map] [:string]
+               [:syntax_quote/c] [:unquote/c] [:unquote_splicing/c] [:meta/dc]]
+  :form-nd/dt [[:character]
+               [:syntax_quote/t] [:unquote/t] [:unquote_splicing/t] [:meta/dt]]
+  :form-nd/dn [[:syntax_quote/n] [:unquote/n] [:unquote_splicing/n] [:meta/dn]]
+  :form/hc [[:set] [:regex] [:fn_literal] [:reader_cond] [:reader_cond_splice]
+            [:namespaced_map] [:quote/c] [:var_quote/c] [:tagged_literal/c] [:meta/hc]]
+  :form/ht [[:symbol/h] [:float/t]
+            [:quote/t] [:var_quote/t] [:tagged_literal/t] [:meta/ht]]
+  :form/hn [[:quote/n] [:var_quote/n] [:tagged_literal/n] [:meta/hn]]
+  :form/at [[:symbol/a] [:keyword] [:auto_keyword]]
+  :form/an [[:number]]
 
   ;; ---- collections ----
   :list [["(" :seq ")"]]
@@ -77,63 +103,90 @@
   :reader_cond [["#?" :seps "(" :seq ")"]]
   :reader_cond_splice [["#?@" :seps "(" :seq ")"]]
   :namespaced_map [[:ns_map_spec :seps :map]]
-  :ns_map_spec [["#:" :sym-chars] ["#::" :sym-chars]]
+  :ns_map_spec [["#:" :map-ns] ["#::"] ["#::" :map-ns]]
 
   ;; ---- prefix forms ----
-  :discard/t [["#_" :after/t]]
   :discard/c [["#_" :after/c]]
-  :quote/t [["'" :after/t]]
+  :discard/t [["#_" :after/t]]
+  :discard/n [["#_" :after/n]]
   :quote/c [["'" :after/c]]
-  :syntax_quote/t [["`" :after/t]]
+  :quote/t [["'" :after/t]]
+  :quote/n [["'" :after/n]]
   :syntax_quote/c [["`" :after/c]]
-  :unquote/t [["~" :after-nd/t]]
+  :syntax_quote/t [["`" :after/t]]
+  :syntax_quote/n [["`" :after/n]]
   :unquote/c [["~" :after-nd/c]]
-  :unquote_splicing/t [["~@" :after/t]]
+  :unquote/t [["~" :after-nd/t]]
+  :unquote/n [["~" :after-nd/n]]
   :unquote_splicing/c [["~@" :after/c]]
-  :deref/t [["@" :after/t]]
+  :unquote_splicing/t [["~@" :after/t]]
+  :unquote_splicing/n [["~@" :after/n]]
   :deref/c [["@" :after/c]]
-  :var_quote/t [["#'" :after/t]]
+  :deref/t [["@" :after/t]]
+  :deref/n [["@" :after/n]]
   :var_quote/c [["#'" :after/c]]
-  :tagged_literal/t [[:tag_symbol :after-t/t]]
+  :var_quote/t [["#'" :after/t]]
+  :var_quote/n [["#'" :after/n]]
   :tagged_literal/c [[:tag_symbol :after-t/c]]
-  :tag_symbol [["#" :tag-start :sym-chars]]
-  ;; ^meta target: the head's tail class decides how the target may follow
-  :meta-head/c [["^" :after/c]]
-  :meta-head/t [["^" :after/t]]
-  :meta/t [[:meta-head/c :after/t] [:meta-head/t :after-t/t]]
-  :meta/c [[:meta-head/c :after/c] [:meta-head/t :after-t/c]]
+  :tagged_literal/t [[:tag_symbol :after-t/t]]
+  :tagged_literal/n [[:tag_symbol :after-t/n]]
+  ;; ^meta target, or the older #^meta target: how the metadata ends decides
+  ;; how the target may follow
+  :meta/dc [["^" :meta-rest/c]]
+  :meta/dt [["^" :meta-rest/t]]
+  :meta/dn [["^" :meta-rest/n]]
+  :meta/hc [["#^" :meta-rest/c]]
+  :meta/ht [["#^" :meta-rest/t]]
+  :meta/hn [["#^" :meta-rest/n]]
+  :meta-rest/c [[:after/c :after/c] [:after/t :after-t/c] [:after/n :after-n/c]]
+  :meta-rest/t [[:after/c :after/t] [:after/t :after-t/t] [:after/n :after-n/t]]
+  :meta-rest/n [[:after/c :after/n] [:after/t :after-t/n] [:after/n :after-n/n]]
 
-  ;; ---- symbols and keywords (ASCII, as lexer.zig isSymbolStart/isSymbolChar;
-  ;; the slashes as parser.zig isValidToken, the JVM's LispReader.matchSymbol) ----
+  ;; ---- symbols and keywords (the characters as lexer.zig char_class; the
+  ;; slashes and colons as parser.zig isValidToken, the JVM's
+  ;; LispReader.matchSymbol) ----
   ;; nil/true/false are symbols here; the oracle projects them by lexeme.
-  ;; A symbol is `/`, a head with no slash, or a head and anything, then
-  ;; `/name`, `//` or `/N` (an array class, N in 1..9). A name starts with no
-  ;; digit and has no slash. A sign before a digit starts a number.
-  :symbol [["/"] [:sym-head]
-           [:sym-ns "/" :sym-name]
-           [:sym-ns "//"]
-           [:sym-ns "/" :nonzero]]
-  ;; After its colons a keyword is text with no slash, or text (not none),
-  ;; then `/name` or `//`; `:/` is one too, `::/` is not.
-  :keyword [[":/"] [":" :sym-c :sym-ncs]
-            [":" :sym-char :sym-chars "/" :sym-name]
-            [":" :sym-char :sym-chars "//"]]
-  :auto_keyword [["::" :sym-c :sym-ncs]
-                 ["::" :sym-char :sym-chars "/" :sym-name]
-                 ["::" :sym-char :sym-chars "//"]]
-  :sym-head [[:sym-start :sym-ncs] [:sign] [:sign :sym-nd :sym-ncs]]
-  ;; What stands before the last slash: a head that may hold slashes.
-  :sym-ns [[:sym-start :sym-chars] [:sign] [:sign :sym-nd :sym-chars]
-           [:sign "/" :sym-chars]]
-  :sym-name [[:sym-nd :sym-ncs]]
-  :sym-chars [[] [:sym-chars :sym-char]]
-  :sym-char [[:sym-c] ["/"]]
-  ;; No slash: any such character, and the ones that are no digit.
-  :sym-ncs [[] [:sym-ncs :sym-c]]
-  :sym-c [[:sym-nd] [:digit]]
-  :sym-nd [[:sym-start] [:sign] [[:in "#'"]]]
-  :sym-start [[[:range \a \z]] [[:range \A \Z]] [[:in "_*!?.=<>&%$"]]]
-  :tag-start [[[:range \a \z]] [[:range \A \Z]] [[:in "*/!.=<>&%$"]] [:sign]]
+  ;; A symbol is `/`, a name, or a namespace (any text, slashes and all) and
+  ;; `/name`, `//` or `/N` (an array class, N in 1..9). A name has no slash
+  ;; and starts with no digit. Neither a name nor a namespace ends in a colon,
+  ;; and no two colons touch, but for the `::` of a keyword and in what
+  ;; stands before an array class's `/N`. A sign before a digit starts a number.
+  :symbol/a [["/"] [:plain :tail] [:sign] [:sign :sign-tail]]
+  :symbol/h [["%" :tail]]
+  ;; `#_`, `#?` and `#=` are dispatches of their own.
+  :tag_symbol [["#/"] ["#" :tag-char :tail] ["#%" :tail]
+               ["#" :sign] ["#" :sign :sign-tail]]
+  :map-ns [[:plain :rest] ["%" :rest] [:sign] [:sign :name]]
+  :keyword [[":/"] [":" :kw-text]]
+  :auto_keyword [["::" :kw-text]]
+  :kw-text [[:ch :rest]
+            [:ch :ns-rest "/" :name] [:ch :ns-rest "//"]
+            ["/" :ns-rest "/" :name] ["/" :ns-rest "//"]]
+  ;; What follows the first character of a symbol, and a sign.
+  :tail [[:rest]
+         [:ns-rest "/" :name] [:ns-rest "//"] [:any-rest "/" :nonzero]]
+  :sign-tail [[:name]
+              ["/" :name] ["//"] ["/" :nonzero]
+              [:ns-nd "/" :name] [:ns-nd "//"] [:any-nd "/" :nonzero]]
+  ;; "/c" ends in a colon: a character other than a colon must follow.
+  ;; rest: no slash. ns-rest: any. -nd and name: not empty, first no digit.
+  :rest [[] [:rest :ch] [:rest/c :ch]]
+  :rest/c [[:rest ":"]]
+  :name [[:nd] [:name :ch] [:name/c :ch]]
+  :name/c [[":"] [:name ":"]]
+  :ns-rest [[] [:ns-rest :ch] [:ns-rest "/"] [:ns-rest/c :ch] [:ns-rest/c "/"]]
+  :ns-rest/c [[:ns-rest ":"]]
+  :ns-nd [[:nd] ["/"] [:ns-nd :ch] [:ns-nd "/"] [:ns-nd/c :ch] [:ns-nd/c "/"]]
+  :ns-nd/c [[":"] [:ns-nd ":"]]
+  :any-rest [[] [:any-rest :ch] [:any-rest [:in "/:"]]]
+  :any-nd [[:nd] [[:in "/:"]] [:any-nd :ch] [:any-nd [:in "/:"]]]
+  ;; ch: any character of a symbol but the slash and the colon; nd: no digit
+  ;; either; plain: one a symbol may start with (as `%` and a sign may).
+  :ch [[:nd] [:digit]]
+  :nd [[:plain] [:sign] [[:in "#'%"]]]
+  :plain [[:tag-char] [[:in "_?="]]]
+  ;; All that is no whitespace, no macro character and none of the above.
+  :tag-char [[[:not-in "\t\n\u000b\f\r\u001c\u001d\u001e\u001f ,\"();@[\\]^`{}~\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u30000123456789#'%+-/:_?="]]]
   :sign [["+"] ["-"]]
 
   ;; ---- numbers (as lexer.zig readNumber + parser.zig parse{Integer,Float}Ast) ----
@@ -144,7 +197,7 @@
   :integer [[:sign? :dec]
             [:sign? "0" :oct+]
             [:sign? "0" :x :hex+]
-            [:sign? :radix :r :sym-char :sym-chars]]
+            [:sign? :radix :r :alnum+]]
   :big_int [[:sign? :dec "N"] [:sign? "0" :oct+ "N"] [:sign? "0" :x :hex+ "N"]]
   :dec [["0"] [:nonzero :digits*]]
   :radix [[:nonzero] [:nonzero :digit]]
@@ -154,8 +207,10 @@
   :ratio [[:sign? :digits "/" :digits]]
   :float [[:sign? :digits "." :digits*]
           [:sign? :digits "." :digits* :exp]
-          [:sign? :digits :exp]
-          ["##Inf"] ["##-Inf"] ["##NaN"]]
+          [:sign? :digits :exp]]
+  ;; The name may stand apart from the `##`; it is a symbol, so it ends as one.
+  :float/t [["##" :symbolic] ["##" :gap+/c :symbolic]]
+  :symbolic [["Inf"] ["-Inf"] ["NaN"]]
   :big_decimal [[:sign? :digits "M"] [:sign? :digits "." :digits* "M"]
                 [:sign? :digits :exp "M"] [:sign? :digits "." :digits* :exp "M"]]
   :exp [[:e :sign? :digits]]
@@ -163,6 +218,8 @@
   :digits [[:digit] [:digits :digit]]
   :digits* [[] [:digits]]
   :digit [[[:range \0 \9]]]
+  :alnum+ [[:alnum] [:alnum+ :alnum]]
+  :alnum [[:digit] [[:range \a \z]] [[:range \A \Z]]]
   :hex+ [[:hex] [:hex+ :hex]]
   :hex [[:digit] [[:range \a \f]] [[:range \A \F]]]
   :e [["e"] ["E"]]
@@ -170,9 +227,11 @@
   :r [["r"] ["R"]]
 
   ;; ---- characters (parser.zig characterOf) ----
-  ;; `\uXXXX` is no surrogate half (D800..DFFF); octal is `\o0`..`\o377`.
+  ;; Any one character up to U+FFFF (the JVM's char), a macro or whitespace
+  ;; included, or a name. `\uXXXX` is no surrogate half (D800..DFFF); octal is
+  ;; `\o0`..`\o377`.
   :character [["\\" :char-name]]
-  :char-name [[[:range 0 127]]
+  :char-name [[[:range 0 0xFFFF]]
               ["newline"] ["space"] ["tab"] ["return"] ["backspace"] ["formfeed"]
               ["u" :hex-not-d :hex :hex :hex] ["u" :hex-d :oct :hex :hex]
               ["o" :oct] ["o" :oct :oct] ["o" [:range \0 \3] :oct :oct]]
@@ -198,8 +257,12 @@
   :any [[[:range 0 0x10FFFF]]]
 
   ;; ---- separators ----
+  ;; Whitespace is the JVM's Character.isWhitespace, which has no no-break
+  ;; space (U+00A0, U+2007, U+202F), and the comma.
   :sep [[:ws-char] [:comment]]
-  :ws-char [[\space] [\tab] [\return] [\newline] [\,]]
+  :ws-char [[[:in " ,"]] [[:range 9 13]] [[:range 28 31]]
+            [[:in "\u1680\u205f\u3000"]]
+            [[:range 0x2000 0x2006]] [[:range 0x2008 0x200A]] [[:range 0x2028 0x2029]]]
   :comment [[";" :comment-body \newline]]
   :comment-eof [[";" :comment-body]]
   :comment-body [[] [:comment-body [:not-in "\n"]]]}}

@@ -179,6 +179,12 @@ pub const Tape = struct {
         return self.source[start + lexemePrefixLen(self.tags[i], self.source, start, end) .. end];
     }
 
+    /// Whether token `i` is a `##` before its form: tagged `.float` as a
+    /// whole `##Inf` is, but a prefix.
+    pub fn isSymbolicPrefix(self: Tape, i: u32) bool {
+        return self.tags[i] == .float and lexer_mod.isSymbolicPrefix(self.source[self.starts[i]..self.ends[i]]);
+    }
+
     /// Full AST span of token `i`. Calls must be in non-decreasing `i` order
     /// per cursor (see `LineCursor`).
     pub fn span(self: Tape, i: u32, cur: *LineCursor) ast.Span {

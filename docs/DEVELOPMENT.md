@@ -24,7 +24,30 @@ and set keys on the tree) and `parinfer` (closers inferred from indentation).
 
 `grammar.edn` is the grammar of record, an executable scannerless CFG. The Earley engine that
 runs it lives in clz, so the oracle that holds this parser to the grammar is clz's
-`zig build oracle-reader`.
+`zig build oracle-reader`. Forms are classed there by how they start and end, which is what says
+where two may touch (`a"s"`, `1#_2`); its header lists what no context-free grammar encodes and
+the parser checks after reading.
+
+A stream read parses a form in spans as its tokens arrive. The parser's rules that look at a whole
+form (is it metadata, can it have any, is it a `##` name) need the prefixes before the span, so
+`form_tracker` hands them over as a `Role`; set `FormTracker.dialect` to the parser's, because an
+EDN number goes on past `'` and `%`.
+
+## Differences from the JVM
+
+`test/jvm/expected.txt` holds what Clojure's two readers make of each case in
+`test/jvm/generate.clj`, and `test/jvm_reader_test.zig` checks this reader against it. After adding a
+case, regenerate the table with Clojure 1.12 on the class path (the command is at the top of
+`generate.clj`) and review the diff. What this reader does otherwise on purpose:
+
+- `'` starts no symbol in EDN: `'a` is an error, where `clojure.edn` reads a symbol named `'a`.
+- `#!` comments, `#<`, record literals (`#user.Point[1 2]`), whitespace or a comment between `#` and
+  its tag, and a comment between `#?` or `#:ns` and its bracket are not read.
+- A comment ends at a line feed, not at a carriage return alone.
+- `::alias/x` and `#::alias{}` keep the alias: whether it exists is the caller's to say.
+- `#{##NaN ##NaN}` is read, because NaN equals nothing; the JVM finds a duplicate key, since both
+  are one boxed object there.
+- An integer in a radix (`36rZZ…`) past 64 bits and a hexadecimal one past 128 bits are errors.
 
 ## Threads
 

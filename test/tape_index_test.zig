@@ -307,7 +307,7 @@ test "index: keyword prefilter false positives" {
 }
 
 test "index: NUL and non-ASCII" {
-    const CASES = [_][]const u8{ "a\x00b", corpus_lib.strTimes("\x00", 70), "\"\x00\"", "é", "aé b", "(:kλ)", corpus_lib.strTimes("a", 63) ++ "é" ++ "b" };
+    const CASES = [_][]const u8{ "a\x00b", corpus_lib.strTimes("\x00", 70), "\"\x00\"", "é", "aé b", "(:kλ)", "a\u{3000}b", "\u{2003}\u{2003}(", "\\\u{3000}a", "\\a\u{2028}", "nil\u{3000}", "1\u{3000}2", corpus_lib.strTimes("a", 63) ++ "é" ++ "b" };
     inline for (CLASSIFIERS) |C| {
         for (CASES) |src| try check(C, testing.allocator, src);
     }
@@ -325,7 +325,7 @@ test "index: survives every allocation failure point" {
     try alloc_lib.checkAllAllocationFailures(buildAndFree, .{corpus_lib.strTimes("()", 100) ++ corpus_lib.strTimes("\n", 100) ++ "-1 x"});
 }
 
-/// Per-byte definition of every plane (spec §1); 0x00 is in no class.
+/// Per-byte definition of every plane (spec §1).
 fn expectPlanes(p: ti.Planes, lane: u6, c: u8) !void {
     const b = struct {
         fn at(m: u64, l: u6) bool {
@@ -340,7 +340,7 @@ fn expectPlanes(p: ti.Planes, lane: u6, c: u8) !void {
     try testing.expectEqual(c == '#', b(p.hash, lane));
     try testing.expectEqual(c == '+' or c == '-', b(p.plus_minus, lane));
     try testing.expectEqual(c == '@', b(p.at, lane));
-    try testing.expectEqual(std.mem.indexOfScalar(u8, " \t\r\n,", c) != null, b(p.ws, lane));
+    try testing.expectEqual(reader.lexer.char_class[c] & reader.lexer.WHITESPACE != 0, b(p.ws, lane));
     try testing.expectEqual(c == '"', b(p.quote, lane));
     try testing.expectEqual(c == '\\', b(p.bslash, lane));
     try testing.expectEqual(c == ';', b(p.semi, lane));
@@ -356,16 +356,19 @@ test "index: classifier planes match per-byte class definitions" {
             for (0..64) |lane_i| {
                 if (!runs(C)) continue;
                 const lane: u6 = @intCast(lane_i);
-                var block: [64]u8 = @splat(0);
+                // `"` is in one class of its own.
+                var block: [64]u8 = @splat('"');
                 block[lane] = c;
                 const p = C.classify(&block);
                 expectPlanes(p, lane, c) catch |e| {
                     std.debug.print("{s}: byte 0x{x} lane {d}\n", .{ @typeName(C), c, lane });
                     return e;
                 };
-                // Only `lane` may be set: 0x00 is in no class.
+                // The other lanes hold their `"` and nothing else.
+                const others = ~(@as(u64, 1) << lane);
                 inline for (@typeInfo(ti.Planes).@"struct".field_names) |name| {
-                    try testing.expectEqual(@as(u64, 0), @field(p, name) & ~(@as(u64, 1) << lane));
+                    const want: u64 = if (comptime std.mem.eql(u8, name, "quote")) others else 0;
+                    try testing.expectEqual(want, @field(p, name) & others);
                 }
             }
         }
@@ -450,7 +453,7 @@ test "index: inlined hard kinds never reach the scalar lexer (clz#469)" {
     const ONE = [_][]const u8{ "#'a/b", "#'x", "#_x" };
     // Numbers tagged on the index: no hard zone while inside one block.
     const MASK = [_][]const u8{ "-1", "+12", "1.5", "-1.5", "12.", "-0.25" };
-    const LEXED = [_][]const u8{ "1/2", "0x1F", "2r101", "1N", "1.5M", "1e5", "-2.5e-3", "1.2.3", "1.e5", "#inst \"x\"", "#:a{}", "''a", ":::a" };
+    const LEXED = [_][]const u8{ "1/2", "0x1F", "2r101", "1N", "1.5M", "1e5", "-2.5e-3", "1.2.3", "1.e5", "#inst \"x\"", "#:a{}", "''a", "1#_2", "1'a" };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var buf: [128]u8 = undefined;
@@ -483,7 +486,7 @@ test "index: inlined hard kinds never reach the scalar lexer (clz#469)" {
                 }
             }
             // Inside a block, numbers, `##` and regexes are not even hard zones.
-            try testing.expectEqual(ti.Out.Diag{ .hard_zones = 0, .lexer_fallbacks = 0 }, try fallbacks(C, arena.allocator(), "(f -1 +2 3.5 -4.25 6. 0 12 ##Inf ##-Inf #\"a\\\"b\" x)"));
+            try testing.expectEqual(ti.Out.Diag{ .hard_zones = 0, .lexer_fallbacks = 0 }, try fallbacks(C, arena.allocator(), "(f -1 +2 3.5 -4.25 6. 0 12 ##Inf ##-Inf #\"a\\\"b\" x a:b ::k:l é)"));
         }
     }
 }

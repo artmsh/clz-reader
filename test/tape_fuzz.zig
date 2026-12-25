@@ -20,19 +20,27 @@ const WorkPool = reader.work_pool.WorkPool;
 const TokenTag = reader.lexer.TokenTag;
 
 const DENSE = "\"\\;#:'@^~`()[]{} \n\t\r,abcdefghijklmnopqrstuvwxyzeNMrRXE0123456789.-+/_?!*&%$=<>|" ++
-    [_]u8{ 0x00, 0x01, 0x7F, 0x80, 0xBF, 0xC3, 0xE2, 0xF0 };
-/// Whole multibyte sequences (and a truncated one) inserted as units.
-const UTF8 = [_][]const u8{ "\u{e9}", "\u{20ac}", "\u{1f600}", "\u{430}", "\xe2\x82" };
+    [_]u8{ 0x00, 0x01, 0x0B, 0x1C, 0x1F, 0x7F, 0x80, 0x9A, 0xBF, 0xC3, 0xE1, 0xE2, 0xE3, 0xF0 };
+/// Whole multibyte sequences (and truncated ones) inserted as units: names,
+/// then whitespace and its near misses (U+2007 is a no-break space).
+const UTF8 = [_][]const u8{
+    "\u{e9}",   "\u{20ac}", "\u{1f600}", "\u{430}",  "\xe2\x82",
+    "\u{1680}", "\u{2003}", "\u{2029}",  "\u{205f}", "\u{3000}",
+    "\u{2007}", "\u{200b}", "\u{3001}",  "\xe2\x80", "\xe3",
+};
 /// Tokens placed at block edges: every `plus1`/`patch` kind, every class
 /// byte's token, and near misses.
 const TOKENS = [_][]const u8{
-    "~@x",    "~@",       "~x",     "@x",   "^m",    "`x",     "'a",   "''a",   "'-1",   "::k",
-    ":::k",   ":k",       "::",     "1.5",  "-1.5",  "+1.5",   "-1",   "+1",    "1.",    "-1.",
-    "12",     "1.5.",     "1.x",    "1/2",  "0x1F",  "1e5",    "1N",   "nil",   "true",  "false",
-    "nil?",   "truex",    "fal",    "ni",   "n",     "\\a",    "\\\"", "\\",    "\\nil", "\"s\"",
-    "\"\\\"", "\"\\\\\"", "\"",     ";c\n", ";",     "#\"r\"", "#\"",  "##Inf", "#(",    "#{",
-    "#_x",    "#'a",      "#?(",    "#?@(", "#inst", "#:ns{",  "#",    "a#",    "-",     "+",
-    "a:b",    "x'y",      "\u{e9}", ",",    "a.b",   "-a",
+    "~@x",       "~@",         "~x",         "@x",         "^m",         "`x",          "'a",          "''a",         "'-1",       "::k",
+    ":::k",      ":k",         "::",         "1.5",        "-1.5",       "+1.5",        "-1",          "+1",          "1.",        "-1.",
+    "12",        "1.5.",       "1.x",        "1/2",        "0x1F",       "1e5",         "1N",          "nil",         "true",      "false",
+    "nil?",      "truex",      "fal",        "ni",         "n",          "\\a",         "\\\"",        "\\",          "\\nil",     "\"s\"",
+    "\"\\\"",    "\"\\\\\"",   "\"",         ";c\n",       ";",          "#\"r\"",      "#\"",         "##Inf",       "#(",        "#{",
+    "#_x",       "#'a",        "#?(",        "#?@(",       "#inst",      "#:ns{",       "#",           "a#",          "-",         "+",
+    "a:b",       "x'y",        "\u{e9}",     ",",          "a.b",        "-a",          ":a:b",        "a::b",        "#^m",       "##",
+    "###_x",     "##:a",       "1#_2",       "1'a",        "1%",         "1:a",         "-1#",         "\\~@x",       "\\#\"s\"",  "\\;c",
+    "\\'a",      "\\@a",       "\u{3000}",   "a\u{3000}b", "\\\u{3000}", "\\a\u{3000}", "nil\u{2003}", "nil\u{2007}", "#\u{2003}", "##\u{2003}",
+    "1\u{2003}", "-\u{2003}1", "'\u{2003}'", ":\u{2003}",
 };
 const BOUNDARY_LENS = [_]usize{ 63, 64, 65, 127, 128, 129, 191, 192, 193 };
 const SMALL: pt.Tuning = .{ .min_bytes = 0, .min_range = 64, .ranges = 0xFFFF, .prefer_paren = false };

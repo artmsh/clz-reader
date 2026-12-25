@@ -1,0 +1,348 @@
+{test:jvm 1}	{test:jvm 1}	{test:jvm 1}
+[test:jvm 1]	[test:jvm 1]	[test:jvm 1]
+[:http://x.y/z 1 2]	[:http://x.y/z 1 2]	[:http://x.y/z 1 2]
+:a:b	:a:b	:a:b
+a:b:c	a:b:c	a:b:c
+a/:b	a/:b	a/:b
+:a/:b	:a/:b	:a/:b
+:a|b	:a|b	:a|b
+|a	|a	|a
+a|	a|	a|
+a/b/c	a/b/c	a/b/c
+a//b	a//b	a//b
+a//	a//	a//
+:a//	:a//	:a//
+true:a	true:a	true:a
+nil?	nil?	nil?
++:a	+:a	+:a
+-:a	-:a	-:a
++a	+a	+a
++	+	+
+-/a	-/a	-/a
++//	+//	+//
+://a	://a	://a
+:///	:///	:///
+:1	:1	:1
+:1a/b	:1a/b	:1a/b
+a%	a%	a%
+a'	a'	a'
+a#	a#	a#
+a'b#c%d	a'b#c%d	a'b#c%d
+'a'	(quote a')	'a'
+*	*	*
+/	/	/
+:/	:/	:/
+x/1	x/1	ERR
+x/9	x/9	ERR
+a:	ERR	ERR
+:a:	ERR	ERR
+a::b	ERR	ERR
+:::a	ERR	ERR
+a:/b	ERR	ERR
+:a:/b	ERR	ERR
+nil:	ERR	ERR
+:	ERR	ERR
+a/	ERR	ERR
+/a	ERR	ERR
+//	ERR	ERR
+:a/	ERR	ERR
+:/a	ERR	ERR
+://	ERR	ERR
+a/1b	ERR	ERR
+x/0	ERR	ERR
+x/10	ERR	ERR
+:a/1	ERR	ERR
+a/b:	ERR	ERR
+a/:	ERR	ERR
+::a	:user/a	ERR
+::a:b	:user/a:b	ERR
+::	ERR	ERR
+::a:	ERR	ERR
+{:caf<U+E9> 1}	{:caf<U+E9> 1}	{:caf<U+E9> 1}
+[:caf<U+E9> :caf<U+E9>s]	[:caf<U+E9> :caf<U+E9>s]	[:caf<U+E9> :caf<U+E9>s]
+<U+3B1><U+3B2>	<U+3B1><U+3B2>	<U+3B1><U+3B2>
+<U+1D11E>	<U+1D11E>	<U+1D11E>
+a<U+1D11E>/b	a<U+1D11E>/b	a<U+1D11E>/b
+<U+1F600> 1	<U+1F600> 1	<U+1F600> 1
+a<U+0>b	a<U+0>b	a<U+0>b
+<U+1>	<U+1>	<U+1>
+a<U+7F>	a<U+7F>	a<U+7F>
+a<U+85>b	a<U+85>b	a<U+85>b
+a<U+A0>b	a<U+A0>b	a<U+A0>b
+a<U+2007>b	a<U+2007>b	a<U+2007>b
+a<U+202F>b	a<U+202F>b	a<U+202F>b
+a<U+200B>b	a<U+200B>b	a<U+200B>b
+<U+FEFF>a	<U+FEFF>a	<U+FEFF>a
+a<U+B>b	a b	a b
+a<U+C>b	a b	a b
+a<U+1C>b	a b	a b
+a<U+1F>b	a b	a b
+a<U+1680>b	a b	a b
+a<U+2000>b	a b	a b
+a<U+2006>b	a b	a b
+a<U+2008>b	a b	a b
+a<U+200A>b	a b	a b
+a<U+2028>b	a b	a b
+a<U+2029>b	a b	a b
+a<U+205F>b	a b	a b
+a<U+3000>b	a b	a b
+[1<U+3000>2]	[1 2]	[1 2]
+<U+3000>		
+<U+3000><U+3000>a<U+3000>	a	a
+:a<U+2003>	:a	:a
+nil<U+2003>true	nil true	nil true
+a"s"	a "s"	a "s"
+a(b)	a (b)	a (b)
+a[b]	a [b]	a [b]
+a{b 1}	a {b 1}	a {b 1}
+a\b	a c62	a c62
+a^:k b	a b	a b
+a;c<U+A>b	a b	a b
+"s"a	"s" a	"s" a
+(a)b	(a) b	(a) b
+[a]#{b}	[a] #{b}	[a] #{b}
+a#{b 1}	a# {b 1}	a# {b 1}
+:a"s"	:a "s"	:a "s"
+a@b	a (clojure.core/deref b)	ERR
+a~b	a (clojure.core/unquote b)	ERR
+a~@b	a (clojure.core/unquote-splicing b)	ERR
+\<U+E9>	ce9	ce9
+[\<U+E9> \<U+3B1>]	[ce9 c3b1]	[ce9 c3b1]
+\<U+1D11E>	ERR	ERR
+\<U+3000>	c3000	c3000
+\<U+3000>a	ERR	ERR
+\<U+FFFF>	cffff	cffff
+[\a;c<U+A>]	[c61]	[c61]
+\a"s"	c61 "s"	c61 "s"
+\a\b	c61 c62	c61 c62
+\a^:k []	c61 []	c61 []
+\a(b)	c61 (b)	c61 (b)
+\;	c3b	c3b
+\"	c22	c22
+\(	c28	c28
+[\(]	[c28]	[c28]
+\\	c5c	c5c
+\a#	ERR	ERR
+\a'	ERR	ERR
+\a%	ERR	ERR
+\ab	ERR	ERR
+\<U+E9>a	ERR	ERR
+\newline;c	ca	ca
+\space\tab	c20 c9	c20 c9
+\o141	c61	c61
+\o400	ERR	ERR
+\o	c6f	c6f
+\u	c75	c75
+\a@b	c61 (clojure.core/deref b)	ERR
+\a~b	c61 (clojure.core/unquote b)	ERR
+\@	c40	c40
+\#	c23	c23
+\'	c27	c27
+[1#_2]	[1]	[1]
+1.5#_2	f3ff8000000000000	f3ff8000000000000
+-1#_2	-1	-1
+1"s"	1 "s"	1 "s"
+1\a	1 c61	1 c61
+1(a)	1 (a)	1 (a)
+1[a]	1 [a]	1 [a]
+1;c	1	1
+1#{2}	1 #{2}	1 #{2}
+1^:k []	1 []	1 []
+1N#_2	1	1
+1/2#_3	1/2	1/2
+1'a	1 (quote a)	ERR
+1%	1 %	ERR
+1.5'a	f3ff8000000000000 (quote a)	ERR
+[1' ]	ERR	ERR
+1:a	ERR	ERR
+1<U+E9>	ERR	ERR
+1a	ERR	ERR
++1a	ERR	ERR
+1/a	ERR	ERR
+1+	ERR	ERR
+1..	ERR	ERR
+1<U+3000>2	1 2	1 2
++1	1	1
+-1	-1	-1
+0x1F	31	31
+36rZ	35	35
+017	15	15
+08	ERR	ERR
+1e5	f40f86a0000000000	f40f86a0000000000
+1M	1e0M	1e0M
+1.5M	15e-1M	15e-1M
+-0N	0	0
++9223372036854775808	9223372036854775808	9223372036854775808
+##Inf	f7ff0000000000000	f7ff0000000000000
+##-Inf	ffff0000000000000	ffff0000000000000
+##NaN	NaN	NaN
+## Inf	f7ff0000000000000	f7ff0000000000000
+##;c<U+A>Inf	f7ff0000000000000	f7ff0000000000000
+###_x Inf	f7ff0000000000000	f7ff0000000000000
+##  ,-Inf	ffff0000000000000	ffff0000000000000
+## ^:a Inf	f7ff0000000000000	f7ff0000000000000
+[## Inf ##Inf]	[f7ff0000000000000 f7ff0000000000000]	[f7ff0000000000000 f7ff0000000000000]
+#_## Inf 1	1	1
+'## Inf	(quote f7ff0000000000000)	'## Inf
+##[1]	ERR	ERR
+## 1	ERR	ERR
+##1	ERR	ERR
+##foo	ERR	ERR
+## foo	ERR	ERR
+##:a	ERR	ERR
+##	ERR	ERR
+[##]	ERR	ERR
+##Inf#	ERR	ERR
+##{3000}Inf	ERR	ERR
+#^:a []	[]	[]
+#^{:a 1} b	b	b
+^:a []	[]	[]
+^a b	b	b
+^"a" b	b	b
+^{:a 1} []	[]	[]
+^#:a{:b 1} []	[]	[]
+^:a ^:b []	[]	[]
+^^:a :b []	ERR	ERR
+[1#^:a []]	[1 []]	[1 []]
+^:a 'b	(quote b)	'b
+^:a ()	()	()
+^:a #{}	#{}	#{}
+^:a {}	{}	{}
+^[a] b	b	ERR
+^1 []	ERR	ERR
+^(a) b	ERR	ERR
+^nil b	ERR	ERR
+^#{a} b	ERR	ERR
+^\a b	ERR	ERR
+^:a 1	ERR	ERR
+^:a :b	ERR	ERR
+^:a "s"	ERR	ERR
+^:a nil	ERR	ERR
+^:a \b	ERR	ERR
+^:a 1.5	ERR	ERR
+^:a #"r"	ERR	ERR
+^:a	ERR	ERR
+^	ERR	ERR
+#a 1	#a 1	#a 1
+#<U+E9> 1	#<U+E9> 1	#<U+E9> 1
+#a/b 1	#a/b 1	#a/b 1
+#a:b 1	#a:b 1	#a:b 1
+#a:/b 1	ERR	ERR
+#a: 1	ERR	ERR
+#a::b 1	ERR	ERR
+#a#b 1	#a#b 1	#a#b 1
+#nil 1	ERR	ERR
+#true 1	ERR	ERR
+#a#_x 1	#a#_x 1	#a#_x 1
+#a "s"	#a "s"	#a "s"
+#a"s"	#a "s"	#a "s"
+#a{:b 1}	#a {:b 1}	#a {:b 1}
+#1 2	ERR	ERR
+#a	ERR	ERR
+#:a{:b 1}	{:a/b 1}	{:a/b 1}
+#:a {:b 1}	{:a/b 1}	{:a/b 1}
+#:a:b{:c 1}	{:a:b/c 1}	{:a:b/c 1}
+#:a{:_/b 1 :c/d 2 e 3}	{:b 1 :c/d 2 a/e 3}	{:b 1 :c/d 2 a/e 3}
+#:a{}	{}	{}
+#::{:a 1}	{:user/a 1}	ERR
+#:a/b{:c 1}	ERR	ERR
+#:a:{:b 1}	ERR	ERR
+#:{:b 1}	ERR	ERR
+#:1{:b 1}	ERR	ERR
+#:'a{:b 1}	ERR	{:'a/b 1}
+#:nil{:b 1}	ERR	ERR
+#:a[1 2]	ERR	ERR
+#:a{:b}	ERR	ERR
+{1 :a 1N :b}	ERR	ERR
+#{1 1}	ERR	ERR
+#{1 0x1}	ERR	ERR
+#{0 -0}	ERR	ERR
+#{0N -0N}	ERR	ERR
+#{1/2 2/4}	ERR	ERR
+#{4/2 2}	ERR	ERR
+#{9223372036854775808 9223372036854775808N}	ERR	ERR
+#{9223372036854775808 +9223372036854775808}	ERR	ERR
+#{1M 1.0M}	ERR	ERR
+#{100M 1e2M}	ERR	ERR
+#{0M -0.0M}	ERR	ERR
+#{0.1M 1e-1M}	ERR	ERR
+#{1.0 1.00}	ERR	ERR
+#{0.0 -0.0}	ERR	ERR
+#{\a \o141}	ERR	ERR
+#{"a" "\141"}	ERR	ERR
+#{a a}	ERR	ERR
+#{:a :a}	ERR	ERR
+#{nil nil}	ERR	ERR
+#{true true}	ERR	ERR
+{:a 1 :a 2}	ERR	ERR
+{:a 1 :b 2 :a 3}	ERR	ERR
+#{[1] (1)}	ERR	ERR
+#{[] ()}	ERR	ERR
+#{(1 2) [1N 2]}	ERR	ERR
+#{[[1]] ((1))}	ERR	ERR
+#{#{1 2} #{2 1}}	ERR	ERR
+#{{:a 1 :b 2} {:b 2 :a 1}}	ERR	ERR
+#{{[1] 1} {(1) 1N}}	ERR	ERR
+#{#{#{1 2} 3} #{3 #{2 1}}}	ERR	ERR
+#{^:a [] []}	ERR	ERR
+#{^:a b b}	ERR	ERR
+#{#a 1 #a 1}	ERR	ERR
+{#a 1 1 #a 1 2}	ERR	ERR
+#{#a [1] #a (1)}	ERR	ERR
+#:a{:b 1 :a/b 2}	ERR	ERR
+#:a{b 1 a/b 2}	ERR	ERR
+#:a{:_/b 1 :_/b 2}	ERR	ERR
+#{#:a{:b 1} {:a/b 1}}	ERR	ERR
+#{#:a{:_/b 1} {:b 1}}	ERR	ERR
+#{#:a{} {}}	ERR	ERR
+#{#:a{:b 1} #:a{:b 1}}	ERR	ERR
+#{#:a{b 1} {a/b 1}}	ERR	ERR
+#{'x (quote x)}	ERR	#{'x (quote x)}
+#{'x [quote x]}	ERR	#{'x [quote x]}
+#{'x 'x}	ERR	ERR
+#{@x (clojure.core/deref x)}	ERR	ERR
+#{#'x (var x)}	ERR	ERR
+#{~x (clojure.core/unquote x)}	ERR	ERR
+#{~@x (clojure.core/unquote-splicing x)}	ERR	ERR
+#{#() #()}	ERR	ERR
+#{#(a) (fn* [] (a))}	ERR	ERR
+#(#{% %1})	ERR	ERR
+#{1 1.0}	#{1 f3ff0000000000000}	#{1 f3ff0000000000000}
+#{1 1M}	#{1 1e0M}	#{1 1e0M}
+#{1.0 1.0M}	#{1e0M f3ff0000000000000}	#{1e0M f3ff0000000000000}
+#{1/2 0.5}	#{1/2 f3fe0000000000000}	#{1/2 f3fe0000000000000}
+#{1M 1.1M}	#{11e-1M 1e0M}	#{11e-1M 1e0M}
+#{10M 1M}	#{1e0M 1e1M}	#{1e0M 1e1M}
+#{-1M 1M}	#{-1e0M 1e0M}	#{-1e0M 1e0M}
+#{9223372036854775807 9223372036854775808}	#{9223372036854775807 9223372036854775808}	#{9223372036854775807 9223372036854775808}
+#{a :a}	#{:a a}	#{:a a}
+#{"a" a}	#{"a" a}	#{"a" a}
+#{"a" \a}	#{"a" c61}	#{"a" c61}
+#{nil false}	#{false nil}	#{false nil}
+#{:a :a/a}	#{:a :a/a}	#{:a :a/a}
+#{[] {}}	#{[] {}}	#{[] {}}
+#{#{} {}}	#{#{} {}}	#{#{} {}}
+#{#{} []}	#{#{} []}	#{#{} []}
+#{#{1 2} [1 2]}	#{#{1 2} [1 2]}	#{#{1 2} [1 2]}
+#{[1 2] [2 1]}	#{[1 2] [2 1]}	#{[1 2] [2 1]}
+#{{1 2} {2 1}}	#{{1 2} {2 1}}	#{{1 2} {2 1}}
+#{#{1} #{2}}	#{#{1} #{2}}	#{#{1} #{2}}
+#{{:a 1} {:a 2}}	#{{:a 1} {:a 2}}	#{{:a 1} {:a 2}}
+#{#{1 2} #{1 3}}	#{#{1 2} #{1 3}}	#{#{1 2} #{1 3}}
+#{#a 1 #b 1}	#{#a 1 #b 1}	#{#a 1 #b 1}
+#{#a 1 #a 2}	#{#a 1 #a 2}	#{#a 1 #a 2}
+#{#a 1 1}	#{#a 1 1}	#{#a 1 1}
+#:a{:b 1 :_/b 2}	{:a/b 1 :b 2}	{:a/b 1 :b 2}
+#:a{:b/c 1 :a.b/c 2}	{:a.b/c 2 :b/c 1}	{:a.b/c 2 :b/c 1}
+#:a{:b 1 b 2}	{:a/b 1 a/b 2}	{:a/b 1 a/b 2}
+#{#:a{:b 1} #:b{:b 1}}	#{{:a/b 1} {:b/b 1}}	#{{:a/b 1} {:b/b 1}}
+#{#:a{:b 1} {:b 1}}	#{{:a/b 1} {:b 1}}	#{{:a/b 1} {:b 1}}
+#:a{:_/b/c 1 :b/c 2}	{:b/c 1 :b/c 2}	{:b/c 1 :b/c 2}
+#{'x x}	#{(quote x) x}	#{'x x}
+#{'x 'y}	#{(quote x) (quote y)}	#{'x 'y}
+#{'x #'x}	#{(quote x) (var x)}	ERR
+#{#(% 1) #(% 1)}	#{(fn* [p1#] (p1# 1)) (fn* [p1#] (p1# 1))}	ERR
+#{#"r" #"r"}	#{rer rer}	ERR
+#(#{% %2})	(fn* [p1# p2#] (#{p1# p2#}))	ERR
+#(f #_x)	(fn* [] (f))	ERR
+#(#_x)	(fn* [] ())	ERR

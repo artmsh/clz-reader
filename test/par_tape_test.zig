@@ -241,7 +241,7 @@ test "par_tape: seeded random sources, a split at every newline" {
     const pool = try WorkPool.create(testing.allocator, 3);
     defer pool.destroy(testing.allocator);
     // Newline-heavy, with `(` after newlines so `\n(` splits happen too.
-    const alphabet = "\"\\;#:'@^~`()[]{} \n\n\n\n(\n(\t\r,abcnilrue0123456789.-+/_?!*&%$=<>|";
+    const alphabet = "\"\\;#:'@^~`()[]{} \n\n\n\n(\n(\t\r,abcnilrue0123456789.-+/_?!*&%$=<>|\x0b\x1c\xe3\x80\x80\xc3";
     var prng = std.Random.DefaultPrng.init(0x478);
     const rng = prng.random();
     var t: Tally = .{};

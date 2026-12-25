@@ -4,6 +4,7 @@ const std = @import("std");
 const test_files = [_][]const u8{
     "test/cond_test.zig",
     "test/reader_behavior_test.zig",
+    "test/jvm_reader_test.zig",
     "test/tape_test.zig",
     "test/tape_index_test.zig",
     "test/tape_alloc_test.zig",

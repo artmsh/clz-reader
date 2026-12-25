@@ -127,7 +127,7 @@ test "tape alloc: tokens open at EOF and the empty source" {
 test "tape alloc: seeded random sources" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const alphabet = "\"\\;#:'@^~`()[]{} \n\n\t\r,abcnilrue0123456789.-+/_?!*&%$=<>|";
+    const alphabet = "\"\\;#:'@^~`()[]{} \n\n\t\r,abcnilrue0123456789.-+/_?!*&%$=<>|\x0b\x1c\xe3\x80\x80\xc3";
     var prng = std.Random.DefaultPrng.init(0x567);
     const rng = prng.random();
     for (0..400) |_| {

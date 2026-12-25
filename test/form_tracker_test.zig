@@ -225,7 +225,7 @@ test "agrees with Tape + PairTable (corpus and seeded random)" {
     _ = try corpus_lib.walkCorpusWith(a, corpus_lib.SRC, {}, pairsCorpusCb);
     var prng = std.Random.DefaultPrng.init(0x480);
     const r = prng.random();
-    const alpha = "()[]{}\"\\;#?_@'~^`:e+-1a \n,x\xcf";
+    const alpha = "()[]{}\"\\;#?_@'~^`:e+-1a \n,x\xcf\xe3\x80\x80";
     var buf: [32]u8 = undefined;
     for (0..20_000) |_| {
         const len = r.uintLessThan(usize, buf.len);
@@ -287,7 +287,11 @@ test "boundary: prefixes wait for their form" {
     try expectHits("#?(:clj 1) ", &.{10});
     try expectHits("'#?(:cljs a) x ", &.{ 12, 14 });
     // A depth-0 `.err` token is a candidate whatever waits for a form.
-    try expectHits("^ \x80 ", &.{3});
+    try expectHits("^ # ", &.{3});
+    // `##` alone waits for its form, as `'` does.
+    try expectHits("## Inf ", &.{6});
+    try expectHits("'###_x Inf ", &.{10});
+    try expectHits("#_## Inf x ", &.{ 8, 10 });
 }
 
 /// `{index, Feed.probe}` for every feed that reports a probe span.
@@ -325,6 +329,98 @@ test "probe: every depth-0 token inside a chain, in a span the parser can judge 
     try expectProbes("' #(a 'b #=c) ", &.{ .{ 0, 0 }, .{ 3, 2 } });
     // No probe where a boundary parses the whole input anyway.
     try expectProbes("x (a) :k ", &.{.{ 2, 2 }});
+}
+
+/// How much of `src`, fed a byte at a time, a reader has seen when it knows
+/// that the parser rejects it: a boundary's parse, a probe or a `#?(...)`
+/// fails, or the form it reads does not fit (`Role`). Null if none does.
+fn rejectedAfter(a: std.mem.Allocator, src: []const u8, opts: reader.parser.Options) !?usize {
+    var t: ft.FormTracker = .{ .dialect = opts.dialect };
+    defer t.deinit(a);
+    for (1..src.len + 1) |i| {
+        while (true) {
+            const fed = try t.feedOne(a, src[0..i]);
+            var spans = [_]?struct { u32, ft.Role }{ null, null, null };
+            if (fed.boundary) spans[0] = .{ 0, .{} };
+            if (fed.probe) |from| spans[1] = .{ from, fed.probe_role };
+            if (fed.cond) |from| spans[2] = .{ from, fed.cond_role };
+            for (spans) |maybe| {
+                const from, const role = maybe orelse continue;
+                var p = try reader.parser.Parser.init(a, src[from..fed.end], opts);
+                while (p.current.tag != .eof) {
+                    const form = p.parseFormAstOpt() catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.UnexpectedToken, error.UnterminatedCollection => {
+                            if (p.tape.tags[p.diag.?.pos] == .eof) break;
+                            return i;
+                        },
+                    };
+                    if (form) |id| if (p.current.tag == .eof and !role.fits(&p, id)) return i;
+                }
+            }
+            if (!fed.more) break;
+        }
+    }
+    return null;
+}
+
+test "role: a form that is no metadata, or takes none, is rejected at its end" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `|` in a case is where the read must fail; none, that it must not.
+    for ([_][]const u8{
+        "^1 |x ",             "^:m 1 |",             "^^:m 1 |x ",         "^^:m (a)| x ",
+        "^ #_z 1 |x ",        "^^:m {} \"s\"| x ",   "#_ ^^{} \"s\"| x ",  "~#_ ^:m :k |1 ",
+        "'^:m ^:n 1 |x ",     "^'a |x ",             "^' #_z a |x ",       "^:m ' #_z 1 x ",
+        "^^:m ' #_z a |x ",   "^:m @ #_z a x ",      "^:m ## #_z Inf |",   "^## #_z Inf |x ",
+        "'## #_z Foo |x ",    "'## #_z Inf x ",      "^ #?(:clj 1)| x ",   "^ #?(:clj :a) x ",
+        "^:m #?(:clj 1)| x ", "^ #?(:cljs 1) :m x ", "^^:m #?(:clj 1)| x", "^#?(:clj #_a (b))| x ",
+        "^`a x ",             "^:m ` #_z 1 x ",      "^#t 1 x ",           "^:m #t #_z 1 x ",
+        "^#:a{:b 1} x ",      "^^#:a{} #:b{} x ",    "^^:m x y ",          "#_^:m x 1 ",
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case});
+        const at = std.mem.indexOfScalar(u8, case, '|');
+        const src = try std.mem.concat(a, u8, &.{ case[0 .. at orelse case.len], case[if (at) |i| i + 1 else case.len..] });
+        try testing.expectEqual(at, try rejectedAfter(a, src, .{}));
+        // The parser alone says the same of the whole input.
+        var p = try reader.parser.Parser.init(a, src, .{});
+        try testing.expectEqual(at != null, if (p.parseAllAst()) |_| false else |_| true);
+    }
+    // To a caller that keeps tagged literals as data they are no symbol.
+    try testing.expectEqual(10, try rejectedAfter(a, "^#t #_z 1 x ", .{ .tagged_data = true }) orelse 0);
+    try testing.expectEqual(13, try rejectedAfter(a, "^:m #t #_z 1 x ", .{ .tagged_data = true }) orelse 0);
+    try testing.expectEqual(4, try rejectedAfter(a, "^[a] x ", .{ .dialect = .edn }) orelse 0);
+}
+
+test "an EDN number goes on past a quote or a percent sign, to the end of the token" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "1'a |[2] ", "1%|", "^:m 2.5'|[1] ", "[1'a |2]", "0%x'1|#{} ", "1'\u{3001}|\u{3000}2 ", "1 2 " }) |case| {
+        errdefer std.debug.print("{s}\n", .{case});
+        const bar = std.mem.indexOfScalar(u8, case, '|');
+        const src = try std.mem.concat(a, u8, &.{ case[0 .. bar orelse case.len], case[if (bar) |i| i + 1 else case.len..] });
+        var p = try reader.parser.Parser.init(a, src, .{ .dialect = .edn });
+        const rejected = if (p.parseAllAst()) |_| false else |_| true;
+        try testing.expectEqual(bar != null, rejected);
+        if (!rejected or src[0] == '[') continue;
+        try testing.expectEqualStrings("Invalid number", p.diag.?.msg.?);
+        // Nothing before the token has ended, and all of it once it has.
+        const after = try rejectedAfter(a, src, .{ .dialect = .edn });
+        const end = std.mem.trimEnd(u8, src[0..bar.?], " ").len;
+        if (end == src.len) try testing.expectEqual(null, after) else try testing.expect(after.? > end and after.? <= end + 3);
+    }
+    // Source ends the number there.
+    try testing.expectEqual(null, try rejectedAfter(a, "1'a [2] ", .{}));
+    // Fed a byte at a time, a long one is not lexed again.
+    const long = "7'" ++ @as([4000]u8, @splat('a')) ++ " ";
+    var t: ft.FormTracker = .{ .dialect = .edn };
+    defer t.deinit(a);
+    for (1..long.len + 1) |i| _ = try t.feed(a, long[0..i]);
+    try testing.expect(t.scanned < 4 * long.len);
+    t.reset();
+    try testing.expectEqual(.edn, t.dialect);
 }
 
 // `#?~@ 1`: the error is `~`, and `@ 1` is left for the next read. Waiting for
@@ -465,11 +561,31 @@ test "boundary: `end` stops before the token still open (clz#552)" {
     try expectEnds("#_a ; c", &.{.{ 3, 4 }});
 }
 
-test "boundary: a non-ASCII run outside a string is one token" {
-    // `€` is three `.err` bytes: no parse attempt inside the sequence.
+test "boundary: a non-ASCII character is part of its name, or a space" {
+    // No parse attempt inside the three bytes of `€`.
     try expectHits("\xe2\x82\xac (+ 1 2)", &.{ 3, 10 });
     try expectHits("\xf0\x9f\x98\x80 x ", &.{ 4, 6 });
-    try expectHits("a\xe2\x82\xac ", &.{ 1, 4 });
+    try expectHits("a\xe2\x82\xac ", &.{4});
+    // U+3000 is one only once its last byte is there.
+    try expectHits("a\u{3000}", &.{3});
+    try expectHits("\u{3000}a ", &.{4});
+    try expectHits("12\u{3000}", &.{4});
+    try expectHits("\\\u{3000} ", &.{4});
+    try expectHits("(a\u{3000}b)", &.{6});
+}
+
+test "a skip ends at a Unicode space, after a name of any length" {
+    // The held part of the name is cut at `HELD_MAX`, and again as it grows.
+    for ([_]usize{ 1, 30, 63, 64, 65, 66, 67, 100, 111, 112, 113, 114, 400 }) |n| {
+        for ([_][]const u8{ "a", "\u{3001}", "\xe3" }) |fill| {
+            var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .source);
+            defer skip.deinit();
+            errdefer std.debug.print("{d} x {s}\n", .{ n, fill });
+            for (0..n) |_| for (fill) |c| try testing.expectEqual(null, try skip.feed(c));
+            for ("\u{3000}"[0..2]) |c| try testing.expectEqual(null, try skip.feed(c));
+            try testing.expect(try skip.feed("\u{3000}"[2]) != null);
+        }
+    }
 }
 
 /// `head ++ fill * k ++ tail`.
@@ -502,7 +618,10 @@ test "feeding byte by byte scans each byte O(1) times, for every long token shap
         .{ .head = "2r", .fill = "z", .tail = " " }, // radix
         .{ .head = "1e", .fill = "5", .tail = " " }, // exponent
         .{ .head = "1", .fill = "e", .tail = " " }, // number + a symbol of `e`s
-        .{ .head = "", .fill = "\xe2\x82\xac", .tail = " " }, // non-ASCII run
+        .{ .head = "", .fill = "\xe2\x82\xac", .tail = " " }, // non-ASCII name
+        .{ .head = "a", .fill = ":", .tail = " " },
+        .{ .head = "\\", .fill = "\xe2\x82\xac", .tail = " " },
+        .{ .head = "", .fill = "##", .tail = "Inf " }, // prefixes
         .{ .head = "\"", .fill = "a", .tail = "\" " }, // string
         .{ .head = ";", .fill = "a", .tail = "\n" }, // comment
         .{ .head = "", .fill = "[", .tail = "" }, // nesting
@@ -563,6 +682,7 @@ test "boundary: every nesting shape reaches the limit candidate, where the parse
         .{ .unit = "#{" },                      .{ .unit = "#(" },                      .{ .unit = "'" },
         .{ .unit = "`" },                       .{ .unit = "~" },                       .{ .unit = "~@" },
         .{ .unit = "@" },                       .{ .unit = "#'" },                      .{ .unit = "^:a " },
+        .{ .unit = "##" },                      .{ .unit = "## " },                     .{ .head = "(", .unit = "##" },
         .{ .unit = "^{:a 1} " },                .{ .unit = "#_" },                      .{ .unit = "#t " },
         .{ .unit = "'(" },                      .{ .unit = "#?(:clj " },                .{ .unit = "#:a{:k " },
         .{ .unit = "#::{:k " },                 .{ .head = "[", .unit = "#?@(:clj [" }, .{ .head = "(", .unit = "'" },
@@ -621,7 +741,7 @@ test "recovery boundaries agree with the parser through conditional prefixes (cl
         defer p.deinit();
         _ = try p.parseFormAst();
         const want = p.consumedEnd();
-        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'");
+        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .source);
         defer skip.deinit();
         const end = for (src[1..], 1..) |b, i| {
             if (try skip.feed(b)) |past| break i + 1 - past.len;

@@ -1166,3 +1166,67 @@ test "parser syntax: discard placement and dangling discard" {
     var dangling = try Parser.init(arena.allocator(), "#_", .{});
     try testing.expectError(error.UnexpectedToken, dangling.parseAllAst());
 }
+
+/// The message of the error `src` ends in, and the text it names.
+fn expectFailure(src: []const u8, opts: reader.parser.Options, msg: []const u8, lexeme: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    errdefer std.debug.print("{s}\n", .{src});
+    var p = try Parser.init(arena.allocator(), src, opts);
+    try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+    try testing.expectEqualStrings(msg, p.diag.?.msg.?);
+    try testing.expectEqualStrings(lexeme, p.diag.?.lexeme);
+}
+
+fn expectParses(src: []const u8, opts: reader.parser.Options) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    errdefer std.debug.print("{s}\n", .{src});
+    var p = try Parser.init(arena.allocator(), src, opts);
+    _ = try p.parseAllAst();
+}
+
+test "parser: a duplicate key is one the JVM finds equal, and is named as written" {
+    const dup = "Duplicate key";
+    try expectFailure("{1 :a 1N :b}", .{}, dup, "1N");
+    try expectFailure("#{[1 2] (1 2)}", .{}, dup, "(1 2)");
+    try expectFailure("#:a{:b 1 :a/b 2}", .{}, dup, ":a/b");
+    try expectFailure("#{x ^:m x}", .{}, dup, "^:m x");
+    try expectFailure("#{'x (quote x)}", .{}, dup, "(quote x)");
+    try expectFailure("#{:\u{e9} :\u{e9}}", .{}, dup, ":\u{e9}");
+    // Not the JVM's answer: it reads both NaNs as one object.
+    try expectParses("#{##NaN ##NaN}", .{});
+    for ([_][]const u8{ "#{1 1.0}", "#{1.0 1.0M}", "#{x :x \"x\"}", "#{#\"a\" #\"a\"}", "#{#(f %) #(f %)}", "#::{:a 1 :user/a 2}" }) |src| try expectParses(src, .{});
+}
+
+test "parser: tagged_data makes tagged literals data to the checks" {
+    for ([_][]const u8{ "#{#t 1 #t 1}", "^#t 1 x", "^:m #t x" }) |src| try expectParses(src, .{});
+    try expectFailure("#{#t 1 #t 1}", .{ .tagged_data = true }, "Duplicate key", "#t 1");
+    try expectParses("#{#t 1 #u 1 #t 2}", .{ .tagged_data = true });
+    try expectFailure("^#t 1 x", .{ .tagged_data = true }, "Metadata must be Symbol,Keyword,String,Vector or Map", "#t 1");
+    try expectFailure("^:m #t x", .{ .tagged_data = true }, "Metadata can only be applied to IMetas", "#t x");
+}
+
+test "parser: #() reads its body as any list" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{ .{ "#(f #_x)", "(f)" }, .{ "#(f #?@(:clj [1 2]))", "(f 1 2)" }, .{ "#(#?(:cljs f))", "()" } }) |c| {
+        var p = try Parser.init(a, c[0], .{});
+        const tree = try p.parseAllAst();
+        var q = try Parser.init(a, c[1], .{});
+        const want = try q.parseAllAst();
+        const body = tree.children(tree.roots()[0])[2];
+        try testing.expectEqual(want.children(want.roots()[0]).len, tree.children(body).len);
+    }
+}
+
+test "parser: a big zero has no sign, and an overflowing literal no plus" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{ .{ "-0N", "0" }, .{ "+9223372036854775808", "9223372036854775808" }, .{ "-9223372036854775809", "-9223372036854775809" } }) |c| {
+        var p = try Parser.init(arena.allocator(), c[0], .{});
+        const tree = try p.parseAllAst();
+        try testing.expectEqualStrings(c[1], tree.bigIntValue(tree.roots()[0]));
+    }
+}

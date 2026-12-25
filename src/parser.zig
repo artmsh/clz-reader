@@ -50,6 +50,12 @@ pub const OCTAL_LENGTH = "Invalid octal escape sequence length"; // decimal
 /// Forms the JVM reader rejects by their shape, in its words.
 pub const ODD_MAP = "Map literal must contain an even number of forms";
 pub const NS_MAP_NO_MAP = "Namespaced map must specify a map";
+pub const NS_MAP_NS = "Namespaced map must specify a valid namespace"; // lexeme
+pub const TAG_NOT_SYMBOL = "Reader tag must be a symbol";
+pub const NO_DISPATCH = "No dispatch macro for"; // lexeme: the character after `#`
+pub const META_FORM = "Metadata must be Symbol,Keyword,String,Vector or Map";
+pub const META_FORM_EDN = "Metadata must be Symbol,Keyword,String or Map";
+pub const META_TARGET = "Metadata can only be applied to IMetas";
 pub const COND_ODD = "read-cond requires an even number of forms.";
 pub const COND_FEATURE = "Feature should be a keyword"; // lexeme
 pub const COND_NO_LIST = "read-cond body must be a list";
@@ -139,6 +145,11 @@ pub const Options = struct {
     /// `n` names its parameters `p1__<fn_id_base + n>#`, so a caller that
     /// parses a text in pieces gets the names of one parse over all of it.
     fn_id_base: u32 = 0,
+    /// `#tag form` reads as data, as with Clojure's `tagged-literal` for the
+    /// reader fn: two with equal tags and forms are a duplicate key, and one
+    /// is no metadata and has none. Off by default, for a caller whose reader
+    /// fns decide what a tag reads as, which these checks then leave alone.
+    tagged_data: bool = false,
 };
 
 /// Deepest nesting any read accepts (clz#540): source files, `require`,
@@ -232,7 +243,8 @@ pub const Resume = union(enum) {
     /// Two keys of one map literal, by their first tokens: `again` is the
     /// first key in source order that reads as a value equal to an earlier
     /// key's, `first` is that key. `depth`: frames open where a key starts.
-    repeat: struct { first: u32, again: u32, depth: u32 },
+    /// `ns`: the namespace of the `#:ns{}` map they are keys of.
+    repeat: struct { first: u32, again: u32, depth: u32, ns: ?[]const u8 = null },
 };
 
 pub const Parser = struct {
@@ -264,6 +276,8 @@ pub const Parser = struct {
     /// Where `parseReaderCondSplice` puts the one node it answers under
     /// `ReadCond.preserve`; valid until its next call.
     preserved: [1]ast.NodeId = undefined,
+    /// Hashes of the sets and maps of `tree` compared as keys, in `scratch`.
+    key_hashes: dup_keys.Memo = .empty,
 
     /// Build the token tape (stage 1) in `allocator` and position on its first
     /// token. The parser owns the tape; `deinit` frees it. One allocator for
@@ -335,6 +349,7 @@ pub const Parser = struct {
         if (self.pos != hi) return error.UnexpectedToken;
         const result = self.tree;
         self.tree = ast.Ast.init(self.allocator);
+        self.key_hashes.clearRetainingCapacity();
         return result;
     }
 
@@ -402,7 +417,7 @@ pub const Parser = struct {
                         return;
                     };
                 }
-                try self.rejectDuplicateKey(&keys, 1);
+                try self.rejectDuplicateKey(&keys, 1, r.ns);
             },
         }
     }
@@ -521,6 +536,8 @@ pub const Parser = struct {
             self.owns_tape = false;
         }
         self.tree.deinit();
+        self.key_hashes.deinit(self.scratch);
+        self.key_hashes = .empty;
         unpoisoned.deinitList(self.scratch, ast.NodeId, &self.child_stack);
         self.tree = ast.Ast.init(self.allocator);
     }
@@ -571,6 +588,7 @@ pub const Parser = struct {
         }
         const result = self.tree;
         self.tree = ast.Ast.init(self.allocator);
+        self.key_hashes.clearRetainingCapacity();
         return result;
     }
 
@@ -611,7 +629,7 @@ pub const Parser = struct {
             .kw_false => @as(?ast.NodeId, try self.parseBooleanAst(false)),
             .lparen => @as(?ast.NodeId, try self.parseListAst()),
             .lbracket => @as(?ast.NodeId, try self.parseVectorAst()),
-            .lbrace => @as(?ast.NodeId, try self.parseMapAst()),
+            .lbrace => @as(?ast.NodeId, try self.parseMapAst(null)),
             .hash_set => @as(?ast.NodeId, try self.parseSetAst()),
             .hash_fn => @as(?ast.NodeId, try self.parseFnLiteralAst()),
             .quote => @as(?ast.NodeId, try self.parseWrapperAst(.quote)),
@@ -755,6 +773,7 @@ pub const Parser = struct {
 
     fn parseIntegerAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
+        try self.rejectRunOn(tok);
         const id = switch (decodeInteger(tok.token.lexeme)) {
             .integer => |v| self.tree.appendInteger(v, tok.span),
             .big_int => |raw| self.tree.appendBigInt(try self.atom(raw), tok.span),
@@ -767,12 +786,41 @@ pub const Parser = struct {
 
     fn parseFloatAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
+        if (lexer_mod.isSymbolicPrefix(tok.token.lexeme)) return self.parseSymbolicValue(tok);
+        try self.rejectRunOn(tok);
         const id = switch (decodeFloat(tok.token.lexeme)) {
             .float => |v| self.tree.appendFloat(v, tok.span),
             .big_decimal => |raw| self.tree.appendBigDecimal(try self.atom(raw), tok.span),
             .invalid => return self.failAtom(tok, invalidFloat(tok.token.lexeme)),
         };
         return id catch return error.OutOfMemory;
+    }
+
+    /// Fails at a number that EDN reads on past the token (`numberEnd`).
+    fn rejectRunOn(self: *Parser, tok: SpannedToken) ParseError!void {
+        const src = self.tape.source;
+        const end = numberEnd(self.opts.dialect, src, tok.span.start, tok.span.end);
+        if (end == tok.span.end) return;
+        return self.failAtom(tok, .{ .msg = INVALID_NUMBER, .detail = .lexeme, .part = src[tok.span.start..end] });
+    }
+
+    /// What `##` before `form` stands for, if `form` is one of its names;
+    /// metadata on the name does not count. O(1) and that metadata.
+    pub fn symbolicForm(self: *const Parser, form: ast.NodeId) ?f64 {
+        const name = dup_keys.target(&self.tree, form);
+        return if (self.tree.node(name).tag == .symbol) symbolicValue(self.tree.symbolName(name)) else null;
+    }
+
+    /// The rest of a `##` that stands before its form: `## Inf`, or with
+    /// comments and discards between them, as the JVM reads any `##`.
+    fn parseSymbolicValue(self: *Parser, tok: SpannedToken) ParseError!ast.NodeId {
+        const form = try self.parseFormAst();
+        const span = self.spanFromTokenToNode(tok.span, form);
+        const value = self.symbolicForm(form) orelse {
+            const is_name = self.tree.node(dup_keys.target(&self.tree, form)).tag == .symbol;
+            return self.failNaming(span, if (is_name) UNKNOWN_SYMBOLIC_VALUE else INVALID_TOKEN);
+        };
+        return self.tree.appendFloat(value, span) catch return error.OutOfMemory;
     }
 
     fn parseCharacterAst(self: *Parser) ParseError!ast.NodeId {
@@ -807,7 +855,7 @@ pub const Parser = struct {
 
     fn parseSymbolAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
-        if (!isValidToken(tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
+        if (!isValidIn(self.opts.dialect, tok.token.lexeme)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme });
         const name = try self.atom(tok.token.lexeme);
         return self.tree.appendSymbol(name, tok.span) catch return error.OutOfMemory;
     }
@@ -874,7 +922,8 @@ pub const Parser = struct {
         return id;
     }
 
-    fn parseMapAst(self: *Parser) ParseError!ast.NodeId {
+    /// `ns`: the namespace of a `#:ns{}` map, for its duplicate check.
+    fn parseMapAst(self: *Parser, ns: ?[]const u8) ParseError!ast.NodeId {
         const open = self.bump(); // consume '{'
         const child_start = self.child_stack.items.len;
         errdefer self.child_stack.shrinkRetainingCapacity(child_start);
@@ -891,7 +940,7 @@ pub const Parser = struct {
         const close = self.bump(); // consume '}'
         const count = self.child_stack.items.len - child_start;
         if (count % 2 != 0) return self.failOddMap(close);
-        try self.rejectDuplicateKey(self.child_stack.items[child_start..], 2);
+        try self.rejectDuplicateKey(self.child_stack.items[child_start..], 2, ns);
         const id = self.tree.appendChildren(.map, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;
@@ -914,7 +963,7 @@ pub const Parser = struct {
             try self.appendFormOrSpliceToStack();
         }
         const close = self.bump(); // consume '}'
-        try self.rejectDuplicateKey(self.child_stack.items[child_start..], 1);
+        try self.rejectDuplicateKey(self.child_stack.items[child_start..], 1, null);
         const id = self.tree.appendChildren(.set, self.child_stack.items[child_start..], spanBetween(open.span, close.span)) catch return error.OutOfMemory;
         self.child_stack.shrinkRetainingCapacity(child_start);
         return id;
@@ -922,8 +971,9 @@ pub const Parser = struct {
 
     /// Fails at the first key of a `{}` / `#{}` literal that repeats an
     /// earlier one (`dup_keys`); every `stride`-th of `items` is a key.
-    fn rejectDuplicateKey(self: *Parser, items: []const ast.NodeId, stride: usize) ParseError!void {
-        const dup = (dup_keys.firstDuplicate(&self.tree, items, stride, self.scratch) catch return error.OutOfMemory) orelse return;
+    fn rejectDuplicateKey(self: *Parser, items: []const ast.NodeId, stride: usize, ns: ?[]const u8) ParseError!void {
+        const opts: dup_keys.Options = .{ .tagged_data = self.opts.tagged_data, .fn_args = self.in_fn_literal };
+        const dup = (dup_keys.firstDuplicate(&self.tree, items, stride, ns, opts, &self.key_hashes, self.scratch) catch return error.OutOfMemory) orelse return;
         return self.failNaming(self.tree.node(dup).span, dup_keys.MESSAGE);
     }
 
@@ -950,6 +1000,9 @@ pub const Parser = struct {
         }
         const tok = self.bump(); // consume `#<tag>` (lexeme includes leading '#')
         const tag_name = tok.token.lexeme[1..]; // strip '#'
+        if (self.opts.dialect == .edn and tag_name[0] < 0x80 and !std.ascii.isAlphabetic(tag_name[0])) return self.failAtom(tok, .{ .msg = NO_DISPATCH, .detail = .lexeme, .part = tag_name[0..1] });
+        if (readsAsAtom(tag_name)) return self.failAtom(tok, .{ .msg = TAG_NOT_SYMBOL });
+        if (!isValidIn(self.opts.dialect, tag_name)) return self.failAtom(tok, .{ .msg = INVALID_TOKEN, .detail = .lexeme, .part = tag_name });
         const tag_node = self.tree.appendSymbol(try self.atom(tag_name), tok.span) catch return error.OutOfMemory;
         // Require a following form; a dangling `#foo` at EOF/terminator fails
         // cleanly via parseFormAst.
@@ -965,7 +1018,10 @@ pub const Parser = struct {
         // A map literal must follow. Namespace resolution + key qualification
         // happen at lowering (`datum.lower`, or the compiler's AST walk).
         if (self.current.tag != .lbrace) return self.failUnlessEof(NS_MAP_NO_MAP);
-        const map_node = try self.parseMapAst();
+        const map_node = try self.parseMapAst(dup_keys.specNs(spec));
+        // After the map, as the JVM does: a reader of a stream has then read
+        // all of the form it rejects.
+        if (invalidMapNs(spec)) |name| return self.failAtom(tok, .{ .msg = NS_MAP_NS, .detail = .lexeme, .part = name });
         const children = [_]ast.NodeId{ spec_node, map_node };
         return self.tree.appendChildren(.namespaced_map, &children, self.spanFromTokenToNode(tok.span, map_node)) catch return error.OutOfMemory;
     }
@@ -973,9 +1029,36 @@ pub const Parser = struct {
     fn parseMetaAst(self: *Parser) ParseError!ast.NodeId {
         const tok = self.bump();
         const metadata = try self.parseFormAst();
+        if (!self.isMetaForm(metadata)) return self.failMsgAt(self.tree.node(metadata).span, if (self.opts.dialect == .edn) META_FORM_EDN else META_FORM);
         const target = try self.parseFormAst();
+        if (!self.takesMeta(target)) return self.failMsgAt(self.tree.node(target).span, META_TARGET);
         const children = [_]ast.NodeId{ metadata, target };
         return self.tree.appendChildren(.meta, &children, self.spanFromTokenToNode(tok.span, target)) catch return error.OutOfMemory;
+    }
+
+    /// Whether `^id x` can be: `id` reads as a symbol, keyword, string, map or
+    /// (not in EDN) vector, or as what only the caller knows.
+    pub fn isMetaForm(self: *const Parser, id: ast.NodeId) bool {
+        return switch (self.tree.node(dup_keys.target(&self.tree, id)).tag) {
+            .symbol, .keyword, .auto_keyword, .string, .map, .namespaced_map => true,
+            .vector => self.opts.dialect != .edn,
+            .tagged_literal => !self.opts.tagged_data,
+            .syntax_quote => true,
+            .nil, .boolean, .integer, .float, .character, .ratio, .big_int, .big_decimal, .regex, .list, .set, .quote, .unquote, .unquote_splicing, .deref, .var_quote => false,
+            .meta => unreachable, // `target`
+        };
+    }
+
+    /// Whether `id` reads as a value that can have metadata (a symbol or
+    /// collection), or as what only the caller knows.
+    pub fn takesMeta(self: *const Parser, id: ast.NodeId) bool {
+        return switch (self.tree.node(dup_keys.target(&self.tree, id)).tag) {
+            .symbol, .list, .vector, .map, .set, .namespaced_map, .quote, .unquote, .unquote_splicing, .deref, .var_quote => true,
+            .tagged_literal => !self.opts.tagged_data,
+            .syntax_quote => true,
+            .nil, .boolean, .integer, .float, .character, .string, .ratio, .big_int, .big_decimal, .regex, .keyword, .auto_keyword => false,
+            .meta => unreachable, // `target`
+        };
     }
 
     /// `#(f % %2 %&)` as the JVM reader hands it on:
@@ -995,8 +1078,7 @@ pub const Parser = struct {
 
         while (self.current.tag != .rparen) {
             if (self.current.tag == .eof) return self.fail(error.UnterminatedCollection);
-            const form = try self.parseFormAst();
-            self.child_stack.append(self.scratch, form) catch return error.OutOfMemory;
+            try self.appendFormOrSpliceToStack();
         }
         const close = self.bump(); // consume ')'
         const span = spanBetween(open.span, close.span);
@@ -1281,8 +1363,8 @@ pub const Parser = struct {
 /// An `.integer` token's value.
 pub const IntLiteral = union(enum) {
     integer: i64,
-    /// Decimal digits as written (`123N` without the `N` and a leading `+`;
-    /// an i64-overflowing literal verbatim).
+    /// Decimal digits as written, without a leading `+` and the `N`: of
+    /// `123N` (`-0N` is `0`) or a literal that overflows an i64.
     big_int: []const u8,
     /// A ratio that reduced to an integer outside i64.
     big_int_mag: BigMag,
@@ -1388,15 +1470,16 @@ pub fn decodeInteger(lex: []const u8) IntLiteral {
         for (digits) |c| if (c < '0' or c > '9') return .invalid;
         if (digits.len > 1 and digits[0] == '0') return decodeOctal(digits[1..], negate, big);
     }
+    // Decimal text without a `+`, and zero without a sign.
+    const unsigned = if (lex[0] == '+') lex[1..] else lex;
     if (big) {
-        var raw = lex[0 .. lex.len - 1];
-        if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
-        return .{ .big_int = raw };
+        const raw = unsigned[0 .. unsigned.len - 1];
+        return .{ .big_int = if (std.mem.eql(u8, raw, "-0")) "0" else raw };
     }
     if (std.fmt.parseInt(i64, lex, 10)) |val| {
         return .{ .integer = val };
     } else |err| switch (err) {
-        error.Overflow => return .{ .big_int = lex },
+        error.Overflow => return .{ .big_int = unsigned },
         else => return .invalid,
     }
 }
@@ -1435,9 +1518,8 @@ pub const FloatLiteral = union(enum) {
 /// Decodes a `.float` lexeme (`##NaN`, `##Inf`, `##-Inf`, `M` big decimals,
 /// IEEE doubles). O(lexeme).
 pub fn decodeFloat(lex: []const u8) FloatLiteral {
-    if (std.mem.eql(u8, lex, "##NaN")) return .{ .float = std.math.nan(f64) };
-    if (std.mem.eql(u8, lex, "##Inf")) return .{ .float = std.math.inf(f64) };
-    if (std.mem.eql(u8, lex, "##-Inf")) return .{ .float = -std.math.inf(f64) };
+    // A lone `##` has no value here: its form is the next one.
+    if (std.mem.startsWith(u8, lex, "##")) return if (symbolicValue(lex[2..])) |v| .{ .float = v } else .invalid;
     if (std.mem.endsWith(u8, lex, "M")) {
         var raw = lex[0 .. lex.len - 1];
         if (raw.len > 0 and raw[0] == '+') raw = raw[1..];
@@ -1446,6 +1528,28 @@ pub fn decodeFloat(lex: []const u8) FloatLiteral {
     }
     if (!decimalShape(lex)) return .invalid;
     return .{ .float = std.fmt.parseFloat(f64, lex) catch return .invalid };
+}
+
+/// What `##name` stands for. O(1).
+pub fn symbolicValue(name: []const u8) ?f64 {
+    if (std.mem.eql(u8, name, "NaN")) return std.math.nan(f64);
+    if (std.mem.eql(u8, name, "Inf")) return std.math.inf(f64);
+    if (std.mem.eql(u8, name, "-Inf")) return -std.math.inf(f64);
+    return null;
+}
+
+/// Where the number token `source[start..end]` ends to a reader of
+/// `dialect`. The lexer ends it at `'` and `%`, macros of the source
+/// dialect (`1'a` is `1` and `'a`) but ordinary characters in EDN: a number
+/// that goes on there is invalid. `start` is not a `##`'s. O(1) unless it
+/// goes on.
+pub fn numberEnd(dialect: Dialect, source: []const u8, start: u32, end: u32) u32 {
+    if (dialect != .edn or end >= source.len or (source[end] != '\'' and source[end] != '%')) return end;
+    if (source[start] == '#') return end;
+    var e = end;
+    while (e < source.len and source[e] != '#' and lexer_mod.char_class[source[e]] & lexer_mod.SYMBOL_CHAR != 0 and
+        lexer_mod.unicodeSpaceAt(source, e) == 0) e += 1;
+    return e;
 }
 
 /// The decimal grammar shared by floats and M literals. O(bytes), O(1)
@@ -1477,11 +1581,15 @@ pub fn decodeCharacter(lex: []const u8) ?u21 {
 }
 
 /// Decodes a `.character` lexeme as the JVM reader does: one character
-/// (`\a`), a name (`\newline`), `\uXXXX` (no surrogate half), octal `\o0` to
+/// (`\a`; one past U+FFFF is two of the JVM's, and unsupported), a name (`\newline`), `\uXXXX` (no surrogate half), octal `\o0` to
 /// `\o377`. Null sets `fault`. O(1).
 pub fn characterOf(lex: []const u8, fault: *Fault) ?u21 {
     const name = lex[1..];
-    if (name.len == 1) return name[0];
+    if (name.len == 1 and name[0] < 0x80) return name[0];
+    if (name.len == 2 or name.len == 3) {
+        const len = std.unicode.utf8ByteSequenceLength(name[0]) catch 0;
+        if (len == name.len) if (std.unicode.utf8Decode(name)) |cp| return cp else |_| {};
+    }
     if (std.mem.eql(u8, name, "newline")) return '\n';
     if (std.mem.eql(u8, name, "space")) return ' ';
     if (std.mem.eql(u8, name, "tab")) return '\t';
@@ -1512,8 +1620,6 @@ pub fn characterOf(lex: []const u8, fault: *Fault) ?u21 {
         }
         return cp;
     }
-    // Also a token of no bytes or of one non-ASCII character: the lexer
-    // reads neither as a character.
     fault.* = .{ .msg = UNSUPPORTED_CHARACTER, .detail = .lexeme };
     return null;
 }
@@ -1565,8 +1671,16 @@ fn invalidFloat(lex: []const u8) Fault {
 /// the JVM reader: `LispReader.matchSymbol`, without the namespace lookup of
 /// `::alias/name`. The two patterns are matched as `java.util.regex` does,
 /// first match first, because what is rejected after depends on which
-/// match it was. O(s).
+/// match it was. Bytes that are no UTF-8 are in no name (the JVM never sees
+/// them). O(s).
 pub fn isValidToken(s: []const u8) bool {
+    return isValidIn(.source, s);
+}
+
+/// `isValidToken` in `dialect`: `clojure.edn` has no array symbols.
+pub fn isValidIn(dialect: Dialect, s: []const u8) bool {
+    if (isPlainName(s)) return true;
+    if (!std.unicode.utf8ValidateSlice(s)) return false;
     // symbolPat `[:]?([\D&&[^/]].*/)?(/|[\D&&[^/]][^/]*)`: the optional
     // colon is tried taken, then not.
     const taken = if (s.len > 0 and s[0] == ':') symbolParts(s[1..]) else null;
@@ -1576,8 +1690,30 @@ pub fn isValidToken(s: []const u8) bool {
         return s.len < 2 or std.mem.indexOf(u8, s[1..], "::") == null;
     }
     // arraySymbolPat `([\D&&[^/:]].*)/([1-9])`: `String/2`.
-    return s.len >= 3 and s[s.len - 2] == '/' and s[s.len - 1] >= '1' and s[s.len - 1] <= '9' and
-        isNameStart(s[0]) and s[0] != ':';
+    return dialect == .source and s.len >= 3 and s[s.len - 2] == '/' and s[s.len - 1] >= '1' and s[s.len - 1] <= '9' and
+        isNameStart(s[0]) and s[0] != ':' and !hasLineEnd(s);
+}
+
+/// Whether `s` is an ASCII name with no slash and no colon but a leading
+/// one, as most are: all the rules below hold, checked in one pass.
+fn isPlainName(s: []const u8) bool {
+    const name = s[@intFromBool(s.len > 1 and s[0] == ':')..];
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |c| if (c >= 0x80 or c == '/' or c == ':') return false;
+    return true;
+}
+
+/// Whether `s`, the text after a `#`, is a number, `nil`, `true` or `false`
+/// where the JVM wants a tag symbol.
+fn readsAsAtom(s: []const u8) bool {
+    if (s.len > 1 and (s[0] == '+' or s[0] == '-') and std.ascii.isDigit(s[1])) return true;
+    return std.mem.eql(u8, s, "nil") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false");
+}
+
+/// U+0085 past the first character: a line end to `java.util.regex`, which
+/// the `.` of the name patterns does not match, so no namespace has one.
+fn hasLineEnd(s: []const u8) bool {
+    return (std.mem.lastIndexOf(u8, s, "\xC2\x85") orelse 0) > 0;
 }
 
 /// `[\D&&[^/]]`.
@@ -1590,6 +1726,11 @@ const SymbolParts = struct { ns: ?[]const u8, name: []const u8 };
 /// The match of `([\D&&[^/]].*/)?(/|[\D&&[^/]][^/]*)` over all of `rest`:
 /// group 1 (with its slash) and group 2.
 fn symbolParts(rest: []const u8) ?SymbolParts {
+    const parts = splitName(rest) orelse return null;
+    return if (parts.ns != null and hasLineEnd(parts.ns.?)) null else parts;
+}
+
+fn splitName(rest: []const u8) ?SymbolParts {
     if (rest.len == 0) return null;
     const last = std.mem.lastIndexOfScalar(u8, rest, '/') orelse
         return if (isNameStart(rest[0])) .{ .ns = null, .name = rest } else null;
@@ -1603,6 +1744,17 @@ fn symbolParts(rest: []const u8) ?SymbolParts {
     if (rest.len == 1) return .{ .ns = null, .name = rest };
     if (rest.len >= 3 and rest[rest.len - 2] == '/' and isNameStart(rest[0])) return .{ .ns = rest[0 .. rest.len - 1], .name = rest[rest.len - 1 ..] };
     return null;
+}
+
+/// The part of a `#:ns{}` map's `:ns`, `::` or `::alias` that is no
+/// namespace: one that is missing, no symbol or itself qualified. Null if
+/// the spec is good; whether an alias exists is the caller's to say.
+pub fn invalidMapNs(spec: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, spec, "::")) return null;
+    const name = spec[if (std.mem.startsWith(u8, spec, "::")) 2 else 1..];
+    const bad = name.len == 0 or lexer_mod.char_class[name[0]] & lexer_mod.SYMBOL_START == 0 or readsAsAtom(name) or
+        std.mem.indexOfScalar(u8, name, '/') != null or !isValidToken(name);
+    return if (bad) name else null;
 }
 
 /// A `.string` lexeme between its quotes, still escaped (see `Parser.unescape`).

@@ -17,6 +17,7 @@
 //! until recovery completes; this preserves non-yielding branch semantics.
 const std = @import("std");
 const form_tracker = @import("form_tracker.zig");
+const Dialect = @import("parser.zig").Dialect;
 
 /// Most bytes held of an atom that only grows.
 pub const HELD_MAX = 64;
@@ -37,8 +38,8 @@ pub const FormSkip = struct {
 
     /// Replays the failed read's final tokens (`input`); the caller hands
     /// the input after them (`Feed.end` on) to `feed`, as all later input.
-    pub fn init(allocator: std.mem.Allocator, input: []const u8) std.mem.Allocator.Error!FormSkip {
-        return .{ .tracker = try form_tracker.FormTracker.counting(input, allocator), .allocator = allocator };
+    pub fn init(allocator: std.mem.Allocator, input: []const u8, dialect: Dialect) std.mem.Allocator.Error!FormSkip {
+        return .{ .tracker = try form_tracker.FormTracker.counting(input, dialect, allocator), .allocator = allocator };
     }
 
     pub fn deinit(self: *FormSkip) void {
@@ -70,8 +71,14 @@ pub const FormSkip = struct {
         // cut the same way rather than overrun it.
         const long = if (self.tracker.tail != null) self.len > HELD_MAX else self.len == self.buf.len;
         if (long) {
-            self.len = HELD_HEAD;
-            self.tracker.fed = HELD_HEAD;
+            // Its last two bytes stay as well: with the next one they may be
+            // a whitespace character, which ends the atom. The `x` keeps
+            // them from making one with the head.
+            const tail = self.buf[self.len - 2 ..][0..2].*;
+            self.buf[HELD_HEAD] = 'x';
+            self.buf[HELD_HEAD + 1 ..][0..2].* = tail;
+            self.len = HELD_HEAD + 3;
+            self.tracker.fed = self.len;
         }
         return null;
     }

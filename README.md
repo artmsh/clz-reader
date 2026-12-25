@@ -25,7 +25,7 @@ list 2:1
 <p align="center"><sub>Part of the tree the <a href="#usage">Usage</a> example prints for one form, read with <code>read_cond = .preserve</code>.</sub></p>
 
 > [!WARNING]
-> **Beta.** The Zig API changes without deprecation: parser options and the work-pool hook changed in October 2026, and no release is tagged, so pin a commit. clz and sedn depend on it, and CI runs 248 tests, a 200,000-case slice of the stage-1 fuzzer and clz's own reader suites on every push and pull request to `main`. It leaves beta with a tagged 1.0 whose API is held stable.
+> **Beta.** The Zig API changes without deprecation: parser options and the work-pool hook changed in October 2026, and no release is tagged, so pin a commit. clz and sedn depend on it, and CI runs 256 tests, a 200,000-case slice of the stage-1 fuzzer and clz's own reader suites on every push and pull request to `main`. It leaves beta with a tagged 1.0 whose API is held stable.
 
 ## Rationale
 
@@ -33,12 +33,13 @@ clz, a Clojure interpreter in Zig, needs to read Clojure source the way the JVM 
 
 ## Features
 
-- Reads the full Clojure reader syntax, including syntax quote, `#()`, metadata, reader conditionals, tagged literals, namespaced maps, regexes, ratios and big numbers; `Options.dialect = .edn` restricts it to EDN.
+- Reads the full Clojure reader syntax, including syntax quote, `#()`, metadata, reader conditionals, tagged literals, namespaced maps, regexes, ratios and big numbers; `Options.dialect = .edn` restricts it to EDN. Names may hold any character that Clojure allows in one (`:café`, `a:b`, `:http://x.y/z`), and whitespace is `Character.isWhitespace` plus the comma.
+- Is held to the JVM's own answers: a table of 348 sources with what `LispReader` and `clojure.edn` 1.12 read from each, or that they fail, runs with the tests in both dialects.
 - Gives every node a byte span with 1-based line and column, and reports the first error with its line, column and the JVM reader's message.
 - Resolves `#?` and `#?@` against `:clj`, `:default` and caller-supplied features, or keeps them unresolved with `read_cond = .preserve`; `read_eval = .pass` hands `#=form` to the caller.
 - Lexes with NEON on arm64 and an SSSE3 classifier on x86_64 (picked at run time), checked against the scalar lexer by a differential fuzzer.
 - Builds the tape and parses on a caller's worker pool (the tape from 64 KiB, the parse from 4096 tokens) and returns a tree element-wise equal to the sequential parse, falling back to it when the input does not split.
-- Tells a REPL whether the bytes so far hold a complete form (`form_tracker`), rejects duplicate map keys and set elements, and infers closers from indentation (`parinfer`).
+- Tells a REPL whether the bytes so far hold a complete form (`form_tracker`), rejects map keys and set elements that Clojure finds equal (`1` and `1N`, `[1]` and `(1)`, `:b` and `:a/b` in `#:a{}`; with `tagged_data` also equal tagged literals), and infers closers from indentation (`parinfer`).
 
 ## Comparison
 
@@ -163,9 +164,10 @@ Built for clz and sedn and published as-is: issues on GitHub are read, but no re
 ## Limitations
 
 - The oracle that holds the parser to `grammar.edn` (an Earley engine) and clz's reader suites live in clz, which is not public; outside the author's CI only `zig build test` and the fuzzer run.
+- It differs from the JVM reader in a few corners: `#!` comments, record literals (`#user.Point[1 2]`) and a space between `#` and its tag are not read, and a `'` that starts a form is an error in EDN, where `clojure.edn` reads it as part of a symbol. The list is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#differences-from-the-jvm).
 - The tree has no nodes for comments and whitespace, and nothing writes a tree back to text.
 - The parallel paths need 64-bit atomics (`work_pool.SUPPORTED`); on a 32-bit target they compile to the sequential ones.
-- CI runs on Linux only. The suite also passes on macOS arm64 (247 of 248, the SSSE3 test skipped); Windows is untested.
+- CI runs on Linux only. The suite also passes on macOS arm64 (255 of 256, the SSSE3 test skipped); Windows is untested.
 
 ## Development
 
@@ -175,7 +177,7 @@ zig build fuzz-tape -- --cases 200000
 ```
 
 ```text
-Build Summary: 25/25 steps succeeded; 247/248 tests passed (1 skipped)
+Build Summary: 27/27 steps succeeded; 255/256 tests passed (1 skipped)
 ```
 
 `zig build test` reads `test/corpus/`, a frozen snapshot of clz's `.clj` sources; `fuzz-tape` is the stage-1 differential fuzzer, built safe, and 200,000 cases is the slice CI runs. The other build steps, the corpus refresh procedure and the CI gate against clz are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).

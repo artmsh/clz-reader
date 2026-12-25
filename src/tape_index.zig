@@ -11,13 +11,13 @@
 //! by `patchTag`), ends and newlines by bit iteration. Numbers `[+-]?\d+(\.\d*)?` ending inside
 //! their block, `##…` and `#"…"` (its `"` in the block) stay on the index
 //! (clz#469). The rest are hard tokens (other `#…` dispatch, numbers with
-//! `readNumber`'s suffix rules or crossing a block edge, `''`, `:::`): a hard
+//! `readNumber`'s suffix rules or crossing a block edge, `''`): a hard
 //! zone from the lowest `H` bit reads them, the fixed-prefix `#` forms inline
 //! (`inlineToken`) and the rest through the scalar `Lexer`.
 //!
 //! Resume invariant (the fallback's correctness argument): a hard zone reads
 //! from a true token start `h` until a token end `r` where
-//! `!atom(src[r]) or !atom(src[r-1])`. Every mask decision at or after `r`
+//! `!sym(src[r]) or !sym(src[r-1])`, or `r` is at a Unicode whitespace character. Every mask decision at or after `r`
 //! depends only on bytes `>= r-1`, and at `r` those match a fresh token start,
 //! so the mask path resumes at `r` (dropping starts `< r` and ends `<= r`). If
 //! `r` lies in a later block, the blocks in between contribute newlines only
@@ -61,7 +61,8 @@ pub const SLACK = BLOCK + 8;
 
 /// One 64-byte block's class bit planes (spec §1); bit i is byte i.
 pub const Planes = struct {
-    /// `lexer.char_class & SYMBOL_CHAR`.
+    /// `lexer.char_class & SYMBOL_CHAR`, `:` and every byte >= 0x80 included.
+    /// `index` moves the bytes of Unicode whitespace to `ws` (`wideSpaces`).
     sym: M,
     colon: M,
     apos: M,
@@ -70,7 +71,7 @@ pub const Planes = struct {
     hash: M,
     plus_minus: M,
     at: M,
-    /// Space, `\t`, `\r`, `\n`, `,`.
+    /// `lexer.char_class & WHITESPACE`.
     ws: M,
     quote: M,
     bslash: M,
@@ -90,14 +91,14 @@ pub const Classifier = struct {
     pub const portable = struct {
         pub fn classify(block: *const [BLOCK]u8) Planes {
             const v: V = block.*;
-            // Symbol chars: letters, digits and `!#$%&'*+-./<=>?_` (see
-            // `lexer.char_class`), as ranges: `#`..`'`, `*`..`+`, `-`..`9`,
-            // `<`..`?`.
-            const letter = in(v | @as(V, @splat(0x20)), 'a', 'z');
-            const sym = letter | in(v, '#', '\'') | in(v, '*', '+') | in(v, '-', '9') |
-                in(v, '<', '?') | eq(v, '!') | eq(v, '_');
+            // Symbol chars are what is left by whitespace and the terminating
+            // macros (`lexer.char_class`), as ranges: `(`..`)`, `[`..`^`,
+            // `}`..`~` and single bytes.
+            const ws = in(v, '\t', '\r') | in(v, 0x1C, ' ') | eq(v, ',');
+            const not_sym = ws | in(v, '(', ')') | in(v, '[', '^') | in(v, '}', '~') |
+                eq(v, '"') | eq(v, ';') | eq(v, '@') | eq(v, '`') | eq(v, '{');
             return .{
-                .sym = bits(sym),
+                .sym = ~bits(not_sym),
                 .colon = bits(eq(v, ':')),
                 .apos = bits(eq(v, '\'')),
                 .tilde = bits(eq(v, '~')),
@@ -105,7 +106,7 @@ pub const Classifier = struct {
                 .hash = bits(eq(v, '#')),
                 .plus_minus = bits(eq(v, '+') | eq(v, '-')),
                 .at = bits(eq(v, '@')),
-                .ws = bits(eq(v, ' ') | eq(v, '\t') | eq(v, '\r') | eq(v, '\n') | eq(v, ',')),
+                .ws = bits(ws),
                 .quote = bits(eq(v, '"')),
                 .bslash = bits(eq(v, '\\')),
                 .semi = bits(eq(v, ';')),
@@ -176,7 +177,8 @@ pub const Classifier = struct {
             var p: [8]@Vector(2, u64) = undefined;
             inline for (0..8) |k| p[k] = @bitCast(x[k]);
             return .{
-                .sym = p[A_SYM][0],
+                // Bytes >= 128 are in no table, and symbol chars.
+                .sym = ~p[A_NOT_SYM][0],
                 .colon = p[A_COLON][0],
                 .apos = p[A_APOS][0],
                 .tilde = p[A_TILDE][0],
@@ -226,7 +228,7 @@ pub const Classifier = struct {
         }
 
         // Class bit numbers: bit k of a class byte becomes register k.
-        const A_SYM = 0;
+        const A_NOT_SYM = 0;
         const A_COLON = 1;
         const A_APOS = 2;
         const A_TILDE = 3;
@@ -243,12 +245,12 @@ pub const Classifier = struct {
         const B_IRA = 6;
 
         fn classA(c: u8) u8 {
-            return flag8(isSym(c), A_SYM) | flag8(c == ':', A_COLON) | flag8(c == '\'', A_APOS) |
+            return flag8(!isSym(c), A_NOT_SYM) | flag8(c == ':', A_COLON) | flag8(c == '\'', A_APOS) |
                 flag8(c == '~', A_TILDE) | flag8(isDigit(c), A_DIGIT) | flag8(c == '#', A_HASH) |
                 flag8(c == '+' or c == '-', A_PLUS_MINUS) | flag8(c == '@', A_AT);
         }
         fn classB(c: u8) u8 {
-            return flag8(c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ',', B_WS) |
+            return flag8(isWs(c), B_WS) |
                 flag8(c == '"', B_QUOTE) | flag8(c == '\\', B_BSLASH) | flag8(c == ';', B_SEMI) |
                 flag8(c == '\n', B_NL) | flag8(c == 'n' or c == 't' or c == 'f', B_NTF) |
                 flag8(c == 'i' or c == 'r' or c == 'a', B_IRA);
@@ -257,7 +259,8 @@ pub const Classifier = struct {
             return @as(u8, @intFromBool(x)) << k;
         }
         /// Class bytes of 0..127 as eight 16-byte table registers. Every
-        /// class is ASCII, so bytes >= 128 (no table hit) are 0 as required.
+        /// class (`A_NOT_SYM` for the symbol chars) is ASCII, so bytes >= 128
+        /// (no table hit) are 0 as required.
         fn table(comptime f: fn (u8) u8) [8]V16 {
             @setEvalBranchQuota(20_000);
             var t: [128]u8 = undefined;
@@ -276,7 +279,7 @@ pub const Classifier = struct {
     /// the AND of a low-nibble and a high-nibble `pshufb` lookup, so every
     /// class bit is one rectangle (high-nibble set × low-nibble set). A
     /// plane is a class bit, or a nonzero test over several bits (`sym` is
-    /// five rectangles), or a byte compare for the single-char planes that
+    /// what seven rectangles and `\` leave), or a byte compare for the single-char planes that
     /// did not fit; then `pmovmskb`. Classification takes about half the
     /// instructions of `portable` at SSE2; the 60 mask extractions per
     /// block are the same.
@@ -304,13 +307,14 @@ pub const Classifier = struct {
             // High nibble: a 16-bit shift pulls the next byte's low bits in; mask them.
             const hi = @as(V16, @bitCast(@as(@Vector(8, u16), @bitCast(v)) >> @splat(4))) & @as(V16, @splat(0x0F));
             // The low lookup indexes with `v` itself: `pshufb` yields 0 for an
-            // index byte >= 0x80, so bytes >= 128 are in no class.
+            // index byte >= 0x80, so bytes >= 128 are in no rectangle.
             const a = pshufb(TA[0], v) & pshufb(TA[1], hi);
             const b = pshufb(TB[0], v) & pshufb(TB[1], hi);
+            const bslash = eq(v, '\\');
             return .{
-                any(a, A_SYM), bitk(a, A_COLON),      bitk(b, B_APOS), eq(v, '~'),    bitk(a, A_DIGIT),
-                eq(v, '#'),    bitk(a, A_PLUS_MINUS), eq(v, '@'),      any(b, B_WS),  eq(v, '"'),
-                eq(v, '\\'),   eq(v, ';'),            bitk(b, B_NL),   any(b, B_NTF), any(b, B_IRA),
+                ~(any(b, B_NOT_SYM) | bslash), bitk(a, A_COLON),      bitk(b, B_APOS), eq(v, '~'),    bitk(a, A_DIGIT),
+                eq(v, '#'),                    bitk(a, A_PLUS_MINUS), eq(v, '@'),      any(b, B_WS),  eq(v, '"'),
+                bslash,                        eq(v, ';'),            bitk(a, A_NL),   any(a, A_NTF), any(a, A_IRA),
             };
         }
 
@@ -355,37 +359,36 @@ pub const Classifier = struct {
             for (xs) |x| m |= @as(u16, 1) << x;
             return m;
         }
-        const DIGITS = [_]u4{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
-        // Symbol chars (`lexer.char_class`): rows 0x2_ .. 0x7_, covered by
-        // five rectangles; their union is exactly the symbol set.
         const RA = [8]Rect{
-            .{ .hi = nib(&.{ 3, 4, 6 }), .lo = nib(&(DIGITS[1..].* ++ [_]u4{ 0xC, 0xD, 0xE, 0xF })) },
-            .{ .hi = nib(&.{ 2, 3 }), .lo = nib(&.{ 1, 3, 4, 5, 6, 7, 0xD, 0xE, 0xF }) },
-            .{ .hi = nib(&.{ 3, 5 }), .lo = nib(&(DIGITS ++ [_]u4{0xF})) },
-            .{ .hi = nib(&.{ 5, 7 }), .lo = nib(&(DIGITS ++ [_]u4{0xA})) },
-            .{ .hi = nib(&.{ 2, 4, 6 }), .lo = nib(&.{ 0xA, 0xB }) },
-            .{ .hi = nib(&.{3}), .lo = nib(&DIGITS) }, // digit
-            .{ .hi = nib(&.{2}), .lo = nib(&.{ 0xB, 0xD }) }, // + -
-            .{ .hi = nib(&.{3}), .lo = nib(&.{0xA}) }, // :
-        };
-        const A_SYM: u8 = 0x1F;
-        const A_DIGIT = 5;
-        const A_PLUS_MINUS = 6;
-        const A_COLON = 7;
-        const RB = [8]Rect{
-            .{ .hi = nib(&.{2}), .lo = nib(&.{ 0, 0xC }) }, // space ,
-            .{ .hi = nib(&.{0}), .lo = nib(&.{ 9, 0xA, 0xD }) }, // \t \n \r
-            .{ .hi = nib(&.{0}), .lo = nib(&.{0xA}) }, // \n
             .{ .hi = nib(&.{6}), .lo = nib(&.{ 6, 0xE }) }, // f n
             .{ .hi = nib(&.{7}), .lo = nib(&.{4}) }, // t
             .{ .hi = nib(&.{6}), .lo = nib(&.{ 1, 9 }) }, // a i
             .{ .hi = nib(&.{7}), .lo = nib(&.{2}) }, // r
+            .{ .hi = nib(&.{0}), .lo = nib(&.{0xA}) }, // \n
+            .{ .hi = nib(&.{2}), .lo = nib(&.{ 0xB, 0xD }) }, // + -
+            .{ .hi = nib(&.{3}), .lo = nib(&.{0xA}) }, // :
+            .{ .hi = nib(&.{3}), .lo = nib(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }) }, // digit
+        };
+        const A_NTF: u8 = 0x03;
+        const A_IRA: u8 = 0x0C;
+        const A_NL = 4;
+        const A_PLUS_MINUS = 5;
+        const A_COLON = 6;
+        const A_DIGIT = 7;
+        // The first seven rectangles and `\` are exactly the bytes that are
+        // no symbol char (`lexer.char_class`), the first three whitespace.
+        const RB = [8]Rect{
+            .{ .hi = nib(&.{0}), .lo = nib(&.{ 9, 0xA, 0xB, 0xC, 0xD }) }, // \t to \r
+            .{ .hi = nib(&.{1}), .lo = nib(&.{ 0xC, 0xD, 0xE, 0xF }) }, // 0x1C to 0x1F
+            .{ .hi = nib(&.{2}), .lo = nib(&.{ 0, 0xC }) }, // space ,
+            .{ .hi = nib(&.{2}), .lo = nib(&.{ 2, 8, 9 }) }, // " ( )
+            .{ .hi = nib(&.{ 3, 5, 7 }), .lo = nib(&.{0xB}) }, // ; [ {
+            .{ .hi = nib(&.{ 4, 6 }), .lo = nib(&.{0}) }, // @ `
+            .{ .hi = nib(&.{ 5, 7 }), .lo = nib(&.{ 0xD, 0xE }) }, // ] ^ } ~
             .{ .hi = nib(&.{2}), .lo = nib(&.{7}) }, // '
         };
-        const B_WS: u8 = 0x03;
-        const B_NL = 2;
-        const B_NTF: u8 = 0x18;
-        const B_IRA: u8 = 0x60;
+        const B_WS: u8 = 0x07;
+        const B_NOT_SYM: u8 = 0x7F;
         const B_APOS = 7;
 
         /// `{low-nibble table, high-nibble table}`: bit k of `lo[n]` / `hi[n]`
@@ -616,7 +619,7 @@ fn indexRangeTo(comptime C: type, comptime emit_nl: bool, comptime S: type, allo
     var st: RState = cur.st;
     var last_t: M = cur.last_t;
     var b: usize = cur.pos / BLOCK;
-    var prev: Prev = if (b > 0) .of(C.classify(blocks.ptr((b - 1) * BLOCK)[0..BLOCK])) else .{};
+    var prev: Prev = if (b > 0) .at(C, blocks.ptr((b - 1) * BLOCK)) else .{};
     const nblocks = (@as(usize, hi) + BLOCK - 1) / BLOCK;
 
     // Resume point within block `b`: starts below `lo`, ends below `e_lo` are
@@ -661,7 +664,7 @@ fn indexRangeTo(comptime C: type, comptime emit_nl: bool, comptime S: type, allo
                     }
                 }
                 st = .{};
-                if (nb < nblocks) prev = .of(C.classify(blocks.ptr((nb - 1) * BLOCK)[0..BLOCK]));
+                if (nb < nblocks) prev = .at(C, blocks.ptr((nb - 1) * BLOCK));
                 b = nb;
                 lo = r - @as(u32, @intCast(nb * BLOCK));
                 e_lo = lo + 1;
@@ -675,7 +678,7 @@ fn indexRangeTo(comptime C: type, comptime emit_nl: bool, comptime S: type, allo
     }
     return .{
         .cursor = .{ .pos = hi, .st = st, .last_t = last_t },
-        .clean = st.mode == .none and !st.skip0 and out.endCount() + nt0 == out.tokenCount() + ne0,
+        .clean = st.mode == .none and st.skip == 0 and out.endCount() + nt0 == out.tokenCount() + ne0,
     };
 }
 
@@ -719,20 +722,17 @@ inline fn flag(x: bool, comptime p: u6) M {
 inline fn isSym(c: u8) bool {
     return lexer.char_class[c] & lexer.SYMBOL_CHAR != 0;
 }
-inline fn isAtom(c: u8) bool {
-    return isSym(c) or c == ':';
+inline fn isWs(c: u8) bool {
+    return lexer.char_class[c] & lexer.WHITESPACE != 0;
+}
+/// `bp[p]` is a symbol char that starts no Unicode whitespace: a token of
+/// symbol chars open before it goes on. Reads `bp[p..p+3]`.
+inline fn continues(bp: [*]const u8, p: usize) bool {
+    return isSym(bp[p]) and !lexer.isUnicodeSpace(bp[p..][0..3]);
 }
 inline fn isDigit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
-/// `Lexer.isDelimiter`: where a character literal ends.
-fn isDelim(c: u8) bool {
-    return switch (c) {
-        ' ', '\t', '\r', '\n', ',', '(', ')', '[', ']', '{', '}' => true,
-        else => false,
-    };
-}
-
 fn tagByte(t: TokenTag) u8 {
     return @backingInt(t);
 }
@@ -792,12 +792,12 @@ const TRUE: u64 = std.mem.readInt(u32, "true", .little);
 const FALSE: u64 = std.mem.readInt(u40, "false", .little);
 
 /// `nil`/`true`/`false` at start `p` (a prefilter candidate), else null.
-/// Reads `bp[p..p+8]` (within `READ_PAST`).
+/// Reads `bp[p..p+8]` (within `READ_PAST`; `continues` at `p + 5` ends there).
 inline fn kwTag(bp: [*]const u8, p: u32) ?TokenTag {
     const w = std.mem.readInt(u64, bp[p..][0..8], .little);
-    if ((w & 0xFFFFFF) == NIL and !isSym(@truncate(w >> 24))) return .kw_nil;
-    if ((w & 0xFFFFFFFF) == TRUE and !isSym(@truncate(w >> 32))) return .kw_true;
-    if ((w & 0xFFFFFFFFFF) == FALSE and !isSym(@truncate(w >> 40))) return .kw_false;
+    if ((w & 0xFFFFFF) == NIL and !continues(bp, p + 3)) return .kw_nil;
+    if ((w & 0xFFFFFFFF) == TRUE and !continues(bp, p + 4)) return .kw_true;
+    if ((w & 0xFFFFFFFFFF) == FALSE and !continues(bp, p + 5)) return .kw_false;
     return null;
 }
 
@@ -806,8 +806,10 @@ pub const Mode = enum(u8) { none, string, char_first, char_rest, comment };
 /// Region state carried across blocks.
 pub const RState = struct {
     mode: Mode = .none,
-    /// String mode: an escape at the previous block's last byte consumes bit 0.
-    skip0: bool = false,
+    /// Bytes at the start of the next block that belong to the string or char
+    /// literal whatever they are: the one escaped by a `\` at the previous
+    /// block's last byte, or the rest of a literal's three-byte whitespace.
+    skip: u2 = 0,
 };
 
 /// `opaque_`: bytes inside strings, regex bodies and char literals (token
@@ -819,16 +821,17 @@ const Regions = struct { opaque_: M, comment: M };
 /// events from `p0` on are all `"`, entered outside a char literal or
 /// comment, resolves branch-free by `quoteRegions` in O(1) (clz#470); any
 /// other block through the sequential event loop in O(events).
-inline fn regions(bp: [*]const u8, ev: M, quote: M, nl: M, p0: u32, st: *RState) Regions {
+/// `sym` is the block's `Planes.sym` after `wideSpaces`.
+inline fn regions(bp: [*]const u8, ev: M, quote: M, nl: M, sym: M, p0: u32, st: *RState) Regions {
     var opq: M = 0;
     var cmt: M = 0;
     var p: u32 = p0;
-    if (st.skip0) {
-        st.skip0 = false;
+    if (st.skip != 0) {
         if (p == 0) {
-            opq |= 1;
-            p = 1;
+            p = st.skip;
+            opq |= below(p);
         }
+        st.skip = 0;
     }
     const ev_p = ev & above(p);
     if ((ev_p & ~quote) == 0 and (st.mode == .none or st.mode == .string)) {
@@ -874,18 +877,30 @@ inline fn regions(bp: [*]const u8, ev: M, quote: M, nl: M, p0: u32, st: *RState)
                     // `\` escapes the next byte, possibly the next block's bit 0.
                     opq |= above(p) & below(i + 2);
                     p = i + 2;
-                    if (p == 65) st.skip0 = true;
+                    if (p == 65) st.skip = 1;
                 }
             },
             .char_first => {
-                // The first byte after `\` always belongs to the literal.
-                opq |= bit(p);
-                p += 1;
+                // The first character after `\` always belongs to the
+                // literal, a whitespace one of three bytes whole (possibly
+                // into the next block).
+                const n: u32 = if (lexer.isUnicodeSpace(bp[p..][0..3])) 3 else 1;
+                opq |= above(p) & below(p + n);
+                p += n;
+                if (p > 64) st.skip = @intCast(p - 64);
                 st.mode = .char_rest;
             },
             .char_rest => {
-                while (p < 64 and !isDelim(bp[p])) : (p += 1) opq |= bit(p);
-                if (p < 64) st.mode = .none;
+                const e = ~sym & above(p);
+                if (e == 0) {
+                    opq |= above(p);
+                    p = 64;
+                    break;
+                }
+                const i: u32 = @ctz(e);
+                opq |= above(p) & below(i);
+                st.mode = .none;
+                p = i;
             },
             .comment => {
                 const e = nl & above(p);
@@ -925,17 +940,55 @@ inline fn prefixXor(x: M) M {
     return y;
 }
 
-/// Planes of the previous block carried into the next (bits 62/63 used).
+/// Planes of the previous block carried into the next (bits 62/63 used, but
+/// for `space`).
 const Prev = struct {
-    sym_colon: M = 0,
+    sym: M = 0,
     apos: M = 0,
-    colon: M = 0,
     tilde: M = 0,
+    /// Bits 0 and 1: bytes of the next block that end a Unicode whitespace
+    /// character begun in this one.
+    space: M = 0,
 
-    fn of(p: Planes) Prev {
-        return .{ .sym_colon = p.sym | p.colon, .apos = p.apos, .colon = p.colon, .tilde = p.tilde };
+    /// Of the block at `bp`, not the first of its input. The bits of a
+    /// whitespace character begun before the block are missing: they are
+    /// bits 0 and 1 of planes of which only 62 and 63 are used.
+    fn at(comptime C: type, bp: [*]const u8) Prev {
+        var p = C.classify(bp[0..BLOCK]);
+        const space = wideSpaces(bp, 0, &p);
+        return .{ .sym = p.sym, .apos = p.apos, .tilde = p.tilde, .space = space };
     }
 };
+
+/// Moves the bytes of the block's Unicode whitespace characters from
+/// `p.sym` to `p.ws`, so that every mask after this sees them as it sees a
+/// space; `carry` holds the ones begun in the block before (`Prev.space`).
+/// Returns this block's own carry. O(1) for a block of ASCII, else O(bytes
+/// 0xE1 to 0xE3).
+inline fn wideSpaces(bp: [*]const u8, carry: M, p: *Planes) M {
+    const v: V = bp[0..BLOCK].*;
+    if (carry == 0 and !anyHigh(v)) return 0;
+    // lane 0 = LSB (little-endian; asserted at file scope).
+    var leads: M = @bitCast(v -% @as(V, @splat(0xE1)) <= @as(V, @splat(0xE3 - 0xE1)));
+    var spaces = carry;
+    var out: M = 0;
+    while (leads != 0) : (leads &= leads - 1) {
+        const i: u32 = @ctz(leads);
+        if (!lexer.isUnicodeSpace(bp[i..][0..3])) continue;
+        spaces |= @as(M, 0b111) << @intCast(i);
+        if (i > 61) out = @as(M, 0b111) >> @intCast(64 - i);
+    }
+    p.sym &= ~spaces;
+    p.ws |= spaces;
+    return out;
+}
+
+/// Whether a byte of `v` is >= 0x80, in the cheapest form the target has:
+/// `umaxv` on aarch64, a sign mask elsewhere (`pmovmskb`).
+inline fn anyHigh(v: V) bool {
+    if (builtin.target.cpu.arch == .aarch64) return @reduce(.Max, v) >= 0x80;
+    return @as(M, @bitCast(v >= @as(V, @splat(0x80)))) != 0;
+}
 
 /// One block's index. `starts`/`ends`: the k-th start pairs with the k-th
 /// end. `hard`: starts owned by the hard zones. `plus1`: `::`/`~@` and float
@@ -951,30 +1004,25 @@ const BlockIndex = struct { starts: M, ends: M, hard: M, plus1: M, nl: M, patch:
 /// `nl` is unmasked: only whole-source builds emit it. Regions start at bit
 /// `p0`. `last_t` carries the previous block's token bit 63; `prev` its planes.
 inline fn index(comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RState, last_t: *M, prev: *Prev) BlockIndex {
-    const r = C.classify(bp[0..BLOCK]);
+    var r = C.classify(bp[0..BLOCK]);
     const pv = prev.*;
-    prev.* = .of(r);
+    const space = wideSpaces(bp, pv.space, &r);
+    prev.* = .{ .sym = r.sym, .apos = r.apos, .tilde = r.tilde, .space = space };
 
     const n1 = bp[BLOCK];
     const n2 = bp[BLOCK + 1];
-    // Atom chars (symbol or `:`) shifted to "previous byte" / "byte before that".
-    const sc = r.sym | r.colon;
-    const p_sc = (sc << 1) | (pv.sym_colon >> 63);
-    const p_sc2 = (sc << 2) | (pv.sym_colon >> 62);
+    // Symbol chars shifted to "previous byte" / "byte before that".
+    const p_sc = (r.sym << 1) | (pv.sym >> 63);
+    const p_sc2 = (r.sym << 2) | (pv.sym >> 62);
     const as0 = r.sym & ~p_sc;
     // `'` starting an atom, and the byte after it (a fresh atom start).
     const qs0 = as0 & r.apos;
     const pq = ((r.apos << 1) | (pv.apos >> 63)) & ~p_sc2;
     const atom_start = as0 | (r.sym & pq);
     const atom_cont = r.sym & p_sc & ~pq;
-    const p_colon = (r.colon << 1) | (pv.colon >> 63);
-    const colon_cont = r.colon & p_colon;
-    const at_cont = r.at & ((r.tilde << 1) | (pv.tilde >> 63));
-    const cont_out = atom_cont | colon_cont | at_cont;
-    const colon_start = r.colon & ~p_colon;
+    const colon_start = r.colon & atom_start;
     const n_digit = (r.digit >> 1) | flag(isDigit(n1), 63);
     const n_colon = (r.colon >> 1) | flag(n1 == ':', 63);
-    const n_colon2 = (r.colon >> 2) | flag(n1 == ':', 62) | flag(n2 == ':', 63);
     const n_apos = (r.apos >> 1) | flag(n1 == '\'', 63);
     const n_at = (r.at >> 1) | flag(n1 == '@', 63);
     const hash_start = atom_start & r.hash;
@@ -982,24 +1030,28 @@ inline fn index(comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RStat
     var regex: M = 0;
     if (hash_start != 0) {
         // `##Inf`: the atom is the lexer's token (`##` + symbol chars),
-        // `.float`.
-        sym_float = hash_start & ((r.hash >> 1) | flag(n1 == '#', 63));
+        // `.float`, but for `###`, a `##` before another dispatch: hard.
+        const n_hash2 = (r.hash >> 2) | flag(n1 == '#', 62) | flag(n2 == '#', 63);
+        sym_float = hash_start & ((r.hash >> 1) | flag(n1 == '#', 63)) & ~n_hash2;
         // `#"` with the `"` in this block and range (so never bit 63: that
         // `#` stays hard): the `"` opens a string region and continues the
-        // `#`'s token, `.regex`. (Bits of a `#` inside a region or comment
-        // are inert: it is no start, its `"` no token or already a
-        // continuation.)
+        // `#`'s token, `.regex`, if that `#` is `live` (in `\#"s"` it is
+        // a character and the `"` starts a token).
         regex = hash_start & (r.quote >> 1) & (valid >> 1);
     }
     const sign_num = atom_start & r.plus_minus & n_digit;
-    // Hard: other `#` dispatch at an atom start, `''`, `:::`; numbers below.
-    var hard = (hash_start & ~sym_float & ~regex) | (qs0 & n_apos) | (colon_start & n_colon & n_colon2);
+    // Hard: other `#` dispatch at an atom start, `''`; numbers below.
+    var hard = (hash_start & ~sym_float & ~regex) | (qs0 & n_apos);
 
     const ev = (r.quote | r.bslash | r.semi) & valid;
-    const rg = regions(bp, ev, r.quote, r.nl, p0, st);
+    const rg = regions(bp, ev, r.quote, r.nl, r.sym, p0, st);
     const opq = rg.opaque_ & valid;
     const cmt = rg.comment;
     const live = ~opq & ~cmt;
+    // `~@`, unless the `~` is a character or comment (`\~@x`).
+    const tilde = r.tilde & live;
+    const cont_out = atom_cont | (r.at & ((tilde << 1) | (pv.tilde >> 63)));
+    prev.tilde = tilde;
 
     // Numbers stay on the index as `[+-]?\d+(\.\d*)?` ending inside the
     // block (`readNumber` without its suffix rules); otherwise the start is
@@ -1034,7 +1086,7 @@ inline fn index(comptime C: type, bp: [*]const u8, valid: M, p0: u32, st: *RStat
     const plus1 = (r.tilde & n_at) | (colon_start & n_colon) | float;
 
     const tok = (~r.ws | opq) & ~cmt & valid;
-    const cont = (cont_out & live) | opq | (regex << 1);
+    const cont = (cont_out & live) | opq | ((regex & live) << 1);
     const starts = tok & ~cont;
     // Past `valid` no end: the end at `hi` of a token open there is the next
     // range's (at EOF, `finishEof` emits it).
@@ -1335,15 +1387,15 @@ fn hardZone(comptime S: type, allocator: Allocator, out: *S, source: []const u8,
         };
         out.hardToken(t.tag, p, t.end);
         p = t.end;
-        if (p >= source.len or !isAtom(source[p]) or !isAtom(source[p - 1])) return p;
+        if (p >= source.len or !isSym(source[p]) or !isSym(source[p - 1]) or lexer.unicodeSpaceAt(source, p) != 0) return p;
     }
 }
 
 const Inline = struct { tag: TokenTag, end: u32 };
 
 /// The token `Lexer.next` reads at a `#` token start `p`, for the
-/// fixed-prefix dispatch forms (clz#469): `#(` `#{` `#_` `#'` `#?` `#?@` `##…`
-/// `#"…"`.
+/// fixed-prefix dispatch forms (clz#469): `#(` `#{` `#_` `#'` `#^` `#?` `#?@`
+/// `##…` `#"…"`.
 /// Null for everything else, which the scalar `Lexer` reads (one copy of
 /// `readNumber`/`readSymbol`). `lx` is the zone's lexer over the source (its
 /// `pos` is scratch). Guarded by the differential against
@@ -1356,11 +1408,12 @@ fn inlineToken(lx: *lexer.Lexer, p: u32) ?Inline {
         '{' => .{ .tag = .hash_set, .end = p + 2 },
         '_' => .{ .tag = .hash_discard, .end = p + 2 },
         '\'' => .{ .tag = .var_quote, .end = p + 2 },
+        '^' => .{ .tag = .meta, .end = p + 2 },
         '?' => if (p + 2 < source.len and source[p + 2] == '@')
             .{ .tag = .hash_cond_splice, .end = p + 3 }
         else
             .{ .tag = .hash_cond, .end = p + 2 },
-        '#' => .{ .tag = .float, .end = symbolEnd(source, p + 2) },
+        '#' => .{ .tag = .float, .end = if (p + 2 < source.len and source[p + 2] == '#') p + 2 else symbolEnd(source, p + 2) },
         '"' => regex: {
             lx.pos = p + 2;
             const tok = lx.readStringAs(.regex, p + 1);
@@ -1373,14 +1426,14 @@ fn inlineToken(lx: *lexer.Lexer, p: u32) ?Inline {
 /// End of the symbol-char run from `i`. O(run length).
 fn symbolEnd(source: []const u8, i: u32) u32 {
     var e = i;
-    while (e < source.len and isSym(source[e])) e += 1;
+    while (e < source.len and isSym(source[e]) and lexer.unicodeSpaceAt(source, e) == 0) e += 1;
     return e;
 }
 
 /// Block byte pointers with `ptr(base)[0 .. 64 + READ_PAST]` readable without
 /// leaving `source`: a block whose over-read would pass the end of `source`
-/// is served from `tail`, a zero-padded copy of the source suffix (0x00 is in
-/// no class). Only the last two blocks can be such blocks.
+/// is served from `tail`, a copy of the source suffix padded with spaces (a
+/// token at the end of the source ends there, as before any space). Only the last two blocks can be such blocks.
 pub const Blocks = struct {
     src: []const u8,
     /// First block base served from `tail`.
@@ -1391,7 +1444,7 @@ pub const Blocks = struct {
         // Smallest block base `b` with `b + 64 + READ_PAST > src.len`; never
         // past the last block (`floor((len - 8) / 64) * 64 < len`).
         const tb = if (src.len < BLOCK + READ_PAST) 0 else ((src.len - BLOCK - READ_PAST) / BLOCK + 1) * BLOCK;
-        var self: Blocks = .{ .src = src, .tail_base = tb, .tail = @splat(0) };
+        var self: Blocks = .{ .src = src, .tail_base = tb, .tail = @splat(' ') };
         @memcpy(self.tail[0 .. src.len - tb], src[tb..]);
         return self;
     }

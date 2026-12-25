@@ -64,6 +64,11 @@ pub fn split(allocator: Allocator, t: Tape, pairs: []const u32, n_chunks_req: u3
                 try stack.append(allocator, .{ .rem = 1, .kind = .discard });
                 i += 1;
             },
+            .float => {
+                completes = !t.isSymbolicPrefix(i);
+                if (!completes) try stack.append(allocator, .{ .rem = 1, .kind = .form });
+                i += 1;
+            },
             else => {
                 i += 1;
                 completes = true;
