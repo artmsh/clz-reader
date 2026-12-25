@@ -28,6 +28,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const test_step = b.step("test", "Run the reader tests");
+    const corpus = corpusFiles(b) catch |err| std.debug.panic("test/corpus: {t}", .{err});
     for (test_files) |test_file| {
         const test_mod = b.createModule(.{
             .root_source_file = b.path(test_file),
@@ -41,6 +42,7 @@ pub fn build(b: *std.Build) void {
         const run_t = b.addRunArtifact(t);
         // The corpus is addressed relative to the package root.
         run_t.setCwd(b.path("."));
+        for (corpus) |file| run_t.addFileInput(b.path(file));
         test_step.dependOn(&run_t.step);
         if (std.mem.eql(u8, test_file, "test/reader_behavior_test.zig")) {
             b.step("test-reader-behavior", "Run syntax-level reader behavior tests").dependOn(&run_t.step);
@@ -71,4 +73,24 @@ pub fn build(b: *std.Build) void {
     const fuzz_run = b.addRunArtifact(fuzz_exe);
     fuzz_run.addPassthruArgs();
     b.step("fuzz-tape", "Differential stage-1 fuzzer vs Tape.buildScalar (safe)").dependOn(&fuzz_run.step);
+}
+
+/// The files under `test/corpus`. The tests read them at run time, so without
+/// them as inputs a changed corpus would be answered from the cache.
+fn corpusFiles(b: *std.Build) ![]const []const u8 {
+    const io = b.graph.io;
+    const arena = b.graph.arena;
+    var dir = b.root.openDir(io, "test/corpus", .{ .iterate = true }) catch |err| switch (err) {
+        // As a dependency the package comes without its tests.
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer dir.close(io);
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    var files: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .file) try files.append(arena, b.pathJoin(&.{ "test/corpus", entry.path }));
+    }
+    return files.items;
 }
