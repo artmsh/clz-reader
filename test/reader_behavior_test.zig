@@ -1462,6 +1462,21 @@ test "parser: #! and #< are errors where they stand, in either dialect" {
     try expectParses("#a<b 1 #a! 2 #>x 3", .{});
 }
 
+test "parser: the namespace of a #:ns{} is checked before its map" {
+    const NS = reader.parser.NS_MAP_NS;
+    for ([_][2][]const u8{ .{ "#:n/m{:a 1x}", "n/m" }, .{ "#:n/m{:a 1 :a 2}", "n/m" }, .{ "#:n/m{:a}", "n/m" }, .{ "#:n/m {:a 1", "n/m" }, .{ "[#:1{} 1x]", "1" } }) |c|
+        try expectFailure(c[0], .{}, NS, c[1]);
+    // That there is a map at all comes first.
+    try expectFailure("#:n/m 1", .{}, reader.parser.NS_MAP_NO_MAP, "1");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, bool }{ .{ "#:n/m{:a 1", false }, .{ "#:n/m", true }, .{ "#:n{:a 1", true } }) |c| {
+        var p = try Parser.init(arena.allocator(), c[0], .{});
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expectEqual(c[1], p.failedAtEnd());
+    }
+}
+
 test "ast: nodeStartingAt finds the forms of a #()" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
