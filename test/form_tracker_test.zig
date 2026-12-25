@@ -331,6 +331,21 @@ test "probe: every depth-0 token inside a chain, in a span the parser can judge 
     try expectProbes("x (a) :k ", &.{.{ 2, 2 }});
 }
 
+test "probe: #! and #< are known to be errors as soon as the token ends" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "#<x> |1 ", "#! |a ", "'#!/b/c |a ", "^:m #<|[a] ", "#_#<x> |1 " }) |case| {
+        errdefer std.debug.print("{s}\n", .{case});
+        const at = std.mem.indexOfScalar(u8, case, '|').?;
+        const src = try std.mem.concat(arena.allocator(), u8, &.{ case[0..at], case[at + 1 ..] });
+        const want = if (src[at - 1] == ' ') at else at + 1;
+        for ([_]reader.parser.Options{ .{}, .{ .dialect = .edn } }) |opts| {
+            if (opts.dialect == .edn and src[0] == '\'') continue;
+            try testing.expectEqual(want, try rejectedAfter(arena.allocator(), src, opts));
+        }
+    }
+}
+
 /// How much of `src`, fed a byte at a time, a reader has seen when it knows
 /// that the parser rejects it: a boundary's parse, a probe or a `#?(...)`
 /// fails, or the form it reads does not fit (`Role`). Null if none does.

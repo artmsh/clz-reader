@@ -1396,6 +1396,20 @@ test "parser: a % of a #() counts and is checked where it is read, also in a dro
     try expectFailure("%/", .{}, reader.parser.INVALID_TOKEN, "%/");
 }
 
+test "parser: #! and #< are errors where they stand, in either dialect" {
+    for ([_]reader.parser.Dialect{ .source, .edn }) |dialect| {
+        const opts: reader.parser.Options = .{ .dialect = dialect };
+        try expectFailure("#<x> 1", opts, reader.parser.NO_DISPATCH, "<");
+        try expectFailure("#<", opts, reader.parser.NO_DISPATCH, "<");
+        try expectFailure("[#<a.b.C@1f> 2", opts, reader.parser.NO_DISPATCH, "<");
+        try expectFailure("#!/bin/x\n(a)", opts, reader.parser.NO_DISPATCH, "!");
+        try expectFailure("#! x", opts, reader.parser.NO_DISPATCH, "!");
+        try expectFailure("#_#!x 1", opts, reader.parser.NO_DISPATCH, "!");
+    }
+    // Other tags of these characters are tags.
+    try expectParses("#a<b 1 #a! 2 #>x 3", .{});
+}
+
 test "ast: nodeStartingAt finds the forms of a #()" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
