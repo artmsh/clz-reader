@@ -299,6 +299,24 @@ fn expectError(src: []const u8, msg: ?[]const u8, lexeme: []const u8) !void {
     try testing.expectEqualStrings(lexeme, d.lexeme);
 }
 
+test "reader-cond splice: an error without a message where one form is needed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{
+        "['#?@(:clj [a b])]",     "[^#?@(:clj [:a b])]",      "[^:a #?@(:clj [b])]",     "[#t #?@(:clj [1])",      "[#_#?@(:clj [1 2]) 3]",
+        "[##;c\n#?@(:clj [Inf])", "#?(:clj #?@(:clj [1 2]))", "#?(:cljs #?@(:clj [1]))", "#?(#?@(:clj [:clj 1]))",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try testing.expectError(error.UnexpectedToken, p.parseAllAst());
+        const d = p.diag.?;
+        try testing.expectEqual(null, d.msg);
+        try testing.expectEqualStrings("#?@", d.lexeme);
+        try testing.expectEqual(std.mem.indexOf(u8, src, "#?@").?, p.tape.starts[d.pos]);
+        try testing.expect(!p.failedAtEnd());
+    }
+}
+
 test "reader-cond: #_ and a conditional that yields nothing are skipped inside a conditional" {
     for ([_][]const u8{
         "[1 #?(:clj #_a 2)]",     "[1 #?(#_a :clj 2)]",             "[1 #?(:clj #?(:cljs 1) 2)]",
@@ -448,9 +466,9 @@ test "read-eval: the form after #= is read by the ordinary rules" {
     defer arena.deinit();
     const opts: reader.parser.Options = .{ .read_eval = .pass };
     for ([_]struct { []const u8, ast.NodeTag }{
-        .{ "#=1", .integer },  .{ "#=-1.5 ", .float },         .{ "#=:a", .keyword },   .{ "#=::a", .auto_keyword },    .{ "#=nil", .nil },
-        .{ "#='a", .quote },   .{ "#=\"s\"", .string },        .{ "#=#_x y", .symbol }, .{ "#=#t 1", .tagged_literal }, .{ "#=#=a", .tagged_literal },
-        .{ "#=^:a b", .meta }, .{ "#=#?(:clj [1])", .vector }, .{ "#=a.b/c", .symbol },
+        .{ "#= 1", .integer },   .{ "#=(f 1)", .list },   .{ "#=1", .integer },    .{ "#=-1.5 ", .float },         .{ "#=:a", .keyword },         .{ "#=::a", .auto_keyword }, .{ "#=nil", .nil },
+        .{ "#='a", .quote },     .{ "#=\"s\"", .string }, .{ "#=#_x y", .symbol }, .{ "#=#t 1", .tagged_literal }, .{ "#=#=a", .tagged_literal }, .{ "#=^:a b", .meta },       .{ "#=#?(:clj [1])", .vector },
+        .{ "#=a.b/c", .symbol },
     }) |c| {
         errdefer std.debug.print("{s}\n", .{c[0]});
         var p = try Parser.init(arena.allocator(), c[0], opts);
