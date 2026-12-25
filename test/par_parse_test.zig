@@ -1631,3 +1631,22 @@ test "parser: a max_depth of 1, 2 and 3" {
         try testing.expectEqual(case[0], try depthOf(a, case[1]));
     }
 }
+
+test "parser: levels cut at the limit wait for more only when they can be closed" {
+    const a = testing.allocator;
+    // 512 brackets lack closers alone; a prefix lacks a form, which would be one level too deep.
+    for ([_]struct { []const u8, usize, bool }{
+        .{ "(", 512, true },   .{ "[", 512, true },  .{ "#{", 512, true },
+        .{ "'", 511, true },   .{ "#_", 511, true }, .{ "#t ", 511, true },
+        .{ "'", 512, false },  .{ "@", 512, false }, .{ "#t ", 512, false },
+        .{ "#_", 512, false }, .{ "^", 512, false },
+    }) |c| {
+        errdefer std.debug.print("{d} x {s}\n", .{ c[1], c[0] });
+        const src = try repeatForm(a, c[0], c[1]);
+        defer a.free(src);
+        var p = try Parser.init(a, src, .{});
+        defer p.deinit();
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expectEqual(c[2], p.failedAtEnd());
+    }
+}

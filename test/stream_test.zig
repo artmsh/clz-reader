@@ -76,7 +76,7 @@ test "stream: an error at top level, in or after a prefix chain, shows at the to
     }
 }
 
-test "stream: an error inside a bracket shows at the closer, and in the input so far at a line end" {
+test "stream: an error inside a bracket or a string shows at the closer, and in the input so far at a line end" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -91,6 +91,8 @@ test "stream: an error inside a bracket shows at the closer, and in the input so
         .{ "(#:n 1 ", ")", 5 },
         .{ "(#(#( ", ")))", 3 },
         .{ "'(08 ", ")", 2 },
+        .{ "\"\\q", "\"", 0 },
+        .{ "(\"\\q abc", "\")", 1 },
     }) |c| {
         errdefer std.debug.print("[{s}]\n", .{c[0]});
         // What a prompt asks when a line ends (R44).
@@ -129,7 +131,7 @@ test "stream: every read_cond and read_eval gives the forms of the whole parse, 
         try expectSame(try st.whole(a, c.src, opts), got);
         try testing.expectEqual(if (mode == .reject) c.reject else c.preserve, got.items[0].at);
     };
-    for ([_]struct { []const u8, u32 }{ .{ "#=(f) y ", 5 }, .{ "'#=(f x) y ", 8 }, .{ "#=[1] y ", 5 }, .{ "(#=(f)) y ", 7 }, .{ "^:m #=(f) y ", 9 } }) |c| {
+    for ([_]struct { []const u8, u32 }{ .{ "#=(f) y ", 5 }, .{ "'#=(f x) y ", 8 }, .{ "#=[1] y ", 5 }, .{ "(#=(f)) y ", 7 }, .{ "^:m #=(f) y ", 9 }, .{ "#=x y ", 4 }, .{ "'#=x y ", 5 }, .{ "#= x y ", 5 }, .{ "#='x y ", 5 }, .{ "(#=x) y ", 5 } }) |c| {
         errdefer std.debug.print("read_eval [{s}]\n", .{c[0]});
         const passed = try byBytes(a, c[0], .{ .read_eval = .pass });
         try expectSame(try st.whole(a, c[0], .{ .read_eval = .pass }), passed);
@@ -138,6 +140,9 @@ test "stream: every read_cond and read_eval gives the forms of the whole parse, 
         const refused = try byBytes(a, c[0], .{ .read_eval = .reject });
         try expectSame(try st.whole(a, c[0], .{ .read_eval = .reject }), refused);
         try testing.expect(refused.items[0].kind == .err);
+        // At the token itself, or at the closer of the bracket around it.
+        const eval = std.mem.indexOf(u8, c[0], "#=").?;
+        try testing.expectEqual(if (c[0][0] == '(') c[1] else eval + 2, refused.items[0].at);
     }
 }
 
