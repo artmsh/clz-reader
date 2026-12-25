@@ -1335,10 +1335,12 @@ test "parser syntax: metadata stays wrapped on names and other forms" {
 test "parser syntax: scalar payloads match reader behavior" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var p = try Parser.init(arena.allocator(), "nil true false 42 \"hello\" \\a \\newline \\space \\tab \\return \\backspace \\formfeed \\u0041 2/3 7N 7M 0.0M ##NaN ##Inf ##-Inf #\"a*b\"", .{});
+    var p = try Parser.init(arena.allocator(), "nil true false 42 \"hello\" \\a \\newline \\space \\tab \\return \\backspace \\formfeed \\u0041 2/3 7N 7M 0.0M ##NaN ##Inf ##-Inf #\"a*b\"" ++
+        // Bytes that are no UTF-8, or a character cut short, are kept.
+        " \"\xff \xe2\x82\" #\"\xc3\" ;\xed\xa0\x80 \xf0\x9f\n z", .{});
     const tree = try p.parseAllAst();
     const roots = tree.roots();
-    try testing.expectEqual(@as(usize, 21), roots.len);
+    try testing.expectEqual(@as(usize, 24), roots.len);
     try testing.expectEqual(ast.NodeTag.nil, tree.node(roots[0]).tag);
     try testing.expect(tree.booleanValue(roots[1]));
     try testing.expect(!tree.booleanValue(roots[2]));
@@ -1355,6 +1357,36 @@ test "parser syntax: scalar payloads match reader behavior" {
     try testing.expect(std.math.isPositiveInf(tree.floatValue(roots[18])));
     try testing.expect(std.math.isNegativeInf(tree.floatValue(roots[19])));
     try testing.expectEqualStrings("a*b", tree.regexValue(roots[20]));
+    try testing.expectEqualStrings("\xff \xe2\x82", tree.stringValue(roots[21]));
+    try testing.expectEqualStrings("\xc3", tree.regexValue(roots[22]));
+    const z = tree.node(roots[23]).span;
+    try testing.expectEqual([2]u32{ 2, 2 }, [2]u32{ z.start_line, z.start_col });
+}
+
+test "parser syntax: `Object.` at the head of a written list is `clz/sentinel`" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "(Object.)", "clz/sentinel" }, .{ "(Object. 1)", "clz/sentinel" }, .{ "'(Object.)", "clz/sentinel" },
+        .{ "[Object.]", "Object." },      .{ "(f Object.)", "Object." },      .{ "(^:a Object.)", "Object." },
+        .{ "#(Object.)", "Object." },     .{ "Object.", "Object." },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var p = try Parser.init(arena.allocator(), case[0], .{});
+        const tree = try p.parseAllAst();
+        var found: usize = 0;
+        for (tree.nodes.items, 0..) |node, id| {
+            if (node.tag != .symbol) continue;
+            if (!std.mem.eql(u8, "Object.", case[0][node.span.start..node.span.end])) continue;
+            // The node the rewrite replaced may still be in the table; the
+            // tree does not reach it.
+            if (std.mem.indexOfScalar(ast.NodeId, tree.child_ids.items, @intCast(id)) == null and
+                std.mem.indexOfScalar(ast.NodeId, tree.roots(), @intCast(id)) == null) continue;
+            found += 1;
+            try testing.expectEqualStrings(case[1], tree.symbolName(@intCast(id)));
+        }
+        try testing.expectEqual(@as(usize, 1), found);
+    }
 }
 
 test "parser syntax: discard placement and dangling discard" {
@@ -1411,6 +1443,13 @@ test "parser: a duplicate key is one the JVM finds equal, and is named as writte
     try expectFailure("#{x ^:m x}", .{}, dup, "^:m x");
     try expectFailure("#{'x (quote x)}", .{}, dup, "(quote x)");
     try expectFailure("#{:\u{e9} :\u{e9}}", .{}, dup, ":\u{e9}");
+    // A literal is checked when it closes: an error inside it comes first,
+    // one after it does not.
+    try expectFailure("{:a 1 :a 2 :b 1x}", .{}, reader.parser.INVALID_NUMBER, "1x");
+    try expectFailure("#{a a [1/x]}", .{}, reader.parser.INVALID_NUMBER, "1/x");
+    try expectFailure("{:a 1 :a}", .{}, "Map literal must contain an even number of forms", "}");
+    try expectFailure("[{:a 1 :a 2} 1x]", .{}, dup, ":a");
+    try expectFailure("{#{a a} 1x}", .{}, dup, "a");
     // Not the JVM's answer: it reads both NaNs as one object.
     try expectParses("#{##NaN ##NaN}", .{});
     for ([_][]const u8{ "#{1 1.0}", "#{1.0 1.0M}", "#{x :x \"x\"}", "#{#\"a\" #\"a\"}", "#{#(f %) #(f %)}", "#::{:a 1 :user/a 2}" }) |src| try expectParses(src, .{});

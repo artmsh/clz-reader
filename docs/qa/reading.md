@@ -11,8 +11,8 @@ The rows say what must happen when a source is read: which tree, which values, w
 | R-01 | Put each ASCII character at the start, inside and at the end of `ab`, `:ab` and `a/b`, in both dialects | As the JVM: one name, a name and another form, or an error | high | jvm | part: JVM table has about 20 of the 128 characters |
 | R-02 | Read each malformed name: `a:`, `a::b`, `:::a`, `a/b:`, `:a:/b`, `/a`, `a/`, `//`, `a/1b`, `x/0`; and `x/1` to `x/9` in both dialects | `Invalid token: X` with the whole name, colon included, at its first character; `x/1` to `x/9` are read in `.source` and refused in `.edn` | mid | unit | part: atoms has the message for three of the ten, and one position, `:a/`; JVM table has `x/1` and `x/9` |
 | R-03 | `a` and `b` with each code point from U+0000 to U+FFFF between them | Two forms exactly where `Character.isWhitespace` holds or for a comma; one name for U+00A0, U+2007, U+202F, U+FEFF and U+0085, and for a digit past ASCII, which may also start one [R10] | high | jvm | part: JVM table has 20 code points |
-| R-04 | A byte sequence that is not UTF-8 (lone 0x80, 0xFF, cut short at the end of input, overlong, a surrogate in three bytes, past U+10FFFF) in a name, keyword, tag, `#:ns`, number and character | An error at that atom; no crash, and nothing after it is misread | high | unit | none |
-| R-05 | The same bytes in a string, a regex and a comment, and a string or comment that ends in the middle of a character | String and regex hold the same bytes, the comment is skipped, later spans are right | high | unit | none |
+| R-04 | A byte sequence that is not UTF-8 (lone 0x80, 0xFF, cut short at the end of input, overlong, a surrogate in three bytes, past U+10FFFF) in a name, keyword, tag, `#:ns`, number and character | An error at that atom; no crash, and nothing after it is misread | high | unit | part: atoms has message and lexeme in `.source`; no position, not in `.edn` |
+| R-05 | The same bytes in a string, a regex and a comment, and a string or comment that ends in the middle of a character | String and regex hold the same bytes, the comment is skipped, later spans are right | high | unit | part: "scalar payloads match reader behavior" has a lone byte, a cut character and a surrogate, not each kind in each place |
 | R-06 | `nil`, `true`, `false` alone, as part of a name (`nil?`, `true:a`, `nil/a`), as a keyword, a tag and a `#:` prefix | A node of its own kind only when alone; a tag or prefix is an error | mid | jvm | part: JVM table lacks `nil/a`, `:nil`, `true.` |
 | R-07 | A `;` comment, holding brackets, quotes and a carriage return, between each two neighbouring tokens, `#?` or `#:ns` and their bracket included [R2], and at the end without a line feed | It ends at the line feed only and separates like a space | mid | model | simulation; JVM table for the end without a line feed |
 
@@ -51,7 +51,7 @@ The rows say what must happen when a source is read: which tree, which values, w
 | R-38 | Two keys that are not equal, or whose value the reader cannot know (`1` and `1.0`, `#(f %)` twice, a regex twice, `##NaN` twice, a syntax-quoted form twice, `::a` and `:user/a`, `#=x` twice, a kept conditional twice) | Read | high | jvm | part: no `#=`, no kept conditional |
 | R-39 | Big decimals as keys: `1e3M` and `1000M`, two exponents near the `int` limit, 10,000 digits | Equal or not by value, in time linear in the text | high | unit | part: JVM table has small ones |
 | R-40 | 32 and 33 keys, 128 and 129 keys, with the repeat first, last, and nested in the last key | The same answer on both sides of each threshold | mid | model | part: simulation; no repeat nested in the last key |
-| R-41 | A duplicate in a map that also holds a later error, before and after the `}` | The first error as the JVM meets it: a map is checked when it closes, so an error inside it wins | mid | jvm | none |
+| R-41 | A duplicate in a map that also holds a later error, before and after the `}` | The first error as the JVM meets it: a map is checked when it closes, so an error inside it wins | mid | jvm | "a duplicate key is one the JVM finds equal, and is named as written" |
 
 ## Metadata
 
@@ -104,7 +104,7 @@ The rows say what must happen when a source is read: which tree, which values, w
 | R-81 | One program without source-only syntax, read in both dialects | The same tree and spans | mid | model | simulation |
 | R-82 | `read_eval = .pass` before a list, a symbol, a number, a keyword, `nil`, a malformed name, with and without a space | Tag `=` and the form that follows, read by the ordinary rules [R7]; always an error in `.edn` and by default; F-35 has the same in a stream | mid | unit | "the form after #= is read by the ordinary rules", "rejected unless the caller asks for it" |
 | R-85 | `fn_id_base` of 0 and 57 for a program read whole and in pieces | The same parameter names | low | unit | "`#()` reads as the JVM's `fn*` form…" |
-| R-86 | `(Object.)`, `(Object. 1)`, `'(Object.)`, `[Object.]`, `(f Object.)`, `(^:a Object.)`, `#(Object.)` | Only the bare head of a written list becomes `clz/sentinel`, spanning `Object.` [R14]; the body of `#()` keeps `Object.` [R29] | low | unit | none |
+| R-86 | `(Object.)`, `(Object. 1)`, `'(Object.)`, `[Object.]`, `(f Object.)`, `(^:a Object.)`, `#(Object.)` | Only the bare head of a written list becomes `clz/sentinel`, spanning `Object.` [R14]; the body of `#()` keeps `Object.` [R29] | low | unit | "`Object.` at the head of a written list is `clz/sentinel`" |
 
 ## Positions and diagnostics
 

@@ -1271,6 +1271,18 @@ test "parser: an atom the JVM reader rejects fails with its message" {
         .{ "[#?(:clj 1 } 2)]", "" },
         .{ "#?[1]", "read-cond body must be a list" },
         .{ "[#?@(:clj 1)]", "Spliced form list in read-cond-splicing must implement java.util.List" },
+        // Bytes that are no UTF-8, which the JVM's reader never sees: alone,
+        // cut short, overlong, a surrogate, past U+10FFFF.
+        .{ "[a\x80b 1x]", "Invalid token: a\x80b" },
+        .{ ":\xff", "Invalid token: :\xff" },
+        .{ "(f ::a\xe2\x82", "Invalid token: ::a\xe2\x82" },
+        .{ "\xc0\xaf 1x", "Invalid token: \xc0\xaf" },
+        .{ "\xed\xa0\x80 1x", "Invalid token: \xed\xa0\x80" },
+        .{ "\xf4\x90\x80\x80 1x", "Invalid token: \xf4\x90\x80\x80" },
+        .{ "#t\xff 1x", "Invalid token: t\xff" },
+        .{ "#:n\xff{:a 1x}", "Namespaced map must specify a valid namespace: n\xff" },
+        .{ "1\x80 1x", "Invalid number: 1\x80" },
+        .{ "\\\xff 1x", "Unsupported character: \\\xff" },
     }) |case| {
         var out: std.Io.Writer.Allocating = .init(a);
         defer out.deinit();
