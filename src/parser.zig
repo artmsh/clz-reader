@@ -760,7 +760,7 @@ pub const Parser = struct {
     fn parsePreservedCond(self: *Parser, tag: []const u8) ParseError!ast.NodeId {
         const tok = self.bump();
         const tag_node = self.tree.appendSymbol(try self.atom(tag), tok.span) catch return error.OutOfMemory;
-        if (self.current.tag != .lparen) return self.fail(error.UnexpectedToken);
+        if (self.current.tag != .lparen) return self.failUnlessEof(COND_NO_LIST);
         const body = try self.parseListAst();
         const children = [_]ast.NodeId{ tag_node, body };
         return self.tree.appendChildren(.tagged_literal, &children, self.spanFromTokenToNode(tok.span, body)) catch return error.OutOfMemory;
