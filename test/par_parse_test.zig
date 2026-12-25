@@ -1042,9 +1042,10 @@ test "par_parse: plans cover dense top-level forms that add nodes, bytes or root
         "#(+ % %1 %&)",
         "#inst \"x\"", "#t x", // a tag token yields two nodes
         "#?@(:clj [a b c])", // one item, several roots
-        "3N",                 "99999999999999999999", // bigs
+        "3N",                                  "99999999999999999999", // bigs
         // Big ints of fewer than 19 characters, and with more digits than the token has.
-        "0xFFFFFFFFFFFFFFFF", "-0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        "36r1Y2P0IJ32E8E8",                    "0xFFFFFFFFFFFFFFFF",
+        "-0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
         "4.5M", // big_decimals
         "(Object.)", // the shim's `clz/sentinel` symbol
         "200000000000000000000/2", "1/3", // a ratio reducing to a big int; a ratio

@@ -144,18 +144,47 @@ test "stream: every read_cond and read_eval gives the forms of the whole parse, 
 test "stream: a chain of one opener, never closed, is refused at the token the whole parse refuses" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    for ([_][]const u8{ "(", "[", "{:k ", "#{", "'", "\x60", "~", "@", "#'", "^:a ", "^{:a 1} ", "#foo ", "#_", "#?(:clj ", "#:a{:k ", "~@" }) |open| {
-        errdefer std.debug.print("opener {s}\n", .{open});
-        const src = try repeat(a, "", open, 600, "");
-        const want = (try st.whole(a, src, .{})).items[0];
-        const got = (try byBytes(a, src, .{})).items[0];
+    for ([_]u32{ 64, 512, 1000 }) |max| for ([_][]const u8{ "(", "[", "{:k ", "#{", "'", "\x60", "~", "@", "#'", "^:a ", "^{:a 1} ", "#foo ", "#_", "#?(:clj ", "#:a{:k ", "~@" }) |open| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        errdefer std.debug.print("opener {s}, max_depth {d}\n", .{ open, max });
+        const src = try repeat(a, "", open, max + 88, "");
+        const want = (try st.whole(a, src, .{ .max_depth = max })).items[0];
+        const got = (try byBytes(a, src, .{ .max_depth = max })).items[0];
         try testing.expectEqualStrings(parser.TOO_DEEP, want.text);
         try testing.expectEqualStrings(parser.TOO_DEEP, got.text);
         try testing.expectEqual(want.start, got.start);
         // With that token; the tracker counts no atom as a level, so where one is refused with the next opener.
         try testing.expect(got.at <= want.end + open.len);
-    }
+    };
+}
+
+test "stream: a form within the caller's max_depth is parsed once, when it ends" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = try std.mem.concat(a, u8, &.{ try repeat(a, "", "[", 1000, "x"), try repeat(a, "", "]", 1000, " y ") });
+    var s: st.Stream = .init(a, a, .{ .max_depth = 2000 });
+    defer s.deinit();
+    for (1..2002) |n| try s.give(src, @intCast(n));
+    try testing.expectEqual(@as(usize, 1), s.out.items.len);
+    try testing.expectEqual(@as(u32, 2001), s.out.items[0].at);
+    try testing.expectEqual(@as(u64, 1), s.attempts);
+}
+
+test "feedOne: end is the end of the number that ended, whatever follows the blanks after it" {
+    for ([_][]const u8{ "1", "1x" }) |head| for ([_][]const u8{ "", " ", " ;c\n", "\n\n" }) |blanks| for ([_][]const u8{ "", "a", "(", ";c", "\"", "\"a", "#\"", "\"a\" " }) |next| {
+        var buf: [32]u8 = undefined;
+        const input = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ head, blanks, next });
+        // Else the number goes on, or may.
+        if (blanks.len == 0 and (next.len == 0 or next[0] == 'a' or next[0] == '#')) continue;
+        errdefer std.debug.print("[{s}]\n", .{input});
+        var t: ft.FormTracker = .{};
+        defer t.deinit(testing.allocator);
+        const fed = try t.feedOne(testing.allocator, input);
+        try testing.expect(fed.boundary);
+        try testing.expectEqual(@as(u32, @intCast(head.len)), fed.end);
+    };
 }
 
 test "stream: after a reset a tracker is as a new one, wherever the input stopped" {
@@ -273,30 +302,36 @@ test "skip: a form refused for its depth ends where a parser without the limit e
         .{ .open = "[#?@(:clj [", .close = "])]", .edn = false },
     };
     const mids = [_][]const u8{
-        "x",              "\")\"", "\\)", "; )\n x",        "#\"]\\\"\"", "(1 2)",     "\\(",     "#_(a) b",   "1'a",        "#?(:cljs 1) 2",
-        "'#?(:cljs 1) 3", "##Inf", "#'a", "#?@(:clj []) 8", "#\\a",       "\"\\\"]\"", "a\"]\"b", "\\newline", "#_#_ 1 2 3", "\\\xe3\x80\x81",
+        "x",              "\")\"",                "\\)",              "; )\n x",              "#\"]\\\"\"",  "(1 2)",                      "\\(",     "#_(a) b",   "1'a",        "#?(:cljs 1) 2",
+        "'#?(:cljs 1) 3", "##Inf",                "#'a",              "#?@(:clj []) 8",       "#\\a",        "\"\\\"]\"",                  "a\"]\"b", "\\newline", "#_#_ 1 2 3", "\\\xe3\x80\x81",
+        // A feature of the caller's, and what reads as nothing beside it.
+        "#?(:bb x)",      "'#?(:cljs 1 :bb x) 2", "'#?(:bb #_1 x) 2", "'#?(#_:cljs :bb x) 2", "'#?(:x 1) 2", "'#?(:bb x :clj #?(:x 1)) 2",
     };
     var read: usize = 0;
     var ended: usize = 0;
-    for ([_]parser.Dialect{ .source, .edn }) |d| for (shapes) |sh| for (mids) |mid| {
+    for ([_]u32{ 64, 512 }) |max| for ([_]parser.Dialect{ .source, .edn }) |d| for (shapes) |sh| for (mids) |mid| {
         if (d == .edn and !sh.edn) continue;
+        const units = max + 88;
+        const opts: Options = .{ .dialect = d, .tagged_data = true, .max_depth = max, .features = &.{"bb"} };
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
-        const src = try std.mem.concat(a, u8, &.{ try repeat(a, "", sh.open, 600, mid), try repeat(a, "", sh.close, 600, " :next ") });
-        var p = try Parser.init(a, src, .{ .dialect = d, .tagged_data = true, .max_depth = 1300 });
+        const src = try std.mem.concat(a, u8, &.{ try repeat(a, "", sh.open, units, mid), try repeat(a, "", sh.close, units, " :next ") });
+        var deep = opts;
+        deep.max_depth = 1300;
+        var p = try Parser.init(a, src, deep);
         // Not every shape takes every form in the middle.
         _ = p.parseFormAstOpt() catch continue;
         const end = p.consumedEnd();
         read += 1;
-        errdefer std.debug.print("{t} {s} around [{s}]\n", .{ d, sh.open, mid });
-        var s: st.Stream = .init(a, a, .{ .dialect = d, .tagged_data = true });
+        errdefer std.debug.print("{t}, max_depth {d}, {s} around [{s}]\n", .{ d, max, sh.open, mid });
+        var s: st.Stream = .init(a, a, opts);
         defer s.deinit();
         s.stop_at_error = false;
         for (1..src.len + 1) |n| try s.give(src, @intCast(n));
         try s.finish(src);
         try testing.expectEqualStrings(parser.TOO_DEEP, s.out.items[0].text);
         // What is left of the source once the refused form is gone.
-        const rest = try st.whole(a, src[end..], .{ .dialect = d, .tagged_data = true });
+        const rest = try st.whole(a, src[end..], opts);
         try testing.expectEqual(rest.items.len + 1, s.out.items.len);
         for (rest.items, s.out.items[1..]) |x, y| {
             try testing.expectEqual(x.start + end, y.start);
@@ -306,6 +341,28 @@ test "skip: a form refused for its depth ends where a parser without the limit e
     };
     try testing.expectEqual(read, ended);
     try testing.expect(read > 250);
+}
+
+test "skip: a feature of the caller's is active, in what the failed read had and in what follows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts: Options = .{ .features = &.{ "x/y", "bb" } };
+    for ([_][]const u8{ "'#?(:bb 1) :next ", "'#?(:cljs 1 :bb 2) :next ", "'#?(:x/y 1 :clj 2) :next ", "'#?(:b 1) :next ", "'#?(:cljs 1 :clj 2) :next " }) |src| {
+        var p = try Parser.init(a, src, opts);
+        _ = try p.parseFormAstOpt();
+        const end = p.consumedEnd();
+        // Up to each token of the conditional.
+        for ([_]usize{ 1, 3, 4, std.mem.indexOfScalar(u8, src, ' ').? }) |cut| {
+            errdefer std.debug.print("[{s}] | [{s}]\n", .{ src[0..cut], src[cut..] });
+            var skip = try FormSkip.init(a, src[0..cut], opts);
+            defer skip.deinit();
+            const got = for (src[cut..], cut + 1..) |b, n| {
+                if (try skip.feed(b)) |past| break n - past.len;
+            } else return error.TestUnexpectedResult;
+            try testing.expectEqual(end, got);
+        }
+    }
 }
 
 test "skip: strings, comments and names of any length are skipped in constant memory" {
