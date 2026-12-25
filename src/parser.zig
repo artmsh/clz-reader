@@ -1043,7 +1043,13 @@ pub const Parser = struct {
         }
         const tok = self.bump(); // consume `#<tag>` (lexeme includes leading '#')
         const tag_name = tok.token.lexeme[1..]; // strip '#'
-        if (self.opts.dialect == .edn and tag_name[0] < 0x80 and !std.ascii.isAlphabetic(tag_name[0])) return self.failAtom(tok, .{ .msg = NO_DISPATCH, .detail = .lexeme, .part = tag_name[0..1] });
+        // Never tags: `#!` starts a comment on the JVM and `#<` is what it
+        // prints for an object that has no reader syntax.
+        const reserved = switch (self.opts.dialect) {
+            .source => tag_name[0] == '!' or tag_name[0] == '<',
+            .edn => tag_name[0] < 0x80 and !std.ascii.isAlphabetic(tag_name[0]),
+        };
+        if (reserved) return self.failAtom(tok, .{ .msg = NO_DISPATCH, .detail = .lexeme, .part = tag_name[0..1] });
         if (readsAsAtom(tag_name)) return self.failAtom(tok, .{ .msg = TAG_NOT_SYMBOL });
         if (self.in_fn_literal and tag_name[0] == '%')
             try self.noteFnArg(tok, tag_name)
