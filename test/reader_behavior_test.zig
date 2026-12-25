@@ -737,6 +737,51 @@ test "failedAtEnd distinguishes incomplete from malformed" {
     }
 }
 
+test "failedAtEnd is false for what no more input repairs, up to the end" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const Case = struct { []const u8, ?[]const u8, []const u8 };
+    for ([_]Case{
+        .{ "[#?@(:clj 1)", reader.parser.COND_SPLICE_NO_LIST, "1" },
+        .{ "#?@(:clj {1 2} 3)", reader.parser.COND_SPLICE_NO_LIST, "{1 2}" },
+        .{ "#?\"abc", reader.parser.COND_NO_LIST, "\"abc" },
+        .{ "[#?@#", reader.parser.COND_NO_LIST, "#" },
+        .{ "#:a \"b", reader.parser.NS_MAP_NO_MAP, "\"b" },
+        .{ "\"\\q abc", reader.parser.UNSUPPORTED_ESCAPE, "\\q" },
+        .{ "[a \"x\\ug", reader.parser.INVALID_UNICODE_ESCAPE, "\\ug" },
+        .{ "\"\\400", reader.parser.OCTAL_RANGE, "\"\\400" },
+        .{ "\"\\18 a", reader.parser.INVALID_DIGIT, "8" },
+        // A surrogate half alone: no value, and no message of the JVM's.
+        .{ "\"\\uD83Dx", null, "\"\\uD83Dx" },
+        .{ "\"\\uDE00", null, "\"\\uDE00" },
+        .{ "\"\\uD83D\\n", null, "\"\\uD83D\\n" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var p = try Parser.init(arena.allocator(), c[0], .{});
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expect(!p.failedAtEnd());
+        const d = p.diag.?;
+        if (c[1]) |msg| try testing.expectEqualStrings(msg, d.msg orelse "") else try testing.expectEqual(null, d.msg);
+        try testing.expectEqualStrings(c[2], d.lexeme);
+    }
+    // An escape that is only cut short may go on.
+    for ([_][]const u8{
+        "\"\\",      "\"\\u",       "\"\\u0",       "\"\\u004",        "\"\\1",                "\"\\40",
+        "\"\\uD83D", "\"\\uD83D\\", "\"\\uD83D\\u", "\"\\uD83D\\uDE0", "\"\\n \\uD83D\\uDE00", "#\"\\q",
+        "#",         "[\\",         "#?",           "#?@",             "#:a",                  "[#?@(:clj 1",
+    }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        var p = try Parser.init(arena.allocator(), src, .{});
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expect(p.failedAtEnd());
+        try testing.expectEqual(null, p.diag.?.msg);
+    }
+    // At the nesting limit no form can follow.
+    var p = try Parser.init(arena.allocator(), "'''", .{ .max_depth = 3 });
+    try testing.expect(std.meta.isError(p.parseAllAst()));
+    try testing.expect(!p.failedAtEnd());
+}
+
 test "consumedEnd is the end of the last consumed token" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
