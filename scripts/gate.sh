@@ -86,7 +86,10 @@ result() { # NAME STATUS START OUTPUT
   line="$word $1 ($(($(date +%s) - $3)) s)"
   echo "== $1"; cat "$4"; echo "$line"
   echo "$line" >&3
-  [ $word = ok ] || grep -v '^SKIPPED ' "$4" | tail -n 40 | sed 's/^/  | /' >&3
+  [ $word = ok ] || excerpt "$4" | sed 's/^/  | /' >&3
+}
+excerpt() { # of a failed check: the tests that failed, by name, else the end of the output
+  grep -E "^error: '.*' failed" "$1" || grep -v '^SKIPPED ' "$1" | tail -n 40
 }
 step() { # NAME, which is also the function
   from=$(date +%s)

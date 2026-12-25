@@ -535,6 +535,11 @@ class ChecksTest(Sandbox):
             with self.subTest(tests, lines=lines):
                 self.unit(tests, lines)
                 self.assertEqual(["test"], self.checks(False, "test"))
+        self.unit("; 21/22 tests passed (1 failed)", ["error: 'a_test.test.a' failed:", *["|  +- compile test"] * 60])
+        (self.ctl / "unit-red").write_text("")
+        self.assertEqual(["test"], self.checks(False, "test"))
+        self.assertIn("  | error: 'a_test.test.a' failed:", self.err)
+        (self.ctl / "unit-red").unlink()
         self.unit("; 21/22 tests passed (1 skipped)", (RAN, "+- run test 10 pass, 1 skip (11 total) 5s MaxRSS:8M"))
         self.assertEqual([], self.checks(True, "test"))
         self.assertEqual(["zig build test"], self.skips())
