@@ -746,8 +746,9 @@ pub const Parser = struct {
         _ = self.bump(); // consume '('
         const winner = try self.parseReaderCondPairs();
         if (winner) |id| {
-            switch (self.tree.node(id).tag) {
-                .list, .vector => return self.tree.children(id),
+            const list = dup_keys.target(&self.tree, id);
+            switch (self.tree.node(list).tag) {
+                .list, .vector => return self.tree.children(list),
                 else => return self.failMsg(COND_SPLICE_NO_LIST),
             }
         }
