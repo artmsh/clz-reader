@@ -64,13 +64,13 @@ fn eqlOptStr(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a.?, b.?);
 }
 
-/// err, lexeme (content), line, col, pos, msg (content).
+/// err, lexeme (content), line, col, pos, msg (content), detail.
 fn diagEql(a: ?Diagnostic, b: ?Diagnostic) bool {
     if (a == null or b == null) return a == null and b == null;
     const x = a.?;
     const y = b.?;
     return x.err == y.err and std.mem.eql(u8, x.lexeme, y.lexeme) and x.line == y.line and
-        x.col == y.col and x.pos == y.pos and eqlOptStr(x.msg, y.msg);
+        x.col == y.col and x.pos == y.pos and eqlOptStr(x.msg, y.msg) and std.meta.eql(x.detail, y.detail);
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,4 +1298,327 @@ test "parser: a keyword's diagnostic lexeme has its colon; a lone surrogate has 
     defer q.deinit();
     try testing.expectError(error.UnexpectedToken, q.parseAllAst());
     try testing.expect(q.diag.?.msg == null);
+}
+
+// ---------------------------------------------------------------------------
+// (j) options, errors, limits and callers as docs/qa/running.md has them (F-9
+// to F-22, F-54). Limits are written as numbers: a constant that moves is a
+// change of what the reader promises.
+
+/// Every kind of node that both dialects read.
+const EVERY_KIND_EDN = "nil true 1 -2 1.5 \\a \\newline \"s\" \"e\\n\" 1/2 123456789012345678901 0xFFFFFFFFFFFFFFFF 1.5M foo/bar :k (a [b {c d}] #{e}) ^{:m 1} x ^:a ^b y #inst \"x\" #:n{:a 1 _/b 2} #_z ##Inf ##NaN {[1 2] 1 #{1 2} 2 #{2 3} 3 {1 2} 4 (1 2 3) 6 \"s\" 7 1.5M 8}";
+/// And every kind that .source reads besides.
+const EVERY_KIND = EVERY_KIND_EDN ++ " #\"r\" ::k #::{:a 1} 'q \x60(s ~u ~@v ~w#) @d #'v #(+ % %2 %&) #(%) (Object.) #?(:clj [1 2] :cljs 3) [#?@(:clj [4 5])] #?@(:clj [6 7]) #?(:bb 8 :clj 9) #?(:cljs #(x))";
+
+test "par_parse: with every option the tree and the plan are those of the whole parse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pool = try WorkPool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    var ctx: Ctx = .{ .pool = pool };
+    const evals = " #=(+ 1 2) #=[x] '#=(y)";
+    const bb: []const []const u8 = &.{ "bb", "x" };
+    for ([_]struct { []const u8, Options }{
+        .{ EVERY_KIND_EDN, .{ .dialect = .edn } },
+        .{ EVERY_KIND_EDN, .{ .dialect = .edn, .tagged_data = true, .borrow_source = true } },
+        .{ EVERY_KIND_EDN, .{ .read_cond = .reject } },
+        .{ EVERY_KIND, .{ .read_cond = .preserve } },
+        .{ EVERY_KIND ++ evals, .{ .read_eval = .pass } },
+        .{ EVERY_KIND, .{ .features = bb } },
+        .{ EVERY_KIND, .{ .tagged_data = true } },
+        .{ EVERY_KIND, .{ .fn_id_base = 1000 } },
+        .{ EVERY_KIND, .{ .borrow_source = true } },
+        .{ EVERY_KIND ++ evals, .{ .read_cond = .preserve, .read_eval = .pass, .features = bb, .tagged_data = true, .fn_id_base = 7, .borrow_source = true } },
+    }) |case| {
+        const src = try std.mem.concat(a, u8, &.{ case[0], "\n", case[0], "\n", case[0] });
+        errdefer std.debug.print("options {any}\n", .{case[1]});
+        const rep = try checkSource(&ctx, a, "options", src, case[1]);
+        try testing.expect(rep.seq_ok);
+        // The plan has room for what these options make of the tokens.
+        try testing.expect(rep.every_parallel);
+    }
+    try testing.expectEqual(@as(u64, 0), ctx.mismatches);
+}
+
+test "par_parse: the first error of the source, with what completes its message, whichever chunk has it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pool = try WorkPool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    var ctx: Ctx = .{ .pool = pool };
+    const bads = [_][2][]const u8{
+        .{ "1x", "Invalid number: 1x" },
+        .{ "(\"\\" ++ "u12\")", "Invalid character length: 2, should be: 4" },
+        .{ "[\\" ++ "uD800]", "Invalid character constant: \\" ++ "ud800" },
+        .{ "\"\\q\"", "Unsupported escape character: \\q" },
+        .{ "{:a 1 :a 2}", "Duplicate key: :a" },
+        .{ "{:k}", "Map literal must contain an even number of forms" },
+    };
+    for (bads, 0..) |bad, i| {
+        const other = bads[(i + 1) % bads.len][0];
+        for ([_][]const []const u8{
+            &.{ bad[0], " (x) (x)\n (x) (x)" },
+            &.{ "(x) (x)\n ", bad[0], " (x) (x)" },
+            &.{ "(x) (x)\n (x) (x) ", bad[0] },
+            &.{ "(x) (x)\n ", bad[0], " (x) (x) ", other, " (x)" },
+        }) |parts| {
+            const src = try std.mem.concat(a, u8, parts);
+            const rep = try checkSource(&ctx, a, src, src, .{});
+            try testing.expect(!rep.seq_ok);
+            const t = try Tape.build(a, src);
+            var diag: ?Diagnostic = null;
+            var fb: pp.Fallback = .none;
+            var tuning = DIFF_TUNING;
+            tuning.chunks = t.len();
+            try testing.expectError(error.UnexpectedToken, pp.parseAllAstParTuned(a, a, t, .{}, pool, tuning, &diag, &fb));
+            var w: std.Io.Writer.Allocating = .init(a);
+            try diag.?.writeMessage(&w.writer);
+            try testing.expectEqualStrings(bad[1], w.written());
+        }
+    }
+    try testing.expectEqual(@as(u64, 0), ctx.mismatches);
+}
+
+test "par_parse: 4,095 tokens are parsed on the caller, 4,096 on the pool, and one form alone never" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    // The last token is .eof.
+    const below = try repeatForm(a, "a", 4094);
+    defer a.free(below);
+    try expectFallback(below, pool, .{}, .below_threshold);
+    const at = try repeatForm(a, "a", 4095);
+    defer a.free(at);
+    try expectFallback(at, pool, .{}, .none);
+    const one = try std.mem.concat(a, u8, &.{ "[", at, "]" });
+    defer a.free(one);
+    try expectFallback(one, pool, .{}, .one_chunk);
+}
+
+/// Three small forms, d brackets around an x, three small forms.
+fn nested(a: Allocator, d: usize) ![]u8 {
+    const deep = try deepSource(a, .{ .open = "[", .close = "]" }, d);
+    defer a.free(deep);
+    return std.mem.concat(a, u8, &.{ "(a) b (c) ", deep, " (d) e (f)" });
+}
+
+test "par_parse: 128 levels are parsed on the pool, 129 on the caller" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    for ([_]struct { usize, pp.Fallback }{ .{ 127, .none }, .{ 128, .chunk_failed } }) |case| {
+        // The atom is a level too.
+        const src = try nested(a, case[0]);
+        defer a.free(src);
+        try expectFallback(src, pool, .{ .min_tokens = 0, .min_chunk = 1, .chunks = 7 }, case[1]);
+    }
+}
+
+test "par_parse: the caller's max_depth holds in a chunk, below the chunks' own limit and above it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pool = try WorkPool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    var ctx: Ctx = .{ .pool = pool };
+    for ([_]struct { brackets: usize, max: u32, ok: bool }{
+        .{ .brackets = 19, .max = 20, .ok = true },
+        .{ .brackets = 20, .max = 20, .ok = false },
+        .{ .brackets = 1000, .max = 2000, .ok = true },
+        .{ .brackets = 2000, .max = 2000, .ok = false },
+    }) |c| {
+        const rep = try checkSource(&ctx, a, "nested", try nested(a, c.brackets), .{ .max_depth = c.max });
+        try testing.expectEqual(c.ok, rep.seq_ok);
+    }
+    try testing.expectEqual(@as(u64, 0), ctx.mismatches);
+}
+
+/// One of several threads that read with one pool.
+const PoolSharer = struct {
+    pool: *WorkPool,
+    src: []const u8,
+    parallel: u32 = 0,
+    busy: u32 = 0,
+    failure: ?anyerror = null,
+
+    fn go(self: *PoolSharer) void {
+        self.read() catch |e| {
+            self.failure = e;
+        };
+    }
+    fn read(self: *PoolSharer) !void {
+        // Not the testing allocator: its lock would make the threads take turns.
+        const a = std.heap.smp_allocator;
+        var want_tape = try Tape.buildScalar(a, self.src);
+        defer want_tape.deinit(a);
+        const seq = try sequential(a, want_tape, .{});
+        var want = seq.tree orelse return error.TestUnexpectedResult;
+        defer want.deinit();
+        for (0..60) |_| {
+            var stats: reader.par_tape.Stats = undefined;
+            var t = try reader.par_tape.buildTuned(a, a, self.src, self.pool, .{ .min_bytes = 0, .min_range = 64, .ranges = 16 }, &stats);
+            defer t.deinit(a);
+            if (!std.mem.eql(u32, want_tape.starts, t.starts) or !std.mem.eql(u32, want_tape.ends, t.ends)) return error.WrongTape;
+            var diag: ?Diagnostic = null;
+            var fb: pp.Fallback = .none;
+            var tree = try pp.parseAllAstParTuned(a, a, t, .{}, self.pool, DIFF_TUNING, &diag, &fb);
+            defer tree.deinit();
+            if (diff(&want, &tree) != 0) return error.WrongTree;
+            self.parallel += @intFromBool(fb == .none);
+            self.busy += @intFromBool(fb == .busy);
+            // A held pool is the only reason not to use it.
+            if (fb != .none and fb != .busy) return error.OtherFallback;
+        }
+    }
+};
+
+test "par_parse: threads that share a pool each read their own source" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    var sharers: [4]PoolSharer = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&sharers, 0..) |*s, i| s.* = .{ .pool = pool, .src = try repeatForm(a, EVERY_KIND ++ "\n", 6 + i) };
+    defer for (sharers) |s| a.free(s.src);
+    for (&sharers, &threads) |*s, *th| th.* = try std.Thread.spawn(.{}, PoolSharer.go, .{s});
+    for (threads) |th| th.join();
+    var parallel: u32 = 0;
+    for (sharers) |s| {
+        if (s.failure) |e| return e;
+        try testing.expectEqual(@as(u32, 60), s.parallel + s.busy);
+        parallel += s.parallel;
+    }
+    try testing.expect(parallel > 0);
+}
+
+test "par_parse: only the calling thread allocates and frees, for the tape and for the tree" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    const src = try repeatForm(a, EVERY_KIND ++ "\n", 400);
+    defer a.free(src);
+    var long: alloc_lib.ThreadCheck = .init(std.heap.smp_allocator);
+    var scratch: alloc_lib.ThreadCheck = .init(std.heap.smp_allocator);
+    var stats: reader.par_tape.Stats = undefined;
+    var t = try reader.par_tape.buildTuned(long.allocator(), scratch.allocator(), src, pool, .{}, &stats);
+    defer t.deinit(long.allocator());
+    try testing.expectEqual(reader.par_tape.Fallback.none, stats.fallback);
+    var diag: ?Diagnostic = null;
+    var fb: pp.Fallback = .none;
+    var tree = try pp.parseAllAstParTuned(long.allocator(), scratch.allocator(), t, .{}, pool, .{}, &diag, &fb);
+    defer tree.deinit();
+    try testing.expectEqual(pp.Fallback.none, fb);
+    try testing.expectEqual(@as(u32, 0), long.foreign.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), scratch.foreign.load(.monotonic));
+}
+
+test "par_parse: an allocator for each role: each gets its own blocks back, whichever allocation fails" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    var tuning = DIFF_TUNING;
+    tuning.chunks = 7;
+    for ([_][]const u8{ EVERY_KIND ++ "\n" ++ EVERY_KIND, "(a) (b) {:k} (c) (d) (e) (f) (g)" }) |src| {
+        var t = try Tape.build(a, src);
+        defer t.deinit(a);
+        var seq = try sequential(a, t, .{});
+        defer if (seq.tree) |*tr| tr.deinit();
+        for ([_]bool{ true, false }) |fail_long| for ([_]bool{ false, true }) |all_after| {
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                var fail: alloc_lib.FailAt = .{ .at = i, .all_after = all_after };
+                // Their free of a block that is not theirs panics.
+                var long: alloc_lib.LifoCheck = .{ .child = if (fail_long) fail.allocator() else a };
+                defer long.deinit();
+                var scratch: alloc_lib.LifoCheck = .{ .child = if (fail_long) a else fail.allocator() };
+                defer scratch.deinit();
+                var diag: ?Diagnostic = null;
+                var fb: pp.Fallback = .none;
+                if (pp.parseAllAstParTuned(long.allocator(), scratch.allocator(), t, .{}, pool, tuning, &diag, &fb)) |got_c| {
+                    var got = got_c;
+                    try testing.expectEqual(@as(u64, 0), diff(&seq.tree.?, &got));
+                    got.deinit();
+                } else |e| if (e == error.OutOfMemory) {
+                    try testing.expect(fail.induced);
+                } else {
+                    try testing.expectEqual(seq.err.?, e);
+                    try testing.expect(diagEql(diag, seq.diag));
+                }
+                try testing.expectEqual(@as(usize, 0), long.blocks.items.len);
+                try testing.expectEqual(@as(usize, 0), scratch.blocks.items.len);
+                if (!fail.induced) break;
+            }
+            try testing.expect(i > 5);
+        };
+    }
+}
+
+test "parser: 512 levels are read and the token at level 513 is refused, in every recursive shape" {
+    const a = testing.allocator;
+    // The units that fit, by the rule: a collection, a prefix, each ^m, a
+    // conditional and the innermost atom take one level, #?@ none.
+    // at: which byte of the unit after the last that fits is refused; null
+    // is the x after it.
+    const Limit = struct { units: usize, at: ?usize = null };
+    const limits = [deep_shapes.len]Limit{
+        .{ .units = 511 }, // (
+        .{ .units = 511 }, // [
+        .{ .units = 511, .at = 1 }, // {:k
+        .{ .units = 511 }, // #{
+        .{ .units = 511 }, // '
+        .{ .units = 511 }, // syntax quote
+        .{ .units = 511 }, // ~
+        .{ .units = 511 }, // @
+        .{ .units = 511 }, // #'
+        // Metadata is one level further in than its ^, and a map there has its own.
+        .{ .units = 511, .at = 1 }, // ^:a
+        .{ .units = 510, .at = 2 }, // ^{:a 1}
+        .{ .units = 511 }, // #foo
+        .{ .units = 511 }, // #_
+        .{ .units = 511 }, // #?(:clj
+        .{ .units = 510 }, // [ and #?@(:clj [
+        .{ .units = 511, .at = 4 }, // #:a{:k
+    };
+    for (deep_shapes, limits) |sh, limit| {
+        errdefer std.debug.print("shape {s}{s}\n", .{ sh.pre, sh.open });
+        const fits = try deepSource(a, sh, limit.units);
+        defer a.free(fits);
+        var p = try Parser.init(a, fits, .{});
+        defer p.deinit();
+        var tree = try p.parseAllAst();
+        tree.deinit();
+
+        const over = try deepSource(a, sh, limit.units + 1);
+        defer a.free(over);
+        var q = try Parser.init(a, over, .{});
+        defer q.deinit();
+        try testing.expectError(error.UnexpectedToken, q.parseAllAst());
+        try testing.expectEqualStrings("Nesting too deep", q.diag.?.msg.?);
+        const unit = sh.pre.len + limit.units * sh.open.len;
+        // A conditional may be refused at its feature already.
+        if (std.mem.startsWith(u8, sh.open, "#?(")) {
+            try testing.expect(q.tape.starts[q.diag.?.pos] > unit);
+        } else {
+            try testing.expectEqual(unit + (limit.at orelse sh.open.len), q.tape.starts[q.diag.?.pos]);
+        }
+    }
+}
+
+test "parser: a max_depth of 1, 2 and 3" {
+    const a = testing.allocator;
+    for ([_]struct { u32, []const u8 }{
+        .{ 1, "x" },
+        .{ 1, "a [] \"s\"" },
+        .{ 2, "[x]" },
+        .{ 2, "'x" },
+        .{ 2, "(() [])" },
+        .{ 3, "[[x]]" },
+        .{ 3, "''x" },
+        .{ 3, "{[] {a b}}" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        try testing.expectEqual(case[0], try depthOf(a, case[1]));
+    }
 }
