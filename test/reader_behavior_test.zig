@@ -1477,6 +1477,38 @@ test "parser: the namespace of a #:ns{} is checked before its map" {
     }
 }
 
+test "parser: what ends a short escape in a string is the dialect's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `'`, `@`, a backquote, `~` and `%` are macro characters of source alone.
+    for ("'@`~%") |c| {
+        const octal = try std.fmt.allocPrint(a, "\"\\1{c}\"", .{c});
+        try expectParses(octal, .{});
+        try expectFailure(octal, .{ .dialect = .edn }, reader.parser.INVALID_DIGIT, &.{c});
+        const hex = try std.fmt.allocPrint(a, "\"\\u00{c}\"", .{c});
+        try expectFailure(hex, .{}, reader.parser.UNICODE_LENGTH[1], hex);
+        try expectFailure(hex, .{ .dialect = .edn }, reader.parser.INVALID_DIGIT, &.{c});
+    }
+    for ([_]reader.parser.Dialect{ .source, .edn }) |dialect| {
+        const opts: reader.parser.Options = .{ .dialect = dialect };
+        for ([_][]const u8{ ";", "^", "(", ")", "[", "]", "{", "}", "#", "\\n", " ", ",", "\t", "\x1c", "\u{1680}", "\u{2003}", "\u{2028}", "\u{205f}", "\u{3000}", "" }) |end| {
+            const octal = try std.fmt.allocPrint(a, "\"\\1{s}\"", .{end});
+            var p = try Parser.init(a, octal, opts);
+            const tree = p.parseAllAst() catch |err| {
+                std.debug.print("{t} {s}\n", .{ dialect, octal });
+                return err;
+            };
+            try testing.expectEqual(1, tree.stringValue(tree.roots()[0])[0]);
+            const hex = try std.fmt.allocPrint(a, "\"\\u00{s}\"", .{end});
+            try expectFailure(hex, opts, reader.parser.UNICODE_LENGTH[1], hex);
+        }
+        // No-break spaces are no whitespace.
+        for ([_][]const u8{ "\u{a0}", "\u{2007}", "\u{e9}", "a", "8" }) |c|
+            try expectFailure(try std.fmt.allocPrint(a, "\"\\1{s}\"", .{c}), opts, reader.parser.INVALID_DIGIT, c);
+    }
+}
+
 test "ast: nodeStartingAt finds the forms of a #()" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
