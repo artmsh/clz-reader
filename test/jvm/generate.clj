@@ -48,7 +48,30 @@
     "#{1 1.0}" "#{1 1M}" "#{1.0 1.0M}" "#{1/2 0.5}" "#{1M 1.1M}" "#{10M 1M}" "#{-1M 1M}" "#{9223372036854775807 9223372036854775808}" "#{a :a}" "#{\"a\" a}" "#{\"a\" \\a}" "#{nil false}" "#{:a :a/a}"
     "#{[] {}}" "#{#{} {}}" "#{#{} []}" "#{#{1 2} [1 2]}" "#{[1 2] [2 1]}" "#{{1 2} {2 1}}" "#{#{1} #{2}}" "#{{:a 1} {:a 2}}" "#{#{1 2} #{1 3}}"
     "#{#a 1 #b 1}" "#{#a 1 #a 2}" "#{#a 1 1}" "#:a{:b 1 :_/b 2}" "#:a{:b/c 1 :a.b/c 2}" "#:a{:b 1 b 2}" "#{#:a{:b 1} #:b{:b 1}}" "#{#:a{:b 1} {:b 1}}" "#:a{:_/b/c 1 :b/c 2}"
-    "#{'x x}" "#{'x 'y}" "#{'x #'x}" "#{#(% 1) #(% 1)}" "#{#\"r\" #\"r\"}" "#(#{% %2})" "#(f #_x)" "#(#_x)"])
+    "#{'x x}" "#{'x 'y}" "#{'x #'x}" "#{#(% 1) #(% 1)}" "#{#\"r\" #\"r\"}" "#(#{% %2})" "#(f #_x)" "#(#_x)"
+    ;; the parameters of a #() count where they are read, in a form that is dropped too
+    "#(f #_%2)" "#(f #_%x)" "#(#_%& 1)" "#(f #?(:cljs %3 :clj 1))" "#(f #?(:cljs %x))" "#(f ^%2 a)" "#(f #_#(g))" "#(%20)" "#(%21)"
+    ;; the body of a conditional: features and forms, with what reads as nothing skipped
+    "#?()" "#?(:cljs)" "#?(:cljs 1 :cljr)" "#?(#_a :clj 1)" "#?(:clj #_a 1)" "#?(:clj 1 #_a)" "#?(:cljs 1 #_a)" "#?(#?(:cljs 1) :clj 2)" "#?(:clj #?(:cljs 1) 2)" "#?(:clj #?(:cljs 1))"
+    "#?(#?(:clj :clj) 2)" "#?(:clj)" "#?(:clj #_a)" "#?(:default 1 :clj 2)" "[1 #?(:cljs 2) 3]"
+    ;; after the active branch any forms may stand, before it only pairs
+    "#?(:clj 1 2)" "#?(:clj 1 2 3 4)" "#?(:clj 1 08)" "#?(:cljs 1 2 3)" "#?(:cljs 08 :clj 1)" "#?(:clj 1 :else)"
+    ;; a feature is a keyword, and not every one
+    "#?(1 2)" "#?(a 1 :clj 2)" "#?((a) 1 :clj 2)" "#?(::clj 1 :clj 2)" "#?(:a/clj 1)" "#?(:else 1)" "#?(:none 1)" "#?(:else 1 :clj 2)" "#?(:clj 1 :else 2)" "#?(^:a :clj 1)" "#?[:clj 1]"
+    "#? (:clj 1)"
+    ;; what a spliced branch may be
+    "[#?@(:clj [1 2])]" "[#?@(:clj ^:a [1 2])]" "[#?@(:clj ^{:b 1} ^:a (1 2)) 3]" "[#?@(:cljs [1]) 2]" "[#?@(:clj 1)]" "[#?@(:clj {1 2})]" "[#?@(:clj '(1))]" "[#?@(:clj nil)]"
+    "{:a #?@(:clj [1 :b 2])}"
+    ;; dispatch characters that read nothing
+    "#<a>" "[#<a>]" "#<" "#!" "#!a\n1" "[1 #!a\n]" "#=(+ 1 2)" "[#=a]"
+    ;; how large a number may be
+    "0x7FFFFFFFFFFFFFFF" "0x8000000000000000" "-0x8000000000000000" "-0x8000000000000001" "0xFFFFFFFFFFFFFFFF" "0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "0x100000000000000000000000000000000"
+    "36rZZZZZZZZZZZZZ" "-36rZZZZZZZZZZZZZ" "2r10000000000000000000000000000000000000000000000000000000000000000"
+    "2r100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" "0777777777777777777777777" "1e2147483647M"
+    "1e2147483648M" "1e2147483649M" "1e-2147483647M" "1e-2147483648M" "1.5e2147483649M" "0.1e-2147483647M" "1e99999999999M"
+    ;; what ends a short octal escape in a string
+    "\"\\1\"" "\"\\18\"" "\"\\1a\"" "\"\\1 \"" "\"\\1\n\"" "\"\\1;\"" "\"\\1#\"" "\"\\1'\"" "\"\\1%\"" "\"\\1\\n\"" "\"\\1@\"" "\"\\1<U+3000>\"" "\"\\1<U+2003>\"" "\"\\1<U+A0>\""
+    "\"\\1<U+1C>\"" "\"\\101a\"" "\"\\0007\""])
 
 (defn unescape [s]
   (str/replace s #"<U\+([0-9A-F]+)>" (fn [[_ hex]] (String. (Character/toChars (Integer/parseInt hex 16))))))
