@@ -11,7 +11,7 @@ Every line below completes the sentence **"As a user I want to …"**, the user 
 - `README`, `DEVELOPMENT` (`docs/DEVELOPMENT.md`), `ADR 0002` (`docs/adr/0002-reader-takes-a-scratch-allocator.md`), `grammar.edn`, or the doc comment of the file named;
 - `JVM table`: `test/jvm/expected.txt`, what the two JVM readers make of 348 sources.
 
-A chain such as `8cc66bf` → `658ad26` means each step replaced the one before; the line describes the last. A figure marked **here** was measured on 2026-12-25 at `11ca47b` with Zig 0.17.1 on arm64 macOS. Every other figure belongs to the origin named on its line and to that origin's build. Limits, gaps and contradictions are listed at the end, so that an intention is not read as a guarantee.
+A chain such as `8cc66bf` → `658ad26` means each step replaced the one before; the line describes the last. A figure marked **here** was measured on 2026-12-25 at `11ca47b` with Zig 0.17.1 on arm64 macOS. Every other figure belongs to the origin named on its line and to that origin's build. Limits and gaps are listed at the end, so that an intention is not read as a guarantee.
 
 ## Terms
 
@@ -31,12 +31,12 @@ A *form* is one readable thing in the source; a *node* is its place in the tree 
 - … get `Invalid token: X` at a name the JVM refuses, in order not to pass on a symbol no Clojure program can hold. Refused are `a/`, `/a`, `//`, `a:`, `a::b`, `:::a`, `:` and `:a/1`; `/`, `...`, `a..b`, `%&`, `a:b:c` and `:a/b/c` are read. `int/1` to `int/9`, the array classes of Clojure 1.12, are symbols in `.source` only. A name whose bytes are not UTF-8 is an error as well. (`584fb2e`, `b49c23c`, JVM table)
 - … have the whitespace of `Character.isWhitespace`, and the comma, separate forms, in order that a file with an ideographic space or a line separator reads as it does on the JVM. That is tab to carriage return, U+001C to U+001F, space, U+1680, U+2000 to U+2006, U+2008 to U+200A, U+2028, U+2029, U+205F and U+3000. The no-break spaces U+00A0, U+2007 and U+202F are not whitespace and belong to names, and so does a byte order mark. (`b49c23c`, JVM table)
 - … read `nil`, `true` and `false` as nodes of their own kind, in order not to compare symbol names for them. (`aaf7d4c`)
-- … have a `;` comment skipped up to the next line feed, in order to read commented source; its bytes are not checked, so a comment may hold invalid UTF-8. The tree has no node for it. (`README`, `DEVELOPMENT`)
+- … have a `;` comment skipped up to the next line feed, in order to read commented source; its bytes are not checked, so a comment may hold invalid UTF-8. The tree has no node for it. (`README`, `b49c23c`)
 
 ## Reading numbers
 
 - … have an integer as an `i64` when it fits and as a big integer otherwise, in order to lose no digit without paying for big numbers everywhere. `9223372036854775807` and `-9223372036854775808` are `integer` nodes; one more either way is a `big_int`, whose text is decimal without `+` or `N`. `N` forces a `big_int`: `0x1FN` is `31`, `-0N` is `0`. (`5dce8d1`, `c3fff08`, clz#603, `584fb2e`, JVM table)
-- … write integers in octal, hexadecimal or any radix from 2 to 36, in order to read them as Clojure does: `0777` is 511, `0xFF` 255, `2r101` 5, `36rzz` 1295. A leading zero means octal, so `08` and `018` are errors while `08.5` and `08/2` are not. A hexadecimal number may have up to 128 bits, one in a radix up to 64; a larger one is `Invalid number`. (`868fafc`, clz#540, `DEVELOPMENT`, JVM table)
+- … write integers in octal, hexadecimal or any radix from 2 to 36, in order to read them as Clojure does: `0777` is 511, `0xFF` 255, `2r101` 5, `36rzz` 1295. A leading zero means octal, so `08` and `018` are errors while `08.5` and `08/2` are not. In every radix but ten the magnitude has to be below 2^128; a larger one is `Invalid number`. (`868fafc`, clz#540, `b49c23c`, JVM table)
 - … get a ratio reduced, and an integer when it divides, in order to compare numbers without a gcd of my own: `6/4` is `3/2`, `-4/2` is `-2`. `1/0` is `Divide by zero`. (`584fb2e`, JVM table)
 - … have floats read as IEEE doubles and `M` literals kept as text, in order to decide the decimal type outside the reader: `1.e3` is 1000.0, `1e400` is infinity as on the JVM, `1E3M` is a `big_decimal` with the text `1E3`. (`584fb2e`, JVM table)
 - … read `##Inf`, `##-Inf` and `##NaN`, with whitespace, a comment, a discard or metadata allowed after `##` as on the JVM, in order to have every double writable. Another name is `Unknown symbolic value: ##Foo`. (`ef0697b`, clz#469, JVM table)
@@ -66,9 +66,9 @@ A *form* is one readable thing in the source; a *node* is its place in the tree 
 
 ## Reading tags, namespaced maps and discards
 
-- … have `#tag form` handed over as a `tagged_literal` node with the tag symbol and the form, in order to apply my own data readers. No tag is built in, `#inst` and `#uuid` included. A tag that is no symbol is `Reader tag must be a symbol`; in `.edn` a tag that does not start with a letter is `No dispatch macro for: X`. (`3de3a2a`, `b49c23c`, JVM table)
+- … have `#tag form` handed over as a `tagged_literal` node with the tag symbol and the form, in order to apply my own data readers. No tag is built in, `#inst` and `#uuid` included. A tag with a dot is no exception: `#user.Point[1 2]` has the tag `user.Point`, and the caller builds the record. A tag that is no symbol is `Reader tag must be a symbol`; in `.edn` a tag that does not start with a letter is `No dispatch macro for: X`. (`3de3a2a`, `b49c23c`, JVM table)
 - … treat tagged literals as plain data with `Options.tagged_data = true`, in order to match Clojure with `tagged-literal` as its reader function: `#{#a 1 #a 1}` is then a duplicate, and a tagged literal neither is nor has metadata. Under a tag numbers are equal only with the same type and scale, so `{#money 1.0M :a #money 1.00M :b}` is read. (`b49c23c`)
-- … have `#:ns{…}`, `#::{…}` and `#::alias{…}` read as a `namespaced_map` node with the prefix as a symbol and the map as written, in order to qualify keys with the embedder's namespaces. The reader does not qualify them and does not know whether an alias exists. Whitespace may stand before `{`. Errors are `Namespaced map must specify a map` and `Namespaced map must specify a valid namespace: X`; `#::` is an error in `.edn`. (`e1510d4`, `b49c23c`, `DEVELOPMENT`, JVM table)
+- … have `#:ns{…}`, `#::{…}` and `#::alias{…}` read as a `namespaced_map` node with the prefix as a symbol and the map as written, in order to qualify keys with the embedder's namespaces. The reader does not qualify them and does not know whether an alias exists. Whitespace or a comment may stand before `{`. Errors are `Namespaced map must specify a map` and `Namespaced map must specify a valid namespace: X`; `#::` is an error in `.edn`. (`e1510d4`, `b49c23c`, JVM table)
 - … drop exactly one form with `#_`, in order to comment out a form in place. `#_ #_ 1 2 3` is `3`, `[#_ 1]` is `[]`; the dropped form must itself be readable, and `[#_]` or `#_` at the end is an error. (`5d6a803`, `dcef41a`, JVM table)
 - … call `#=form` an error by default (`#= not supported`) or receive it as a `tagged_literal` with the tag `=` by `read_eval = .pass`, in order that reading never runs code unless the caller does it. `#=name` gives the symbol. In `.edn` it is always an error. (`8d20433`)
 
@@ -89,12 +89,12 @@ A *form* is one readable thing in the source; a *node* is its place in the tree 
 ## Choosing a dialect
 
 - … restrict the reader to EDN with `dialect = .edn`, in order that data files cannot carry code syntax. `'`, `@`, `~`, `~@`, the backquote, `#'`, `#(` and `#"` fail as `X not allowed in EDN`, `::a` and `#::` as `Invalid token: ::`; metadata, `#_`, `##Inf`, sets, tags and `#:ns{}` are read, as by `clojure.edn`. (`d4e0d4c`, `584fb2e`, `README`, JVM table)
-- … read untrusted input without overflowing the stack, in order to get an error where a crash would otherwise be. A form past `Options.max_depth`, 512 levels by default, is `Nesting too deep` at the token that goes too far. Each collection, each prefix, each `^m` and the innermost atom take one level: 512 nested empty vectors are read, 512 around a `1` are not (**here**). The limit is sized for a debug build on an 8 MiB main thread; a caller that raises it answers for the stack. (`868fafc`, clz#540, `1758045`)
+- … read untrusted input without overflowing the stack, in order to get an error where a crash would otherwise be. A form past `Options.max_depth`, 512 levels by default, is `Nesting too deep` at the token that goes too far. Each collection, each prefix, each `^m`, each `#?(…)` and the innermost atom take one level, and `#?@` takes none beside its list: 512 nested empty vectors are read, 512 around a `1` are not (**here**). The limit is sized for a debug build on an 8 MiB main thread; a caller that raises it answers for the stack. (`868fafc`, clz#540, `1758045`)
 
 ## Locating forms and errors
 
-- … find every node's place as a byte span with 1-based start and end line and column, in order to report, highlight or replace it in the source. The end is one past the last byte. A line ends at a line feed; a column counts bytes, so the `x` in `"é" x` is at 1:6. `Ast.nodeStartingAt` goes from an offset back to a node. (`aaf7d4c`, `0ecaf5b`, `8cc66bf`)
-- … get the first error of a source as one `Diagnostic`, in order to print a position and a sentence without a table of my own: `err`, `line`, `col`, `lexeme`, and `msg`, which `writeMessage` completes to the JVM's wording (`Invalid number: 1x`). `msg` is static text and outlives the parser; `lexeme` points into the source and does not outlive it. When `msg` is null, the caller words the error from `err` and `lexeme`: an unmatched or missing bracket, the end of input, an unterminated string. (`584fb2e`, `README`, `src/parser.zig`)
+- … find every node's place as a byte span with 1-based start and end line and column, in order to report, highlight or replace it in the source. The end is one past the last byte. A line ends at a line feed; a column counts bytes, so the `x` in `"é" x` is at 1:6. A prefix form ends where the form it takes ends, so the last `)` of `'#?(:clj a)` is outside it. `Ast.nodeStartingAt` goes from an offset back to a node. (`aaf7d4c`, `0ecaf5b`, `8cc66bf`)
+- … get the first error of a source as one `Diagnostic`, in order to print a position and a sentence without a table of my own: `err`, `line`, `col`, `lexeme`, and `msg`, which `writeMessage` completes (`Invalid number: 1x`). The wording is the JVM's, apart from what *Messages that are not the JVM's* lists. `msg` is static text and outlives the parser; `lexeme` points into the source and does not outlive it. When `msg` is null, the caller words the error from `err` and `lexeme`, as for an unmatched bracket or the end of input. (`584fb2e`, `README`, `src/parser.zig`)
 - … tell truncated input from malformed input with `failedAtEnd()`, in order to ask for more at a prompt and to stop at a typo. It is true when the error stands at the end of input or in a string or regex that never closes. (`d4e0d4c`, `src/parser.zig`)
 - … ask for the parser's error at a point a faster reader has reached (`firstErrorAt`), in order that a late failure is not paid for with a second whole parse. The precondition is that everything before that point is valid; the diagnostic is then the one a whole parse gives, in O(the form there), and `false` means the parser finds nothing wrong there. (`317bee0`, clz#587)
 
@@ -125,20 +125,21 @@ A *form* is one readable thing in the source; a *node* is its place in the tree 
 - … learn after each byte whether a top-level form may have ended (`FormTracker.feed`, `feedOne`), in order to parse once per form and not once per byte. `boundary` never misses the end of a form; it may announce one that is none, and the parser then decides. Each call passes the whole input so far, extending the last one, and every byte is scanned O(1) times. (`d4e0d4c` → `f53537b`, clz#480)
 - … parse exactly `input[0..end]` at a boundary, in order not to take `12` for a number when `123` is still arriving. `end` covers final tokens only: a name or number at the end is final once something ends it, a bracket or closed string at once. A chain of prefixes waits for all its forms, so `#_#_#_…` costs one parse of the chain. (`1b02a18`, `a279f5d`, clz#552)
 - … see an error as soon as the bytes that make it are there, in order that a prompt does not hang on input that can no longer be right. `probe` names a short span to parse on its own, `probe_depth` the level it starts at and `probe_role` what its form must be (metadata, a target, a `##` name, never valid); `Role.fits` checks it. `cond` marks a closed `#?(…)`, and the caller reports with `resolveCond` whether it read as a form. Past the parser's nesting limit there is a boundary as well. (`1b02a18`, `c3fff08`, clz#599, `b49c23c`)
-- … know whether brackets and strings are open (`bracketStatus`), in order to choose a continuation prompt. `incomplete` holds the offset of the innermost opener or open string; `invalid` holds both brackets of the first mismatch and stays, since more input cannot repair it. `\(`, `#"("` and brackets in comments do not count, and depth is not limited. (`f97be6c`, clz#48 → `f53537b`, clz#480)
+- … know whether brackets and strings are open (`bracketStatus`), in order to choose a continuation prompt. `incomplete` holds the offset of the innermost opener or open string; `invalid` holds both brackets of the first mismatch and stays, since more input cannot repair it. `\(`, `#"("` and brackets in comments do not count, and depth is not limited. It looks at brackets and strings only, so `'`, `#_` and a lone `\` are `balanced`; that a form is complete is what `boundary` says. (`f97be6c`, clz#48 → `f53537b`, clz#480)
 - … drop the rest of a form refused for its depth (`FormSkip`), in order that its inner part is not read, or run, as forms of its own. It takes a byte at a time and returns null until the form has ended, then the bytes that belong to the next one. Memory is constant (an atom is cut at 64 held bytes) except for a small frame per open conditional; bracket kinds are not checked, so any closer closes. (`868fafc`, clz#540, `c3fff08`, clz#599)
 - … track the dialect I parse, in order that a number ends where the parser ends it: `FormTracker.dialect` must be set to the parser's. (`b49c23c`, `DEVELOPMENT`)
 
 ## Closing brackets for a user
 
-- … have the closers that are missing at the end of an input appended (`parinfer.indentMode`), in order to accept `(+ 1 2` from a person at a prompt. The innermost bracket closes first; balanced input comes back unchanged. The caller owns the returned copy. A closer that does not match is `error.MismatchedBracket`. Up to 64 brackets may be open. (`f97be6c`, `30fc301`, clz#48)
+- … have the closers that are missing at the end of an input appended (`parinfer.indentMode`), in order to accept `(+ 1 2` from a person at a prompt. Indentation is not looked at. The innermost bracket closes first, after a line feed if the input ends in a comment, and input that lacks no closer comes back unchanged; the caller owns the copy. Any number of brackets may be open. (`f97be6c`, `30fc301`, clz#48 → `91b1081`)
+- … get only text back that the reader accepts, in order to evaluate it without a second check. Otherwise the error says why: `MismatchedBracket`, `UnterminatedString` (a regex too), `UnterminatedCharacter` after a lone `\`, and `Unreadable` where closers do not help, because a form is missing (`(a '`, `{:a`) or the input is wrong as it stands (`(08`). `indentModeWith` takes the `Options` the text will be read with. A text nested past their `max_depth` is returned although a parse refuses it. (`91b1081`)
 
 ## Holding the reader to its grammar and to the JVM
 
 - … keep the grammar as data in `grammar.edn`, in order to check the hand-written parser against something else that runs. It is a context-free grammar over code points, without a separate lexer; its header lists what such a grammar cannot say and the parser checks after reading (duplicate keys, metadata targets, number ranges). clz's Earley engine runs it over the corpus and over random sources and compares kinds and spans (`zig build oracle-reader` there). (`2e22542`, `b49c23c`)
 - … compare every reading with the JVM's, in order to notice a difference before a user does. `test/jvm/generate.clj` writes what `LispReader` and `clojure.edn` answer to 348 sources, and `test/jvm_reader_test.zig` checks both dialects against it; its `DIFFERS` list may name accepted differences only, and holds eight, all a leading `'` in EDN. (`b49c23c`)
 - … fuzz the vector lexer against the scalar one with `zig build fuzz-tape`, in order to trust code that differs by CPU. It runs 10,000,000 cases by default from the seed `0x471`; `--cases` and `--seed` change that, and `--fault` breaks one classifier plane to show that the fuzzer notices. **here**: 200,000 cases without a mismatch, and `--fault ws` caught in the first case. (`a662bad`, clz#471)
-- … run everything that needs no clz with `zig build test`, in order to check a change from this repository alone. **here**: 255 of 256 pass, and the SSSE3 test is skipped on arm64. (`faf8ec7`, `1449e25`)
+- … run everything that needs no clz with `zig build test`, in order to check a change from this repository alone. **here**: all pass but the SSSE3 test, which is skipped on arm64. (`faf8ec7`, `1449e25`)
 - … have CI run clz's own reader suites and oracle against a proposed change, in order that the consumer's failures show before its pin moves. CI uses one fixed clz commit, so unrelated clz work cannot change the result. (`f5a3371`, `feca01b`)
 - … refresh the frozen corpus with `scripts/refresh-corpus.sh`, in order to test on current Clojure source; `test/corpus/SOURCE` records the commit it came from. (`a07831f`, `DEVELOPMENT`)
 
@@ -146,24 +147,53 @@ A *form* is one readable thing in the source; a *node* is its place in the tree 
 
 ### Accepted differences from the JVM
 
-These are decided, so a test expects them. The first six are the list in `DEVELOPMENT`; the others have their reason at the place named.
+These are decided, so a test expects them. Where a line says "the JVM", it means both of its readers, or `LispReader` alone for syntax EDN does not have.
 
 - In EDN `'` starts no symbol: `'a` is an error, where `clojure.edn` reads a symbol named `'a`. The eight entries of `DIFFERS` are all this.
-- `#!` comments, `#<` and record literals (`#user.Point[1 2]`) are not supported, nor is whitespace or a comment between `#` and its tag. What the reader makes of them instead is under *Gaps*.
+- `#!` starts no comment.
+- `#user.Point[1 2]` is a tagged literal in both dialects, as for `clojure.edn`; `LispReader` builds the record, and refuses to when `*read-eval*` is false.
+- Nothing may stand between `#` and its tag: `# a 1` is an error, as for `clojure.edn`, where `LispReader` reads `#a 1`. In EDN nothing may stand between `#:` and the namespace either: `clojure.edn` reads `#: a{}`, and `LispReader` does not.
+- A comment may stand between `#?`, `#?@`, `#:ns` or `#::` and the bracket, where the JVM allows whitespace only (`grammar.edn`).
 - A comment, and a line, ends at a line feed and not at a carriage return alone, so `b` in `a\rb` is at 1:3 where the JVM says line 2.
 - `::alias/x` and `#::alias{}` keep the alias, whether or not it exists; duplicates that only show once it is resolved are the caller's to find.
-- `#{##NaN ##NaN}` is read; the JVM finds one boxed object twice.
-- A radix integer past 64 bits and a hexadecimal one past 128 bits are errors.
+- A digit that is not ASCII starts a symbol, so `٣` is one; the JVM says `Invalid number: ٣`. Whitespace is the only Unicode table the reader carries.
+- A tag may start with any character that is not ASCII, as in `#€a 1`; the JVM fails past U+00FF with an exception of its own, `Index 8364 out of bounds for length 256`.
+- An integer with a magnitude of 2^128 or more is an error in every radix but ten, octal and hexadecimal included.
 - A numerator that does not fit an `i128` or a denominator that does not fit a `u128` is an error (`grammar.edn`, `Ratio` in `src/ast.zig`).
-- One half of a surrogate pair alone in a string is an error without a message, because the tree holds UTF-8 (`src/parser.zig:220`, `grammar.edn`).
-- `%21` and above are refused in `#()` (`868fafc`, clz#583), and nesting past 512 levels is (clz#540); the JVM reads both.
-- `:clz` is an active feature beside `:clj` and `:default`, so `#?(:clz 1 :clj 2)` is `1` for every embedder (`84a986e`, `src/parser.zig:13`).
-- `#?@` at top level splices into the roots; the JVM refuses it (`68bf0c2`).
-- A list whose head is the symbol `Object.` is read with the head `clz/sentinel`, in both dialects and under a quote, because clz has no Java objects (`251899a`, `src/parser.zig:894`).
-- With `tagged_data`, sets and map keys under a tag are compared as strictly as the rest under it, so `#{#t #{1} #t #{1N}}` is read; the JVM goes back to `=` there and finds a duplicate, though not for `#{#t #{1.0M} #t #{1.00M}}` (`src/dup_keys.zig`).
-- A tag in EDN may start with any character that is not ASCII, as in `#€a 1`; `clojure.edn` fails on most with an exception of its own, `Index 8364 out of bounds for length 256`.
+- One half of a surrogate pair alone in a string is an error, because the tree holds UTF-8 (`Parser.unescapeFault`, `grammar.edn`).
+- `#{##NaN ##NaN}` is read; the JVM finds one boxed object twice.
 - Two equal syntax-quoted keys are read, although the JVM refuses them when they hold no `x#` (`src/dup_keys.zig`).
+- With `tagged_data`, sets and map keys under a tag are compared as strictly as the rest under it, so `#{#t #{1} #t #{1N}}` is read; the JVM goes back to `=` there and finds a duplicate, though not for `#{#t #{1.0M} #t #{1.00M}}` (`src/dup_keys.zig`).
+- A syntax-quoted form may be metadata and may have it, because what it becomes is the caller's to say. The JVM expands it first and then refuses `` ^`a b `` and `` ^:a `:b ``.
+- `:clz` is an active feature beside `:clj` and `:default`, so `#?(:clz 1 :clj 2)` is `1` for every embedder (`84a986e`, `ACTIVE_FEATURES` in `src/parser.zig`).
+- `#?@` at top level splices into the roots; the JVM refuses it (`68bf0c2`).
+- `#?@` where exactly one form belongs, as in `#_#?@(:clj [1 2])`, `'#?@(…)` or a branch of `#?`, is an error. The JVM takes the first element there and leaves the others in the collection around it.
+- `#?@` does not splice the list that a prefix form stands for: `#?@(:clj '(1 2))` is an error, where the JVM splices `quote` and `(1 2)`, and so is `@a` or a syntax-quoted list as the branch.
+- A list whose head is the symbol `Object.` is read with the head `clz/sentinel`, in both dialects and under a quote, because clz has no Java objects (`251899a`, `Parser.parseListAst`). That holds for a list as written, so `#(Object.)` keeps the name.
+- `%21` and above are refused in `#()` (`868fafc`, clz#583), and nesting past 512 levels is (clz#540); the JVM reads both.
 - Regex patterns are not compiled, so `#"("` is read.
+
+### Messages that are not the JVM's
+
+There is no message, `msg` being null, for an unmatched bracket, for the end of input, in a string or character too, for a `#` that starts no form (`# a`, `#1a`, `#[1]`), for half a surrogate pair, and for a `#?@` where one form belongs. Where a message quotes the source it does so as written, while the JVM prints the value it read: `Duplicate key: "a"` for `Duplicate key: a`, `:a` for `:n/a` in `#:n{:a 1 :a 2}`, `Unknown symbolic value: ## Foo` for `##Foo`. `Nesting too deep` and `arg literal exceeds %20` belong to limits the JVM does not have. The others:
+
+| Source | Message | JVM |
+|---|---|---|
+| `@a`, `~a`, `~@a` or a backquote in EDN | `@ not allowed in EDN` | `Invalid leading character: @` |
+| `#'a`, `#(a)`, `#"a"` in EDN | `#( not allowed in EDN` | `No dispatch macro for: (` |
+| `#?(:clj 1)` in EDN | `Conditional read not allowed` | `No dispatch macro for: ?` |
+| `#=a` | `#= not supported` | `EvalReader not allowed when *read-eval* is false.`, in EDN `No dispatch macro for: =` |
+| `::a`, `#::{}`, `#::a{}` in EDN | `Invalid token: ::` | `Invalid token: ::a`, `Invalid token: :`, `Namespaced map must specify a valid namespace: :a` |
+| `37r1` | `Invalid number: 37r1` | `Radix out of range` |
+| `2r2` | `Invalid number: 2r2` | `For input string: "2" under radix 2` |
+| `1e99999999999M`, `1e-2147483648M` | `Invalid number: 1e99999999999M` | `Too many nonzero exponent digits.`, `Exponent overflow.` |
+| `#<a>` | `No dispatch macro for: <` | `Unreadable form` |
+| `#?(:clj)` | `read-cond requires an even number of forms.` | `read-cond starting on line 1 requires an even number of forms` |
+| `#:n{:a}` | `Map literal must contain an even number of forms` | `Namespaced map literal must contain an even number of forms` |
+| `#:a/{}` | `Namespaced map must specify a valid namespace: a/` | `Invalid token: a/` |
+| `#:"a"{}` | `Namespaced map must specify a map` | `Namespaced map must specify a valid namespace: a` |
+| `#: a{}`, `#:: a{}` in `.source` | `Namespaced map must specify a map` | `Namespaced map must specify a namespace` |
+| `#:{}`, in `.source` `#: {}` | `Namespaced map must specify a valid namespace: ` with no name | the same with `null`, in EDN `{}`; `Namespaced map must specify a namespace` |
 
 ### Limits of the library
 
@@ -181,25 +211,9 @@ Each was reproduced **here**, on the source shown, and compared with Clojure 1.1
 
 - A discard inside `#?(…)` counts as a branch or a feature (`src/parser.zig:683`). `#?(:clj #_a b)`, `#?(#_x :clj 1)` and `#?(:clj 1 #_2)` fail with `Feature should be a keyword`, and `#?(:clj #_a)` reads as nothing; expected are `b`, `1`, `1` and the error for an odd number of forms.
 - A conditional without an active branch does the same as a branch: `#?(:clj #?(:cljs 1) 2)` fails, the JVM reads `2`.
-- A comment between `#?` or `#:ns` and its bracket is accepted (`#? ;c`, line feed, `(:clj 1)` is `1`); expected are `read-cond body must be a list` and `Namespaced map must specify a map`.
 - `#?@(:clj 1)` is reported at the token after the `)` and not at the branch, so at the end of input `failedAtEnd()` is true for a malformed form and a prompt waits for more.
-- In `.source`, `#!foo` and a line feed before `1` read as the tag `!foo` on `1` (JVM: `1`), `#<foo> 1` as the tag `<foo>` (JVM: `Unreadable form`), and `#user.Point[1 2]` as a tagged literal; the caller gets a tag where `DEVELOPMENT` promises an error.
+- In `.source`, `#!foo` and a line feed before `1` read as the tag `!foo` on `1` (JVM: `1`), and `#<foo> 1` as the tag `<foo>` (JVM: `Unreadable form`); the caller gets a tag where an error is expected.
 - `:else` and `:none` in a conditional are ordinary inactive features; expected is `Feature name :else is reserved.`
 - With `read_eval = .pass`, `#=1`, `#=nil`, `#=:a` and `#=a/` give symbols named `1`, `nil`, `:a` and `a/`; expected are `Unsupported #= form` and `Invalid token: a/`.
-- `2r1` with 63 zeros and its negative, the smallest `i64`, are `Invalid number` although they have 64 bits (`src/parser.zig:1418`). Octal integers past 128 bits are errors as well, and no list says so.
+- `2r1` with 63 zeros and its negative, the smallest `i64`, are `Invalid number` although they have 64 bits (`src/parser.zig:1418`).
 - A decimal with an exponent the JVM refuses, `1e99999999999M`, is read; expected is an error (`Too many nonzero exponent digits.`).
-- A number in digits other than ASCII, such as U+0663 alone, is read as a symbol; expected is `Invalid number`.
-- A backquoted form is accepted as metadata, where the JVM answers `Metadata must be Symbol,Keyword,String,Vector or Map`.
-- `parinfer.indentMode` appends to the last line whatever is there: `(a ; c` becomes `(a ; c)` with the closer in the comment, and `(a "b` becomes `(a "b)` with the closer in the string. It does not know character literals, so the valid `[\( 1]` is `error.MismatchedBracket`, and so is balanced input with 65 open brackets, which is no mismatch. Expected is output the reader accepts, or an error that says why not.
-
-## Contradictions
-
-- **parinfer and indentation.** `README`, `DEVELOPMENT`, `src/root.zig` and the doc comment of `indentMode` say that closers are inferred from indentation. The code stores each bracket's column and never reads it; the same comment goes on with "REPL append mode", which is what it does: `(defn f [x]`, `(+ x 1`, `(def y 2` on three unindented lines gets `)))` at the very end. This file describes the append mode.
-- **"The JVM reader's message".** `README` promises it for the first error. There is no message at all for an unmatched bracket, the end of input, an unterminated string, `#` before a space, `#1a`, a lone surrogate, `#?@` as a branch and a preserved `#?[`. The wording is the reader's own for `' not allowed in EDN` and its kin, `#= not supported`, `Nesting too deep`, `arg literal exceeds %20`, `Conditional read not allowed` in EDN (JVM: `No dispatch macro for: ?`), `Invalid number: 37r1` (JVM: `Radix out of range`) and `Invalid token: ::` without the name.
-- **`#!`, `#<` and record literals.** `README` and `DEVELOPMENT` say they "are not read"; in `.source` they are, as tagged literals. In `.edn` `#!` and `#<` are errors, and `#user.Point[1 2]` is a tagged literal for `clojure.edn` too.
-- **A comment after `#?` or `#:ns`.** `DEVELOPMENT` lists it as a difference from the JVM that it is not read. The JVM does not read it either, and the code and `grammar.edn` do.
-- **Radix integers.** `DEVELOPMENT` says they fail past 64 bits; the code fails from a magnitude of 2^63.
-- **What `form_tracker` tells a REPL.** `README` says it tells whether the bytes so far hold a complete form. `bracketStatus` does not: it answers `balanced` for `'`, `^`, `#a`, `#_`, `#` and a lone `\`, since it looks at brackets and strings only. `FormTracker.feed` with `boundary` does.
-- **Active features.** `README` names `:clj`, `:default` and the caller's; `:clz` is active as well. Neither it nor `DEVELOPMENT` mentions the `(Object.)` rewrite, top-level `#?@`, columns in bytes, the nesting limit or `%20`.
-- **Levels.** The comment on `MAX_DEPTH` (`src/parser.zig:159`) counts collections, prefixes and metadata; the innermost atom takes a level too.
-- **Comments that name what is gone.** `MAX_FN_NEST` (`src/par_parse.zig:17` and `:296`) does not exist, a nested `#()` being an error. `test/reader_tape_index_test.zig` (`src/tape_index.zig:28` and `:1188`) is `test/tape_index_test.zig`. `direct.zig`, `datum`, `edn_builtins` and `src/zig/reader/CONTEXT.md`, named in `src/parser.zig`, are clz's files and are not in this repository.

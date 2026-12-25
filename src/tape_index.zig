@@ -25,7 +25,7 @@
 //!
 //! Every token decision is the scalar `Lexer`'s: the index rules and
 //! `inlineToken` re-derive a subset of it, and
-//! `test/reader_tape_index_test.zig` checks them exactly against
+//! `test/tape_index_test.zig` checks them exactly against
 //! `Tape.buildScalar`.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -1185,7 +1185,7 @@ pub const Out = struct {
     /// and `TokenBuf` keeps the columns the same length; both are asserted
     /// here once per call (a checked panic in safe builds, not a silent
     /// overrun). The dense worst case (every byte a token) is pinned by
-    /// `test/reader_tape_index_test.zig`.
+    /// `test/tape_index_test.zig`.
     inline fn emit(self: *Out, bp: [*]const u8, base: u32, starts: M, ends: M, blk: BlockIndex) void {
         const plus1 = blk.plus1;
         const ns = self.toks.len;

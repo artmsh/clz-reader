@@ -1,6 +1,6 @@
 # Reader parse paths take a long-lived and a scratch allocator
 
-Status: accepted (2026-10-01, decision D1 on clz#489; implemented with clz#489 and clz#481).
+Status: accepted (2026-10-01, decision D1 on clz#489; implemented with clz#489 and clz#481). Written in clz before the reader left it: `AGENTS.md`, `edn_builtins`, `main.zig`, `bench-reader` and the commit named below are clz's.
 
 ## Context
 

@@ -44,8 +44,8 @@ pub const NodeTag = enum {
     tagged_literal,
     // Namespaced map `#:ns{...}`/`#::{...}`/`#::alias{...}`: two children
     // [spec_symbol, map] where spec_symbol holds the lexeme minus '#' (":ns",
-    // "::", "::alias") and map is a normal .map node. Keys are qualified at
-    // lowering (`datum.lower`'s resolver, or the compiler), which has ns context.
+    // "::", "::alias") and map is a normal .map node. Qualifying the keys is
+    // the caller's, who knows the namespaces.
     namespaced_map,
 };
 
