@@ -493,7 +493,7 @@ pub const Parser = struct {
         const start = self.tape.starts[self.pos];
         if (self.tape.source[start] == '"') {
             var fault: Fault = .{};
-            if (unescapeFault(self.scratch, self.tape.source[start + 1 .. self.tape.ends[self.pos]], &fault)) |text| {
+            if (unescapeFault(self.opts.dialect, self.scratch, self.tape.source[start + 1 .. self.tape.ends[self.pos]], &fault)) |text| {
                 self.scratch.free(text);
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -879,7 +879,7 @@ pub const Parser = struct {
         const value = if (std.mem.indexOfScalar(u8, raw, '\\') == null)
             try self.atom(raw)
         else
-            try self.owned(unescapeFault(self.allocator, raw, &fault) catch |e| switch (e) {
+            try self.owned(unescapeFault(self.opts.dialect, self.allocator, raw, &fault) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadEscape => return self.failAtom(tok, fault),
             });
@@ -1267,20 +1267,25 @@ pub const Parser = struct {
         return fresh;
     }
 
+    /// `unescapeIn` in the source dialect.
+    pub fn unescape(allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
+        return unescapeIn(.source, allocator, raw);
+    }
+
     /// `unescapeFault` for a caller that only needs to know there is no
     /// value. Shared with `direct.zig` (clz#466).
-    pub fn unescape(allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
+    pub fn unescapeIn(dialect: Dialect, allocator: Allocator, raw: []const u8) error{ OutOfMemory, BadEscape }![]const u8 {
         var fault: Fault = .{};
-        return unescapeFault(allocator, raw, &fault);
+        return unescapeFault(dialect, allocator, raw, &fault);
     }
 
     /// Decodes a string literal's body (`stringBody`) as the JVM reader
     /// does: `\n`-style escapes, `\uXXXX` (surrogate pairs joined) and octal
     /// `\0` to `\377`. `BadEscape` sets `fault`: any other escape, a `\u`
     /// without four hex digits, a one or two digit octal escape not followed
-    /// by whitespace or a macro character, and, clz's own, a lone surrogate
+    /// by whitespace or a macro character of `dialect`, and, clz's own, a lone surrogate
     /// half (the JVM keeps it; UTF-8 has no encoding for it). O(raw).
-    pub fn unescapeFault(allocator: Allocator, raw: []const u8, fault: *Fault) error{ OutOfMemory, BadEscape }![]const u8 {
+    pub fn unescapeFault(dialect: Dialect, allocator: Allocator, raw: []const u8, fault: *Fault) error{ OutOfMemory, BadEscape }![]const u8 {
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         errdefer buf.deinit(allocator);
         // An escape is never shorter than what it stands for.
@@ -1303,7 +1308,7 @@ pub const Parser = struct {
                 'b' => buf.appendAssumeCapacity(0x08),
                 'f' => buf.appendAssumeCapacity(0x0c),
                 'u' => {
-                    var cp: u21 = try stringHex4(raw, i + 1, fault);
+                    var cp: u21 = try stringHex4(dialect, raw, i + 1, fault);
                     i += 4;
                     // A high surrogate must pair with an immediately following
                     // `\uDC00`-`\uDFFF`; lone halves (either order) are rejected.
@@ -1312,7 +1317,7 @@ pub const Parser = struct {
                         const next = raw[i + 1 ..];
                         fault.cut = next.len == 0 or (next.len == 1 and next[0] == '\\');
                         if (next.len < 2 or next[0] != '\\' or next[1] != 'u') return error.BadEscape;
-                        const lo = try stringHex4(raw, i + 3, fault);
+                        const lo = try stringHex4(dialect, raw, i + 3, fault);
                         if (lo < 0xDC00 or lo > 0xDFFF) return error.BadEscape;
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                         i += 6;
@@ -1328,7 +1333,7 @@ pub const Parser = struct {
                     var n: usize = 0;
                     while (n < 3) : (n += 1) {
                         const at = i + n;
-                        if (n > 0 and (at == raw.len or endsEscape(raw[at]))) break;
+                        if (n > 0 and (at == raw.len or endsEscape(dialect, raw, at))) break;
                         if (raw[at] < '0' or raw[at] > '7') {
                             fault.* = .{ .msg = INVALID_DIGIT, .detail = .lexeme, .part = charAt(raw, at) };
                             return error.BadEscape;
@@ -1357,7 +1362,7 @@ pub const Parser = struct {
 
     /// The four hex digits of a string's `\u` at `raw[at..]`, or `BadEscape`
     /// with the JVM's `fault` for what is there in their place.
-    fn stringHex4(raw: []const u8, at: usize, fault: *Fault) error{BadEscape}!u16 {
+    fn stringHex4(dialect: Dialect, raw: []const u8, at: usize, fault: *Fault) error{BadEscape}!u16 {
         var value: u16 = 0;
         var n: usize = 0;
         while (n < 4) : (n += 1) {
@@ -1369,7 +1374,7 @@ pub const Parser = struct {
             fault.* = if (n == 0)
                 // The JVM names the closing quote when the string ends here.
                 .{ .msg = INVALID_UNICODE_ESCAPE, .detail = .lexeme, .part = if (i < raw.len) raw[at - 2 .. i + charAt(raw, i).len] else "\\u\"" }
-            else if (i == raw.len or endsEscape(raw[i]))
+            else if (i == raw.len or endsEscape(dialect, raw, i))
                 .{ .msg = UNICODE_LENGTH[n - 1] }
             else
                 .{ .msg = INVALID_DIGIT, .detail = .lexeme, .part = charAt(raw, i) };
@@ -1385,12 +1390,14 @@ pub const Parser = struct {
         return raw[at..@min(raw.len, at + len)];
     }
 
-    /// Whether `c` ends a short escape in a string: the JVM reader's
-    /// whitespace (ASCII part) and macro characters.
-    fn endsEscape(c: u8) bool {
+    /// Whether the character at `raw[at]` ends a short escape in a string: the
+    /// whitespace and macro characters of the JVM's reader of `dialect`.
+    fn endsEscape(dialect: Dialect, raw: []const u8, at: usize) bool {
+        const c = raw[at];
         return switch (c) {
-            '\t'...'\r', 0x1c...0x1f, ' ', ',', '"', ';', '\'', '@', '^', '`', '~', '(', ')', '[', ']', '{', '}', '\\', '%', '#' => true,
-            else => false,
+            '"', ';', '^', '(', ')', '[', ']', '{', '}', '\\', '#' => true,
+            '\'', '@', '`', '~', '%' => dialect == .source,
+            else => lexer_mod.char_class[c] & lexer_mod.WHITESPACE != 0 or lexer_mod.unicodeSpaceAt(raw, at) != 0,
         };
     }
 };
