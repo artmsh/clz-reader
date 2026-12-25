@@ -20,7 +20,7 @@ does not split.
 
 Around those sit `form_tracker` (is this byte stream a complete form yet, for REPLs and stream
 reads), `form_skip` (drop the rest of a form a stream read rejected), `dup_keys` (duplicate map
-and set keys on the tree) and `parinfer` (closers inferred from indentation).
+and set keys on the tree) and `parinfer` (the closers a text lacks, appended at its end).
 
 `grammar.edn` is the grammar of record, an executable scannerless CFG. The Earley engine that
 runs it lives in clz, so the oracle that holds this parser to the grammar is clz's
@@ -38,16 +38,9 @@ EDN number goes on past `'` and `%`.
 `test/jvm/expected.txt` holds what Clojure's two readers make of each case in
 `test/jvm/generate.clj`, and `test/jvm_reader_test.zig` checks this reader against it. After adding a
 case, regenerate the table with Clojure 1.12 on the class path (the command is at the top of
-`generate.clj`) and review the diff. What this reader does otherwise on purpose:
-
-- `'` starts no symbol in EDN: `'a` is an error, where `clojure.edn` reads a symbol named `'a`.
-- `#!` comments, `#<`, record literals (`#user.Point[1 2]`), whitespace or a comment between `#` and
-  its tag, and a comment between `#?` or `#:ns` and its bracket are not read.
-- A comment ends at a line feed, not at a carriage return alone.
-- `::alias/x` and `#::alias{}` keep the alias: whether it exists is the caller's to say.
-- `#{##NaN ##NaN}` is read, because NaN equals nothing; the JVM finds a duplicate key, since both
-  are one boxed object there.
-- An integer in a radix (`36rZZ…`) past 64 bits and a hexadecimal one past 128 bits are errors.
+`generate.clj`) and review the diff. What this reader does otherwise on purpose is listed in
+[features.md](features.md#accepted-differences-from-the-jvm); a case of the table that falls under
+that list goes into `DIFFERS` in the test.
 
 ## Threads
 
@@ -96,7 +89,8 @@ each time and tried again by the next run. After a refusal the hook prints the f
 log and the command that puts the files back. To remove the gate, delete
 `.git/hooks/reference-transaction` and `.git/hooks/gate-main`.
 
-The gate gives Zig an empty local cache on every run, because Zig answers a test run from its cache
-by the test binary alone, while the tests read `test/corpus/` at run time: after a change to the
-corpus only, `zig build test` with a warm cache succeeds without running anything. For the same
-reason run `zig build test --cache-dir "$(mktemp -d)"` after a corpus refresh.
+The gate gives Zig an empty local cache on every run, so that what it records is a run of the tests
+and not an answer from the cache. Outside the gate Zig answers a test run from the cache as long as
+the test binary and the declared inputs are the same. The tests read `test/corpus/` at run time, so
+`build.zig` declares its files and directories as inputs; a test that reads another file at run time
+has to have it declared there too.
