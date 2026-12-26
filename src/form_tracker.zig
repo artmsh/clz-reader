@@ -354,8 +354,11 @@ pub const FormTracker = struct {
 
     /// Replays the failed read's final tokens into recovery state. This
     /// preserves which conditional branch yields, including a conditional
-    /// already open at the error. O(input); space O(relevant conditionals),
-    /// constant for ordinary bracket nesting and prefix chains.
+    /// already open at the error. `form_end` is set if the rejected form ends
+    /// with `input`: the parser can be first to refuse, at the `)` of a
+    /// conditional whose `#?` still counted as waiting (`rejectedInside`).
+    /// O(input); space O(relevant conditionals), constant for ordinary
+    /// bracket nesting and prefix chains.
     pub fn counting(input: []const u8, opts: parser.Options, allocator: Allocator) Allocator.Error!FormTracker {
         var t: FormTracker = .{ .counts = .{}, .opts = opts };
         errdefer t.deinit(allocator);
@@ -368,7 +371,6 @@ pub const FormTracker = struct {
             applied.active_feature = tok.tag == .keyword and opts.isActive(tok.lexeme);
             _ = try t.count(allocator, &t.counts.?, applied);
         }
-        t.form_end = null;
         return t;
     }
 
@@ -586,8 +588,8 @@ pub const FormTracker = struct {
     /// The read of this input failed at the nesting limit (`tooDeep` said
     /// so, or the parser did: `noteDeep`) with the rejected form still going
     /// on: brackets are open or prefixes wait for a form after the last
-    /// final token. The caller then skips the rest of the form from this
-    /// state (`counting`), so the skip ends where the form does. With
+    /// final token. The caller then skips the rest of the form, if any, from
+    /// this state (`FormSkip.init`), so the skip ends where the form does. With
     /// nothing pending the form ended at the failing token and there is
     /// nothing to skip; after a bracket error there is no form end to find.
     pub fn rejectedInside(self: *const FormTracker) bool {

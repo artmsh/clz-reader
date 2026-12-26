@@ -355,7 +355,7 @@ test "#= is a prefix of the form after it" {
     }
     // A skip ends with that form, and takes no more.
     for ([_]struct { []const u8, usize }{ .{ "#=x y ", 3 }, .{ "#=(f) y ", 5 }, .{ "#= 1 y ", 4 } }) |c| {
-        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .{});
+        var skip = (try reader.form_skip.FormSkip.init(testing.allocator, "'", .{})).?;
         defer skip.deinit();
         errdefer std.debug.print("{s}\n", .{c[0]});
         const end = for (c[0], 1..) |b, i| {
@@ -628,7 +628,7 @@ test "a skip ends at a Unicode space, after a name of any length" {
     // The held part of the name is cut at `HELD_MAX`, and again as it grows.
     for ([_]usize{ 1, 30, 63, 64, 65, 66, 67, 100, 111, 112, 113, 114, 400 }) |n| {
         for ([_][]const u8{ "a", "\u{3001}", "\xe3" }) |fill| {
-            var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .{});
+            var skip = (try reader.form_skip.FormSkip.init(testing.allocator, "'", .{})).?;
             defer skip.deinit();
             errdefer std.debug.print("{d} x {s}\n", .{ n, fill });
             for (0..n) |_| for (fill) |c| try testing.expectEqual(null, try skip.feed(c));
@@ -641,7 +641,7 @@ test "a skip ends at a Unicode space, after a name of any length" {
 test "a skip ends an EDN number where the reader does" {
     for ([_]struct { reader.parser.Dialect, usize }{ .{ .edn, 3 }, .{ .source, 1 } }) |case| {
         const dialect, const want = case;
-        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "#_", .{ .dialect = dialect });
+        var skip = (try reader.form_skip.FormSkip.init(testing.allocator, "#_", .{ .dialect = dialect })).?;
         defer skip.deinit();
         const end = for ("1'a [2] ", 1..) |b, i| {
             if (try skip.feed(b)) |past| break i - past.len;
@@ -669,7 +669,7 @@ test "a skip ends where the parser's form does, over random conditionals" {
         const want = p.consumedEnd();
         compared += 1;
         errdefer std.debug.print("{s}\n", .{src.items});
-        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .{});
+        var skip = (try reader.form_skip.FormSkip.init(testing.allocator, "'", .{})).?;
         defer skip.deinit();
         const end = for (src.items[1..], 1..) |b, i| {
             if (try skip.feed(b)) |past| break i + 1 - past.len;
@@ -682,7 +682,7 @@ test "a skip ends where the parser's form does, over random conditionals" {
 test "a skip ends on malformed conditionals too" {
     for ([_][]const u8{ "#?) ", "(#?) ", "(a #?@) ", "#?x ", "#?(:clj ]) ", "#?#?) ", "(#?(:clj 1]) ", "#?(:clj #?]) ", "#?} ", "[#?(a #?)] " }) |src| {
         errdefer std.debug.print("{s}\n", .{src});
-        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .{});
+        var skip = (try reader.form_skip.FormSkip.init(testing.allocator, "'", .{})).?;
         defer skip.deinit();
         for (src) |b| {
             if (try skip.feed(b) != null) break;
@@ -853,7 +853,7 @@ test "recovery boundaries agree with the parser through conditional prefixes (cl
         defer p.deinit();
         _ = try p.parseFormAst();
         const want = p.consumedEnd();
-        var skip = try reader.form_skip.FormSkip.init(testing.allocator, "'", .{});
+        var skip = (try reader.form_skip.FormSkip.init(testing.allocator, "'", .{})).?;
         defer skip.deinit();
         const end = for (src[1..], 1..) |b, i| {
             if (try skip.feed(b)) |past| break i + 1 - past.len;

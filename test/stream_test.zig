@@ -249,7 +249,7 @@ test "stream: whichever allocation fails, nothing leaks, and after a reset the r
 
 fn statusAndSkip(a: A, src: []const u8) !void {
     _ = try ft.bracketStatus(a, src);
-    var skip = try FormSkip.init(a, src[0 .. src.len / 2], .{});
+    var skip = (try FormSkip.init(a, src[0 .. src.len / 2], .{})).?;
     defer skip.deinit();
     for (src[src.len / 2 ..]) |b| _ = try skip.feed(b);
 }
@@ -273,7 +273,7 @@ test "stream: bracketStatus and a skip free all, whichever allocation fails" {
 /// How many bytes of text a skip that began with head takes, those it hands
 /// back not counted; null when it goes on.
 fn skipped(a: A, head: []const u8, text: []const u8, opts: Options) !?usize {
-    var skip = try FormSkip.init(a, head, opts);
+    var skip = (try FormSkip.init(a, head, opts)).?;
     defer skip.deinit();
     for (text, 1..) |b, n| if (try skip.feed(b)) |past| {
         try testing.expectEqualStrings(text[n - past.len .. n], past);
@@ -352,6 +352,48 @@ test "skip: a form refused for its depth ends where a parser without the limit e
     try testing.expect(read > 250);
 }
 
+// The parser can be first to refuse, at the `)` that ends the conditional: then
+// nothing of the form is left, and a skip would take the next one.
+test "skip: a form refused by its last token leaves the one after it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const max = 8;
+    var refused: usize = 0;
+    for ([_]parser.ReadCond{ .allow, .preserve }) |conds| for ([_][2][]const u8{
+        .{ "#?(:clj ", ")" },   .{ "#?(:cljs 1 :clj ", ")" },  .{ "'#?(:clj ", ")" }, .{ "#?(:cljs ", ")" },
+        .{ "[#?(:clj ", ")]" }, .{ "#?(:clj #?(:clj ", "))" }, .{ "", "" },
+    }) |wrap| for ([_][2][]const u8{ .{ "[", "]" }, .{ "'", "" }, .{ "^:m ", "" }, .{ "{:a ", "}" } }) |nest| for (max - 4..max + 3) |units| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const opts: Options = .{ .read_cond = conds, .max_depth = max };
+        const src = try std.mem.concat(a, u8, &.{ wrap[0], try repeat(a, "", nest[0], units, "x"), try repeat(a, "", nest[1], units, wrap[1]), " :lost :after " });
+        errdefer std.debug.print("{t}, {s}\n", .{ conds, src });
+        var deep = opts;
+        deep.max_depth = 100;
+        var p = try Parser.init(a, src, deep);
+        _ = try p.parseFormAstOpt();
+        const end = p.consumedEnd();
+        var s: st.Stream = .init(a, a, opts);
+        defer s.deinit();
+        s.stop_at_error = false;
+        for (1..src.len + 1) |n| try s.give(src, @intCast(n));
+        try s.finish(src);
+        const got = s.out.items;
+        const rest = try st.whole(a, src[end..], opts);
+        try testing.expectEqual(2, rest.items.len);
+        if (got[0].kind == .err) {
+            try testing.expectEqualStrings(parser.TOO_DEEP, got[0].text);
+            try testing.expectEqual(3, got.len);
+        }
+        for (rest.items, got[got.len - 2 ..]) |x, y| {
+            try testing.expectEqual(x.start + end, y.start);
+            try testing.expectEqualStrings(x.text, y.text);
+        }
+        refused += @intFromBool(got[0].kind == .err);
+    };
+    try testing.expect(refused > 100);
+}
+
 test "skip: only a conditional that is resolved can read as nothing" {
     // Kept as written it is a form; refused, it is an error, after which no branch of it is the caller's to drop.
     const src = "#?(:cljs 1) x y";
@@ -376,7 +418,7 @@ test "skip: a feature of the caller's is active, in what the failed read had and
         // Up to each token of the conditional.
         for ([_]usize{ 1, 3, 4, std.mem.indexOfScalar(u8, src, ' ').? }) |cut| {
             errdefer std.debug.print("[{s}] | [{s}]\n", .{ src[0..cut], src[cut..] });
-            var skip = try FormSkip.init(a, src[0..cut], opts);
+            var skip = (try FormSkip.init(a, src[0..cut], opts)).?;
             defer skip.deinit();
             const got = for (src[cut..], cut + 1..) |b, n| {
                 if (try skip.feed(b)) |past| break n - past.len;
