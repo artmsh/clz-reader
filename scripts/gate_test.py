@@ -246,6 +246,88 @@ class GateTest(Sandbox):
         p = self.refused("branch", "-M", "work", "main", says="renamed branch is gone")
         self.assertIn(f"git branch NAME {work}", p.stderr)
 
+    def test_main_is_not_renamed_and_the_printed_command_brings_its_log_back(self):
+        self.branch("work", "green")
+        log, branches = self.git("reflog", "show", "main").stdout, self.git("branch").stdout
+        self.assertIn("base", log)
+        renamed = self.repo / ".git/logs/refs/.tmp-renamed-log"
+        for packed in (False, True):
+            if packed:
+                self.git("pack-refs", "--all")
+            for args in (("-m", "main", "other"), ("-m", "other"), ("-M", "main", "work")):
+                with self.subTest(args=args, packed=packed):
+                    p = self.refused("branch", *args, says="main is not deleted")
+                    self.assertTrue(renamed.exists(), "git has taken the log away before it asks the hook")
+                    self.assertNotIn("git branch NAME", p.stderr)
+                    self.assertNotIn("verified", p.stderr)
+                    self.call("sh", "-c", next(s for s in p.stderr.splitlines() if ".tmp-renamed-log" in s).split("gate:")[1], ok=True)
+                    self.assertEqual(log, self.git("reflog", "show", "main").stdout)
+                    self.assertEqual(branches, self.git("branch").stdout)
+                    self.assertFalse(renamed.exists())
+        # another branch over main, from main's own commit, and while main has no log
+        self.git("branch", "same")
+        self.git("checkout", "-q", "--detach")
+        for name, tip in (("same", self.base), ("work", self.head("work"))):
+            with self.subTest(name):
+                p = self.refused("branch", "-M", name, "main", says=f"git branch NAME {tip} && rm")
+                line = next(s for s in p.stderr.splitlines() if "git branch NAME" in s)
+                self.call("sh", "-c", line.split("gate:")[1].replace("NAME", name), ok=True)
+                self.assertEqual(tip, self.head(name))
+                self.assertFalse(renamed.exists())
+                (self.repo / ".git/logs/refs/heads/main").unlink(missing_ok=True)
+
+    def update_refs(self, *lines, ok=None):
+        return self.call("sh", "-c", 'printf "%s\\n" "$@" | git update-ref --stdin', "sh", *lines, ok=ok)
+
+    def test_a_transaction_that_only_verifies_main_goes_through(self):
+        self.branch("work", "green")
+        zeros = "0" * 40
+        for packed in (False, True):
+            if packed:
+                self.git("pack-refs", "--all")
+            for name in ("refs/heads/main", "HEAD"):
+                with self.subTest(name, packed=packed):
+                    self.update_refs(f"verify {name} {self.base}", f"update refs/heads/new {self.base}", ok=True)
+                    self.assertEqual(self.base, self.head("new"))
+                    self.git("branch", "-D", "new")
+            for line in (f"delete refs/heads/main {self.base}", "delete refs/heads/main", f"update refs/heads/main {zeros} {self.base}"):
+                with self.subTest(line, packed=packed):
+                    self.assertIn("main is not deleted", self.update_refs(line, "create refs/heads/new work", ok=False).stderr)
+                    self.assertEqual(self.base, self.head())
+            with self.subTest("another ref is deleted with it", packed=packed):
+                self.git("branch", "old")
+                p = self.update_refs(f"verify refs/heads/main {self.base}", "delete refs/heads/old", ok=False)
+                self.assertIn("main is not deleted", p.stderr)
+                self.assertIn("Verify main in a transaction of its own", p.stderr)
+                self.assertEqual(self.head("old"), self.base)
+                self.git("branch", "-D", "old")
+
+    def test_main_is_not_deleted_where_refs_are_stored_otherwise(self):
+        self.git("pack-refs", "--all")
+        packed = self.repo / ".git/packed-refs"
+        packed.rename(self.tmp / "packed-refs")
+        packed.symlink_to(self.tmp / "packed-refs")
+        for command in ("delete", "verify"):
+            with self.subTest(command, refs="behind a symbolic link"):
+                p = self.update_refs(f"{command} refs/heads/main {self.base}", ok=False)
+                self.assertIn("main is not deleted", p.stderr)
+                self.assertEqual(command == "verify", "Leave the verify out" in p.stderr)
+                self.assertEqual(self.base, self.head())
+        packed.unlink()
+        (self.tmp / "packed-refs").rename(packed)
+        if self.git("refs", "migrate", "--ref-format=reftable", ok=None).returncode != 0:
+            return  # a git older than 2.46
+        self.assertEqual("reftable", self.git("rev-parse", "--show-ref-format").stdout.strip())
+        for command in ("delete", "verify"):
+            with self.subTest(command, refs="in a reftable"):
+                p = self.update_refs(f"{command} refs/heads/main {self.base}", ok=False)
+                self.assertIn("main is not deleted", p.stderr)
+                self.assertIn("Leave the verify out", p.stderr)
+                self.assertNotIn("in a transaction of its own", p.stderr)
+                self.assertEqual(self.base, self.head())
+        self.git("checkout", "-q", "--detach")
+        self.refused("branch", "-D", "main", says="main is not deleted")
+
     def test_a_skipped_check_is_printed_each_time_and_tried_again(self):
         work = self.branch("work", "needs-sedn")
         said = "gate:   skipped grammar.edn: sedn is not installed"

@@ -94,6 +94,14 @@ each time and tried again by the next run. After a refusal the hook prints the f
 log and the command that puts the files back. To remove the gate, delete
 `.git/hooks/reference-transaction` and `.git/hooks/gate-main`.
 
+Deleting or renaming `main`, or renaming a branch over it, is refused. git stops such a rename
+halfway, and the hook prints the command that puts back what is missing: the log of `main`, or the
+other branch. A transaction that only verifies `main` (`verify` in `git update-ref --stdin`) goes
+through. git reports it to the hook in the same words as a deletion, and only the lock on
+`packed-refs`, which every deletion takes, tells them apart. So a verify is refused as well where the
+same transaction deletes another ref, where `packed-refs` is a symbolic link, and in a reftable
+repository, which has no such lock.
+
 The gate gives Zig an empty local cache on every run, so that what it records is a run of the tests
 and not an answer from the cache. Outside the gate Zig answers a test run from the cache as long as
 the test binary and the declared inputs are the same. The tests read `test/corpus/` at run time, so
