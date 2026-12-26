@@ -18,7 +18,7 @@ jobs:
       - name: Provision Zig 0.17 from clz's pinned nixpkgs
         run: |
           git clone https://fg.jo/art/clz.git "$RUNNER_TEMP/clz"
-          git -C "$RUNNER_TEMP/clz" checkout 9a1b1d7519715ef4c90b5e650deb4afbcf6bc13f
+          git -C "$RUNNER_TEMP/clz" checkout 11f5e3918cb712bcefa3cccbfd4f5fd4c651b32c
           "$RUNNER_TEMP/clz/scripts/nix-zig-bin.sh"
 
       # The checks the merge gate shares with CI; scripts/gate.sh describes them.
@@ -44,7 +44,7 @@ jobs:
       - name: Check out clz
         run: |
           git clone https://fg.jo/art/clz.git "$RUNNER_TEMP/clz"
-          git -C "$RUNNER_TEMP/clz" checkout 9a1b1d7519715ef4c90b5e650deb4afbcf6bc13f
+          git -C "$RUNNER_TEMP/clz" checkout 11f5e3918cb712bcefa3cccbfd4f5fd4c651b32c
 
       - name: Provision Zig 0.17 from clz's pinned nixpkgs
         run: "$RUNNER_TEMP/clz/scripts/nix-zig-bin.sh"
