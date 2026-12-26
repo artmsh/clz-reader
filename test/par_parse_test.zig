@@ -1010,6 +1010,32 @@ test "par_parse: plans cover the duplicate check of literals in literals" {
     }
 }
 
+test "par_parse: `#=` takes one form, so the chunks end where the parser's forms do" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    for ([_][]const u8{ "#=x", "#=(f 1) y", "'#= #_a 1", "^#=m x" }) |form| {
+        errdefer std.debug.print("{s}\n", .{form});
+        const src = try repeatForm(a, form, 5000);
+        defer a.free(src);
+        var tape = try Tape.build(a, src);
+        defer tape.deinit(a);
+        const opts: Options = .{ .read_eval = .pass };
+        var p = try Parser.initFromTape(a, a, tape, opts);
+        defer p.deinit();
+        var seq = try p.parseAllAst();
+        defer seq.deinit();
+        var diag: ?Diagnostic = null;
+        var fallback: pp.Fallback = undefined;
+        var tree = try pp.parseAllAstParTuned(a, a, tape, opts, pool, .{ .min_tokens = 0, .chunks = 7 }, &diag, &fallback);
+        defer tree.deinit();
+        try testing.expectEqual(pp.Fallback.none, fallback);
+        try testing.expectEqual(@as(usize, 5000) * (1 + std.mem.count(u8, form, ") y")), tree.roots().len);
+        try testing.expectEqualSlices(ast.NodeId, seq.roots(), tree.roots());
+        for (seq.roots()) |id| try testing.expectEqualDeep(seq.node(id), tree.node(id));
+    }
+}
+
 /// `form` repeated `n` times at top level, space-separated.
 fn repeatForm(a: Allocator, form: []const u8, n: usize) ![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -1248,6 +1274,18 @@ test "parser: an atom the JVM reader rejects fails with its message" {
         .{ "[#?(:clj 1 } 2)]", "" },
         .{ "#?[1]", "read-cond body must be a list" },
         .{ "[#?@(:clj 1)]", "Spliced form list in read-cond-splicing must implement java.util.List" },
+        // Bytes that are no UTF-8, which the JVM's reader never sees: alone,
+        // cut short, overlong, a surrogate, past U+10FFFF.
+        .{ "[a\x80b 1x]", "Invalid token: a\x80b" },
+        .{ ":\xff", "Invalid token: :\xff" },
+        .{ "(f ::a\xe2\x82", "Invalid token: ::a\xe2\x82" },
+        .{ "\xc0\xaf 1x", "Invalid token: \xc0\xaf" },
+        .{ "\xed\xa0\x80 1x", "Invalid token: \xed\xa0\x80" },
+        .{ "\xf4\x90\x80\x80 1x", "Invalid token: \xf4\x90\x80\x80" },
+        .{ "#t\xff 1x", "Invalid token: t\xff" },
+        .{ "#:n\xff{:a 1x}", "Namespaced map must specify a valid namespace: n\xff" },
+        .{ "1\x80 1x", "Invalid number: 1\x80" },
+        .{ "\\\xff 1x", "Unsupported character: \\\xff" },
     }) |case| {
         var out: std.Io.Writer.Allocating = .init(a);
         defer out.deinit();

@@ -132,8 +132,8 @@ Bullets of `features.md` in their order within the section, with the rows that c
 | Parsing in parallel | F-8, F-9, F-10, F-11; F-12, F-13, F-14; F-15, F-16; F-17; F-18 |
 | Reading from a stream or a REPL | F-26, F-27, F-33, F-56; F-27, F-31; F-28, F-29, F-30, F-33, F-35, F-37, F-38; F-40; F-43, F-44, F-45, F-46; F-36, F-39 |
 | Closing brackets for a user | F-47, F-48, F-49, F-50, F-52, F-53 |
-| Holding the reader to its grammar and to the JVM | V-1; V-2; V-3; V-4; V-5; V-6 |
-| Limits of the library | no row (nothing to test); R-90; R-93; no row (accepted limit, the end is not to be relied on); V-7; V-1, V-5; no row (nothing to test) |
+| Holding the reader to its grammar and to the JVM | V-1; V-2; the `simulation` of [reading.md](reading.md); V-3; V-4; V-5; V-6 |
+| Limits of the library | no row (nothing to test); R-90; R-93; V-7; V-1, V-5; no row (nothing to test) |
 
 ## Merged IDs
 

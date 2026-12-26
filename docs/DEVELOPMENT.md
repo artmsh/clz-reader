@@ -43,6 +43,10 @@ case, regenerate the table with Clojure 1.12 on the class path (the command is a
 [features.md](features.md#accepted-differences-from-the-jvm); a case of the table that falls under
 that list goes into `DIFFERS` in the test.
 
+`test/reader_sim_test.zig` generates programs from fixed seeds together with the tree or the error they
+must give. Its model is written from `features.md`, so a change of what is read changes both. A failure
+prints the seed, the case and the source.
+
 ## Threads
 
 A `WorkPool` blocks through the process-wide `std.Io` (`src/sync.zig`): the test runner's under
