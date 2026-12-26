@@ -30,13 +30,15 @@
 ;;
 ;; Not encoded (checked by the hand parser after reading, pinned in
 ;; test/fixtures/reader/semantic/): the pairs of a map, the features of a #?
-;; and their forms, duplicate keys, radix 2..36 and its digits, the size of an
-;; integer in a radix other than ten, of a ratio's parts and of a decimal's
-;; scale, #?@ winner must be a list or vector, a `#()` inside a `#()` and its `%` symbols, the two
-;; halves of a surrogate pair in a string (`"\uD83D\uDE00"`; one alone is no
-;; string), which forms can be metadata or have it, `nil`, `true` and `false`
-;; as a tag or the namespace of a `#:ns{}`, U+0085 in a namespace. The hand
-;; parser also takes metadata and reader conditionals between `##` and its name.
+;; and their forms, that a prefix before a #? which reads as nothing takes the
+;; form after it (`'#?(:cljs a) b`), duplicate keys, radix 2..36 and its
+;; digits, the size of an integer in a radix other than ten, of a ratio's parts
+;; and of a decimal's scale, #?@ winner must be a list or vector, a `#()`
+;; inside a `#()` and its `%` symbols, the two halves of a surrogate pair in a
+;; string (`"\uD83D\uDE00"`; one alone is no string), which forms can be
+;; metadata or have it, `nil`, `true` and `false` as a tag or the namespace of
+;; a `#:ns{}`, U+0085 in a namespace. The hand parser also takes metadata and
+;; reader conditionals between `##` and its name.
 {:start :file
  :rules
  {;; ---- file and form sequences; the suffix is the end of the last form ----
