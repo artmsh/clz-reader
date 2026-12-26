@@ -73,15 +73,33 @@ move() {
       ref:*) refuse "main would become another name for ${to#ref:}, whose moves are not checked" ;;
       *[!0]*) new=$to ;;
       *)
-        # pack-refs and gc write main to packed-refs and then report the loose file as deleted, with its value. A real
-        # deletion, and git branch -M onto main, arrive with zeros, or while packed-refs has no such line.
+        # git reports a deletion like this, and also a ref that is only verified, or that pack-refs and gc have packed and
+        # whose own file goes. What tells them apart is packed-refs.lock: a transaction that deletes a ref takes it, and
+        # keeps it through the prepared state even where packed-refs needs no rewriting, so that nobody packs the ref
+        # meanwhile. A deletion of main therefore always shows it. Where it is there for another ref, or would not be seen
+        # (a symbolic link is locked at its target, reftable has no such files, nor main's own lock), main is refused.
         [ -n "$now" ] || continue
-        [ "$from" = "$now" ] && grep -qx "$now $main" "$common/packed-refs" 2>/dev/null && continue
-        say "REFUSED: main is not deleted, nor a branch renamed over it: what came back under the name would not be checked"
+        [ -e "$common/$main.lock" ] && [ ! -e "$common/packed-refs.lock" ] && [ ! -L "$common/packed-refs" ] && continue
+        say "REFUSED: main is not deleted or renamed, nor a branch renamed over it: what came back under the name would not be checked"
+        # git dies here in the middle of a rename, whose first step was to take the renamed branch's log away.
         renamed=$common/logs/refs/.tmp-renamed-log
         if [ -f "$renamed" ]; then
-          say "after git branch -M the renamed branch is gone; put it back with"
-          say "  git branch NAME $(tail -n 1 "$renamed" | cut -d' ' -f2) && rm '$renamed'"
+          tip=$(tail -n 1 "$renamed" | cut -d' ' -f2)
+          if [ "$tip" = "$now" ] && [ ! -e "$common/logs/$main" ]; then
+            say "main's log is put back with"
+            say "  mv '$renamed' '$common/logs/$main'"
+          else
+            say "after git branch -M the renamed branch is gone; put it back with"
+            say "  git branch NAME $tip && rm '$renamed'"
+          fi
+        elif [ "$from" = "$now" ]; then
+          if [ -e "$common/packed-refs.lock" ]; then
+            say "If main was only verified: that looks like a deletion when the transaction deletes another ref as well."
+            say "Verify main in a transaction of its own."
+          else
+            say "If main was only verified: that looks like a deletion in a reftable repository, and where packed-refs is a"
+            say "symbolic link. Leave the verify out."
+          fi
         fi
         exit 1
         ;;
