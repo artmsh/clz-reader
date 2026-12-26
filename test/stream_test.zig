@@ -272,8 +272,8 @@ test "stream: bracketStatus and a skip free all, whichever allocation fails" {
 
 /// How many bytes of text a skip that began with head takes, those it hands
 /// back not counted; null when it goes on.
-fn skipped(a: A, head: []const u8, text: []const u8, d: parser.Dialect) !?usize {
-    var skip = try FormSkip.init(a, head, .{ .dialect = d });
+fn skipped(a: A, head: []const u8, text: []const u8, opts: Options) !?usize {
+    var skip = try FormSkip.init(a, head, opts);
     defer skip.deinit();
     for (text, 1..) |b, n| if (try skip.feed(b)) |past| {
         try testing.expectEqualStrings(text[n - past.len .. n], past);
@@ -316,10 +316,12 @@ test "skip: a form refused for its depth ends where a parser without the limit e
     };
     var read: usize = 0;
     var ended: usize = 0;
-    for ([_]u32{ 64, 512 }) |max| for ([_]parser.Dialect{ .source, .edn }) |d| for (shapes) |sh| for (mids) |mid| {
+    const modes = [_]struct { parser.Dialect, parser.ReadCond }{ .{ .source, .allow }, .{ .source, .preserve }, .{ .edn, .allow } };
+    for ([_]u32{ 64, 512 }) |max| for (modes) |mode| for (shapes) |sh| for (mids) |mid| {
+        const d, const conds = mode;
         if (d == .edn and !sh.edn) continue;
         const units = max + 88;
-        const opts: Options = .{ .dialect = d, .tagged_data = true, .max_depth = max, .features = &.{"bb"} };
+        const opts: Options = .{ .dialect = d, .read_cond = conds, .tagged_data = true, .max_depth = max, .features = &.{"bb"} };
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
         const src = try std.mem.concat(a, u8, &.{ try repeat(a, "", sh.open, units, mid), try repeat(a, "", sh.close, units, " :next ") });
@@ -330,7 +332,7 @@ test "skip: a form refused for its depth ends where a parser without the limit e
         _ = p.parseFormAstOpt() catch continue;
         const end = p.consumedEnd();
         read += 1;
-        errdefer std.debug.print("{t}, max_depth {d}, {s} around [{s}]\n", .{ d, max, sh.open, mid });
+        errdefer std.debug.print("{t}, {t}, max_depth {d}, {s} around [{s}]\n", .{ d, conds, max, sh.open, mid });
         var s: st.Stream = .init(a, a, opts);
         defer s.deinit();
         s.stop_at_error = false;
@@ -348,6 +350,18 @@ test "skip: a form refused for its depth ends where a parser without the limit e
     };
     try testing.expectEqual(read, ended);
     try testing.expect(read > 250);
+}
+
+test "skip: only a conditional that is resolved can read as nothing" {
+    // Kept as written it is a form; refused, it is an error, after which no branch of it is the caller's to drop.
+    const src = "#?(:cljs 1) x y";
+    try testing.expectEqual(13, try skipped(testing.allocator, "'''", src, .{}));
+    try testing.expectEqual(11, try skipped(testing.allocator, "'''", src, .{ .read_cond = .preserve }));
+    try testing.expectEqual(11, try skipped(testing.allocator, "'''", src, .{ .read_cond = .reject }));
+    try testing.expectEqual(11, try skipped(testing.allocator, "#t #t ", src, .{ .dialect = .edn }));
+    // Begun in what the failed read had.
+    try testing.expectEqual(3, try skipped(testing.allocator, "'''#?(:cljs", " 1) x y", .{ .read_cond = .preserve }));
+    try testing.expectEqual(3, try skipped(testing.allocator, "'''#?@(:cljs", " 1) x y", .{ .read_cond = .preserve }));
 }
 
 test "skip: a feature of the caller's is active, in what the failed read had and in what follows" {
@@ -389,7 +403,7 @@ test "skip: strings, comments and names of any length are skipped in constant me
         errdefer std.debug.print("{s}{s}...\n", .{ c[0], c[1] });
         const text = try repeat(a, c[0], c[1], (256 << 10) / c[1].len, c[2]);
         var held: alloc_lib.Counting = .{ .child = testing.allocator };
-        try testing.expectEqual(text.len - c[3], (try skipped(held.allocator(), "''", text, .source)).?);
+        try testing.expectEqual(text.len - c[3], (try skipped(held.allocator(), "''", text, .{})).?);
         try testing.expectEqual(@as(usize, 0), held.peak);
     }
 }
@@ -408,11 +422,11 @@ test "skip: ends at an atom that a bracket ends, at a closer with nothing open, 
         .{ "", null },
     }) |c| {
         errdefer std.debug.print("[{s}]\n", .{c[0]});
-        try testing.expectEqual(c[1], try skipped(testing.allocator, "''", c[0], .source));
+        try testing.expectEqual(c[1], try skipped(testing.allocator, "''", c[0], .{}));
     }
     // Two forms in one dialect, one number in the other.
-    try testing.expectEqual(1, try skipped(testing.allocator, "#t", "1'a ", .source));
-    try testing.expectEqual(3, try skipped(testing.allocator, "#t", "1'a ", .edn));
+    try testing.expectEqual(1, try skipped(testing.allocator, "#t", "1'a ", .{}));
+    try testing.expectEqual(3, try skipped(testing.allocator, "#t", "1'a ", .{ .dialect = .edn }));
 }
 
 test "firstErrorAt: the diagnostic of the whole parse, or false where nothing is wrong or it cannot know" {

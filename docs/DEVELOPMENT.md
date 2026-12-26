@@ -32,7 +32,7 @@ A stream read parses a form in spans as its tokens arrive. The parser's rules th
 form (is it metadata, can it have any, is it a `##` name) need the prefixes before the span, so
 `form_tracker` hands them over as a `Role`. Set `FormTracker.opts` to the parser's, and give
 `FormSkip.init` the same: an EDN number goes on past `'` and `%`, the nesting limit is the caller's,
-and a feature of the caller's decides which branch of a conditional a skip takes.
+and `read_cond` and the caller's features decide which branch of a conditional a skip takes, if any.
 
 ## Differences from the JVM
 
@@ -42,6 +42,10 @@ case, regenerate the table with Clojure 1.12 on the class path (the command is a
 `generate.clj`) and review the diff. What this reader does otherwise on purpose is listed in
 [features.md](features.md#accepted-differences-from-the-jvm); a case of the table that falls under
 that list goes into `DIFFERS` in the test.
+
+`test/reader_sim_test.zig` generates programs from fixed seeds together with the tree or the error they
+must give. Its model is written from `features.md`, so a change of what is read changes both. A failure
+prints the seed, the case and the source.
 
 ## Threads
 
