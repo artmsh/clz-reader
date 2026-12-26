@@ -26,9 +26,8 @@ done
 commit=$(git -C "$clz_root" rev-parse HEAD)
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
-mkdir -p "$staging/src" "$staging/test"
-cp -R "$clz_root/src/clj" "$staging/src/clj"
-cp -R "$clz_root/test/clojure" "$staging/test/clojure"
+# From the commit, not the checkout, which may hold files that git ignores.
+git -C "$clz_root" archive "$commit" src/clj test/clojure | tar -x -C "$staging"
 count=$(find "$staging/src/clj" "$staging/test/clojure" -type f \( -name '*.clj' -o -name '*.cljc' \) | wc -l | tr -d ' ')
 cat > "$staging/SOURCE" <<EOF
 Repository: https://fg.jo/art/clz

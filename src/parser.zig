@@ -16,6 +16,7 @@ const ACTIVE_FEATURES = std.StaticStringMap(void).initComptime(.{
     .{ "default", {} },
 });
 
+/// Whether a feature is active for every caller (`Options.isActive`).
 pub fn isActiveFeature(keyword_name: []const u8) bool {
     return ACTIVE_FEATURES.has(keyword_name);
 }
@@ -155,6 +156,14 @@ pub const Options = struct {
     /// is no metadata and has none. Off by default, for a caller whose reader
     /// fns decide what a tag reads as, which these checks then leave alone.
     tagged_data: bool = false,
+
+    /// Whether the feature `name`, a keyword without its `:`, is active.
+    /// O(`features`).
+    pub fn isActive(self: *const Options, name: []const u8) bool {
+        if (isActiveFeature(name)) return true;
+        for (self.features) |f| if (std.mem.eql(u8, f, name)) return true;
+        return false;
+    }
 };
 
 /// `Options.max_depth` unless the caller sets it (clz#540): input nested
@@ -761,9 +770,7 @@ pub const Parser = struct {
         }
         const name = self.tree.keywordValue(feature);
         for (COND_RESERVED) |reserved| if (std.mem.eql(u8, name, reserved.name)) return self.failMsgAt(n.span, reserved.msg);
-        if (isActiveFeature(name)) return true;
-        for (self.opts.features) |f| if (std.mem.eql(u8, f, name)) return true;
-        return false;
+        return self.opts.isActive(name);
     }
 
     /// `#?(...)` or `#?@(...)` kept as written (`ReadCond.preserve`): a

@@ -328,7 +328,8 @@ fn tagCount(counts: []const u32, comptime tags: []const TokenTag) u32 {
 }
 
 /// Tags whose lexeme the parser may copy into the tree (`Parser.atom`,
-/// `unescape`, a big int's digits): each copy is at most its token's span.
+/// `unescape`, a big int's digits): each copy is at most its token's span,
+/// but for a big int's (`BIG_INT_BYTES`).
 const ATOM_TAGS = [_]TokenTag{ .symbol, .keyword, .auto_keyword, .string, .regex, .tagged_literal, .namespaced_map, .integer, .float };
 const IS_ATOM = blk: {
     var lut: [std.enums.values(TokenTag).len]bool = @splat(false);
@@ -345,6 +346,14 @@ const PARAM_BYTES: usize = parser_mod.FN_ARG_NAME_MAX;
 /// Slab bytes per chunk past the planned ones: transient growth, such as a
 /// ratio's reduced digits growing in `allocPrint` before it shrinks them.
 const CHUNK_SLACK: usize = 1024;
+
+/// Bytes of the shortest integer without an `N` that may overflow an i64:
+/// `36r` and 13 digits, since 36^12 < 2^63.
+const MIN_BIG_INT: usize = 16;
+/// Slab bytes per possible big int past its token's: the decimal text of a
+/// 128-bit magnitude has up to 39 digits and a sign, more than a hexadecimal
+/// or radix token.
+const BIG_INT_BYTES: usize = 40;
 
 /// `n` as a u32, or 0 with `fits` cleared.
 fn narrow(n: u64, fits: *bool) u32 {
@@ -384,7 +393,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     const t = job.t;
     var counts: [std.enums.values(TokenTag).len]u32 = @splat(0);
     var ratios: u32 = 0; // integers with a `/`: a ratio, or a big int if it reduces
-    var bigs: u32 = 0; // other `N`-suffixed or >= 19-byte integers: may overflow i64
+    var bigs: u32 = 0; // other `N`-suffixed or >= MIN_BIG_INT-byte integers: may overflow i64
     var big_decimals: u32 = 0; // `M`-suffixed floats
     var shims: u32 = 0; // `Object.` symbols: `(Object.)` adds a `clz/sentinel` symbol
     var atom_bytes: usize = 0;
@@ -420,7 +429,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
         switch (tag) {
             .integer => if (std.mem.indexOfScalar(u8, lx, '/') != null) {
                 ratios += 1;
-            } else if (lx.len >= 19 or lx[lx.len - 1] == 'N') {
+            } else if (lx.len >= MIN_BIG_INT or lx[lx.len - 1] == 'N') {
                 bigs += 1;
             },
             .float => big_decimals += @intFromBool(lx[lx.len - 1] == 'M'),
@@ -468,7 +477,7 @@ fn planChunk(job: *ChunkJob, ci: u32) void {
     setTable(&pl, "ranges", ranges);
 
     // `params` <= `pl.cap`, a u32 here.
-    var bytes: usize = CHUNK_SLACK + atom_bytes + PARAM_BYTES * @as(usize, @intCast(params + fns));
+    var bytes: usize = CHUNK_SLACK + atom_bytes + BIG_INT_BYTES * @as(usize, bigs) + PARAM_BYTES * @as(usize, @intCast(params + fns));
     bytes += reservation(ast.Node, pl.cap) + 2 * reservation(ast.NodeId, pl.cap);
     inline for (TABLE_FIELDS) |name| bytes += reservation(Elem(name), pl.tables[@backingInt(@field(PayloadTable, name))]);
     bytes += reservation([]const u8, pl.owned) + reservation(ast.NodeId, pl.roots);

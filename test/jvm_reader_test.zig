@@ -228,3 +228,34 @@ test "reads what the JVM's readers read" {
     }
     try testing.expectEqual(@as(usize, 0), failed);
 }
+
+test "the table holds the generator's cases in order, and each difference is of one of them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The strings of `(def cases '[…])`.
+    var p = try Parser.init(a, @embedFile("jvm/generate.clj"), .{});
+    const tree = try p.parseAllAst();
+    const cases = for (tree.root_ids.items) |id| {
+        const kids = tree.children(id);
+        // `'[…]`: the vector is the quote's only child.
+        if (kids.len == 3 and tree.node(kids[1]).tag == .symbol and std.mem.eql(u8, tree.symbolName(kids[1]), "cases")) break tree.children(tree.children(kids[2])[0]);
+    } else return error.NoCases;
+
+    var used: [DIFFERS.len]bool = @splat(false);
+    var lines = std.mem.tokenizeScalar(u8, EXPECTED, '\n');
+    for (cases) |id| {
+        var want: Out = .empty;
+        const d: Dump = .{ .a = a, .tree = &tree };
+        try d.escaped(&want, try unescape(a, tree.stringValue(id)));
+        const line = lines.next() orelse "";
+        var columns = std.mem.splitScalar(u8, line, '\t');
+        try testing.expectEqualStrings(want.items, columns.next().?);
+        for (DIFFERS, &used) |entry, *u| u.* = u.* or std.mem.eql(u8, entry.src, want.items);
+    }
+    try testing.expectEqual(null, lines.next());
+    for (DIFFERS, used) |entry, u| if (!u) {
+        std.debug.print("no line of the table is for {s}\n", .{entry.src});
+        return error.NoSuchCase;
+    };
+}

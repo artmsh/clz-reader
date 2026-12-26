@@ -17,7 +17,7 @@
 //! until recovery completes; this preserves non-yielding branch semantics.
 const std = @import("std");
 const form_tracker = @import("form_tracker.zig");
-const Dialect = @import("parser.zig").Dialect;
+const Options = @import("parser.zig").Options;
 
 /// Most bytes held of an atom that only grows.
 pub const HELD_MAX = 64;
@@ -38,8 +38,9 @@ pub const FormSkip = struct {
 
     /// Replays the failed read's final tokens (`input`); the caller hands
     /// the input after them (`Feed.end` on) to `feed`, as all later input.
-    pub fn init(allocator: std.mem.Allocator, input: []const u8, dialect: Dialect) std.mem.Allocator.Error!FormSkip {
-        return .{ .tracker = try form_tracker.FormTracker.counting(input, dialect, allocator), .allocator = allocator };
+    /// `opts` are the failed read's; their `features` are borrowed until `deinit`.
+    pub fn init(allocator: std.mem.Allocator, input: []const u8, opts: Options) std.mem.Allocator.Error!FormSkip {
+        return .{ .tracker = try form_tracker.FormTracker.counting(input, opts, allocator), .allocator = allocator };
     }
 
     pub fn deinit(self: *FormSkip) void {
@@ -49,7 +50,8 @@ pub const FormSkip = struct {
     /// Takes the next byte of the stream. Null while the rejected form goes
     /// on; once it has ended, the bytes taken past its end (they belong to
     /// the next form; valid until the next call). A closer at depth zero
-    /// ends it too: there is no form left for it to close. O(1) amortized.
+    /// ends it too: there is no form left for it to close. After an error only
+    /// `deinit` may be called. O(1) amortized.
     pub fn feed(self: *FormSkip, byte: u8) std.mem.Allocator.Error!?[]const u8 {
         self.buf[self.len] = byte;
         self.len += 1;

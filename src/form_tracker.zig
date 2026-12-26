@@ -170,9 +170,12 @@ pub const FormTracker = struct {
     probe: ?u32 = null,
     probe_frames: u32 = 0,
     role: Role = .{},
-    /// What the input is read as. It sets where a number ends
-    /// (`parser.numberEnd`) and outlives `reset`.
-    dialect: parser.Dialect = .source,
+    /// What the parser behind the tracker reads by. Its `dialect` sets where
+    /// a number ends (`parser.numberEnd`), its `max_depth` where the input
+    /// is refused (`tooDeep`), its `read_cond` and `features` which branch
+    /// of a conditional a skip takes, if any (`counting`). Set before the first `feed`; outlives
+    /// `reset`. `features` is borrowed for the tracker's lifetime.
+    opts: parser.Options = .{},
     /// A depth-0 `#?(` is open or just closed (`Feed.cond`); it starts
     /// here, with `cond_frames` prefixes waiting before it.
     cond_start: u32 = 0,
@@ -346,23 +349,23 @@ pub const FormTracker = struct {
     pub fn reset(self: *FormTracker) void {
         self.open.clearRetainingCapacity();
         self.prefixes.clearRetainingCapacity();
-        self.* = .{ .open = self.open, .prefixes = self.prefixes, .dialect = self.dialect };
+        self.* = .{ .open = self.open, .prefixes = self.prefixes, .opts = self.opts };
     }
 
     /// Replays the failed read's final tokens into recovery state. This
     /// preserves which conditional branch yields, including a conditional
     /// already open at the error. O(input); space O(relevant conditionals),
     /// constant for ordinary bracket nesting and prefix chains.
-    pub fn counting(input: []const u8, dialect: parser.Dialect, allocator: Allocator) Allocator.Error!FormTracker {
-        var t: FormTracker = .{ .counts = .{}, .dialect = dialect };
+    pub fn counting(input: []const u8, opts: parser.Options, allocator: Allocator) Allocator.Error!FormTracker {
+        var t: FormTracker = .{ .counts = .{}, .opts = opts };
         errdefer t.deinit(allocator);
         var lx = Lexer.init(input);
         while (true) {
             const tok = lx.next();
             if (tok.tag == .eof) break;
-            if (tok.tag == .integer or tok.tag == .float) lx.pos = parser.numberEnd(dialect, input, lx.tok_start, lx.pos);
+            if (tok.tag == .integer or tok.tag == .float) lx.pos = parser.numberEnd(opts.dialect, input, lx.tok_start, lx.pos);
             var applied: Tok = .of(tok, lx.tok_start, lx.pos);
-            applied.active_feature = tok.tag == .keyword and parser.isActiveFeature(tok.lexeme);
+            applied.active_feature = tok.tag == .keyword and opts.isActive(tok.lexeme);
             _ = try t.count(allocator, &t.counts.?, applied);
         }
         t.form_end = null;
@@ -400,7 +403,9 @@ pub const FormTracker = struct {
 
     /// Advance over `input`, the whole input so far: it must extend the
     /// input of the previous call. O(new bytes + the open token at the end)
-    /// time; a string or comment left open is not rescanned.
+    /// time; a string or comment left open is not rescanned. After an error
+    /// only `reset` and `deinit` may be called: part of `input` may have been
+    /// applied, so the same input fed again can miss a bracket.
     pub fn feed(self: *FormTracker, allocator: Allocator, input: []const u8) Error!Feed {
         return self.feedUpTo(allocator, input, false);
     }
@@ -475,10 +480,10 @@ pub const FormTracker = struct {
             var t: Tok = .of(token, lx.tok_start, lx.pos);
             const is_number = (tag == .integer or tag == .float) and !t.prefix;
             const run_on = is_number and blk: {
-                t.end = parser.numberEnd(self.dialect, input, t.start, t.end);
+                t.end = parser.numberEnd(self.opts.dialect, input, t.start, t.end);
                 break :blk t.end != lx.pos;
             };
-            t.active_feature = self.counts != null and tag == .keyword and parser.isActiveFeature(token.lexeme);
+            t.active_feature = self.counts != null and tag == .keyword and self.opts.isActive(token.lexeme);
             self.scanned += t.end - self.pos;
             if (tag == .eof) {
                 if (held) |h| {
@@ -500,7 +505,15 @@ pub const FormTracker = struct {
                 break;
             }
             if (openString(input, t)) |str_tag| {
-                if (held) |h| fired = try self.commit(allocator, h) or fired;
+                if (held) |h| {
+                    held = null;
+                    fired = try self.commit(allocator, h) or fired;
+                    if (one and (fired or self.probe != null)) {
+                        self.pos = h.end;
+                        more = true;
+                        break;
+                    }
+                }
                 const body: u32 = t.start + @as(u32, if (str_tag == .regex) 2 else 1);
                 self.pending = .{ .string = .{ .start = t.start, .tag = str_tag, .scan = scanResume(input, body) } };
                 self.pos = t.start;
@@ -616,10 +629,16 @@ pub const FormTracker = struct {
         }
         const ended = switch (t.tag) {
             .hash_cond, .hash_cond_splice => {
-                if (c.depth == level) {
-                    try c.conds.append(allocator, .{ .depth = c.depth, .outer = c.forms });
-                    c.forms = .{};
+                if (c.depth != level) return false;
+                // Only a conditional that is resolved can read as nothing.
+                // Kept as written it is a tag and a list, and refused it is
+                // no one's to resolve: a prefix with its form, either way.
+                if (self.opts.read_cond != .allow or self.opts.dialect == .edn) {
+                    c.forms.prefix(t.tag);
+                    return false;
                 }
+                try c.conds.append(allocator, .{ .depth = c.depth, .outer = c.forms });
+                c.forms = .{};
                 return false;
             },
             .lparen, .hash_fn, .lbracket, .lbrace, .hash_set => {
@@ -808,7 +827,7 @@ pub const FormTracker = struct {
     }
 
     /// True iff the token just applied took the input one past the nesting
-    /// `Parser` reads (`parser.MAX_DEPTH`). Counted are the `parseFormAstOpt`
+    /// `Parser` reads (`Options.max_depth`). Counted are the `parseFormAstOpt`
     /// frames open at this token: a bracket, a prefix waiting for its form,
     /// `#?(` and `#:ns{` as one each, the `(` of `#?@(` as none. The count
     /// is a lower bound, never more than the parser's (a prefix under a
@@ -816,13 +835,13 @@ pub const FormTracker = struct {
     /// metadata form that is itself a prefix ends the count), so the
     /// parser rejects the input at or before this token. Reporting a boundary here
     /// lets a reader of an endless `(((…` or `'''…` stream fail after
-    /// O(MAX_DEPTH) bytes instead of buffering it all. True once per input
+    /// O(`max_depth`) bytes instead of buffering it all. True once per input
     /// (`deep`): the parse it asks for fails, and no later one can differ.
     fn tooDeep(self: *FormTracker) bool {
         if (self.deep) return false;
         const fused = self.prefixes.getLastOrNull() == .fused;
         const frames = self.open.items.len - self.unframed + self.prefixes.items.len - @intFromBool(fused) + self.inner;
-        if (frames <= parser.MAX_DEPTH) return false;
+        if (frames <= self.opts.max_depth) return false;
         self.deep = true;
         return true;
     }

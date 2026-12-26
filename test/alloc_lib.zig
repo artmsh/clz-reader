@@ -1,7 +1,9 @@
 //! Allocator probes for the reader's two-allocator contract (ADR 0002 in
-//! docs/adr): `Counting` (live and peak bytes) and `LifoCheck`
+//! docs/adr): `Counting` (live and peak bytes), `ThreadCheck` (calls from a
+//! worker), `FailAt` (one failure, or all from one on) and `LifoCheck`
 //! (frees out of allocation order, which an arena cannot reclaim).
-//! Single-threaded: the reader calls both allocators from the calling thread.
+//! Single-threaded, but for `ThreadCheck`: the reader calls both allocators
+//! from the calling thread.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -51,6 +53,63 @@ pub const Counting = struct {
         const self: *Counting = @ptrCast(@alignCast(ctx));
         self.child.rawFree(m, al, ra);
         self.grew(m.len, 0);
+    }
+};
+
+/// Counts the calls that come from another thread than the one that made it.
+pub const ThreadCheck = struct {
+    child: Allocator,
+    owner: std.Thread.Id,
+    foreign: std.atomic.Value(u32) = .init(0),
+
+    pub fn init(child: Allocator) ThreadCheck {
+        return .{ .child = child, .owner = std.Thread.getCurrentId() };
+    }
+    pub fn allocator(self: *ThreadCheck) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn of(ctx: *anyopaque) *ThreadCheck {
+        const self: *ThreadCheck = @ptrCast(@alignCast(ctx));
+        if (std.Thread.getCurrentId() != self.owner) _ = self.foreign.fetchAdd(1, .monotonic);
+        return self;
+    }
+    fn alloc(ctx: *anyopaque, n: usize, al: Alignment, ra: usize) ?[*]u8 {
+        return of(ctx).child.rawAlloc(n, al, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: Alignment, n: usize, ra: usize) bool {
+        return of(ctx).child.rawResize(m, al, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: Alignment, n: usize, ra: usize) ?[*]u8 {
+        return of(ctx).child.rawRemap(m, al, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: Alignment, ra: usize) void {
+        of(ctx).child.rawFree(m, al, ra);
+    }
+};
+
+/// Fails allocation `at`, and every later one if `all_after`; the others go
+/// to `std.testing.allocator`, which finds the leaks. Refuses every resize
+/// and remap, so that a run makes the same allocations each time.
+pub const FailAt = struct {
+    at: usize = std.math.maxInt(usize),
+    all_after: bool = false,
+    index: usize = 0,
+    induced: bool = false,
+
+    pub fn allocator(self: *FailAt) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, n: usize, al: Alignment, ra: usize) ?[*]u8 {
+        const self: *FailAt = @ptrCast(@alignCast(ctx));
+        defer self.index += 1;
+        if (self.index == self.at or (self.all_after and self.index > self.at)) {
+            self.induced = true;
+            return null;
+        }
+        return std.testing.allocator.rawAlloc(n, al, ra);
+    }
+    fn free(_: *anyopaque, m: []u8, al: Alignment, ra: usize) void {
+        std.testing.allocator.rawFree(m, al, ra);
     }
 };
 

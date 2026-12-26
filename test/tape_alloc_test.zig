@@ -246,3 +246,20 @@ test "tape alloc: with one allocator a large source leaves only its block indexe
     const recs = blocksOf(corpus) * 48;
     try testing.expect(arena.queryCapacity() <= (recs * 3 / 2 + 256) * 5 / 2 + reservedBytes(t, corpus) + 256);
 }
+
+test "tape alloc: a source of one token per byte holds at most 1.3x its tape too" {
+    // Code brackets, and the smallest source on the scratch path.
+    for ([_]usize{ 4 << 10, 64 << 10, (ti.STACK_LARGE + 1) * 64 }) |len| {
+        const src = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(src);
+        for (src, 0..) |*c, i| c.* = "()[]"[i % 4];
+        var held: alloc_lib.Counting = .{ .child = testing.allocator };
+        var sc: alloc_lib.Counting = .{ .child = testing.allocator };
+        var arena = std.heap.ArenaAllocator.init(held.allocator());
+        defer arena.deinit();
+        const t = try Tape.buildScratch(arena.allocator(), sc.allocator(), src);
+        try testing.expectEqual(len + 1, t.len());
+        try expectTight(&arena, &held, t);
+        try testing.expectEqual(@as(usize, 0), sc.live);
+    }
+}

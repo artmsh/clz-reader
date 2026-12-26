@@ -154,7 +154,7 @@ Bullets of `features.md` in their order within the section, with the rows that c
 | Locating forms and errors | R-90, R-91; R-92, R-93, R-95, R-97; F-41; F-42 |
 | Accepted differences from the JVM | R-80; R-54; R-52; R-54, R-57; R-07, R-56; F-41; R-07, R-90; R-38, R-56; R-03; R-52; R-11; R-15; R-28; R-38; R-38; R-55; R-46, R-47; R-65; R-67, F-33; R-68; R-67; R-86; R-78, F-54; R-29 |
 | Messages that are not the JVM's | R-92 |
-| Gaps | F-33, F-45; F-38; F-26 |
+| Gaps | no row (none is known) |
 
 ## Merged IDs
 

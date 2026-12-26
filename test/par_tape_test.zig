@@ -392,3 +392,98 @@ test "par_tape: allocation-failure sweep, clean and resumed ranges" {
     // Resumed (caller-relexed) ranges own caller allocations too.
     try testing.expect(try sweep(pool, "(a)\n\"s\n(b)\n(c)\n\"\n(d)\n#\"r\n(e)\n\"\n(f)\n", EVERY) > 0);
 }
+
+test "par_tape: 65,535 bytes are lexed on the caller, 65,536 on the pool" {
+    const a = testing.allocator;
+    const pool = try WorkPool.create(a, 3);
+    defer pool.destroy(a);
+    const src = try repeat(a, &.{"(ab)\n(c)"}, 8 << 10);
+    defer a.free(src);
+    try testing.expectEqual(@as(usize, 65_536), src.len);
+    try testing.expectEqual(pt.Fallback.below_threshold, (try check(a, pool, src[0..65_535], .{})).fallback);
+    try testing.expectEqual(pt.Fallback.none, (try check(a, pool, src, .{})).fallback);
+}
+
+test "par_tape: a source of 2^32 - 1 bytes is refused before a byte is read" {
+    const pool = try WorkPool.create(testing.allocator, 1);
+    defer pool.destroy(testing.allocator);
+    const one = [_]u8{'x'};
+    // As in tape_test: only the length is looked at.
+    const p: [*]const u8 = &one;
+    try testing.expectError(error.SourceTooLarge, pt.build(testing.allocator, testing.allocator, p[0..std.math.maxInt(u32)], pool));
+}
+
+test "par_tape: an allocator for each role: each gets its own blocks back, whichever allocation fails" {
+    const alloc_lib = @import("alloc_lib.zig");
+    const pool = try WorkPool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    // Clean and resumed ranges, one passed through, and dense ones redone.
+    const src = corpus_lib.strTimes(" ", 63) ++ "#\"s\n\n\"\n(b)\n\"c\nd\"\n(e)\n" ++ corpus_lib.strTimes("()", 64) ++ "\n(f)\n";
+    var want = try Tape.buildScalar(testing.allocator, src);
+    defer want.deinit(testing.allocator);
+    for ([_]bool{ true, false }) |fail_long| for ([_]bool{ false, true }) |all_after| {
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var fail: alloc_lib.FailAt = .{ .at = i, .all_after = all_after };
+            // Their free of a block that is not theirs panics.
+            var long: alloc_lib.LifoCheck = .{ .child = if (fail_long) fail.allocator() else testing.allocator };
+            defer long.deinit();
+            var scratch: alloc_lib.LifoCheck = .{ .child = if (fail_long) testing.allocator else fail.allocator() };
+            defer scratch.deinit();
+            var stats: pt.Stats = undefined;
+            if (pt.buildTuned(long.allocator(), scratch.allocator(), src, pool, EVERY, &stats)) |got_c| {
+                var got = got_c;
+                try testing.expect(eqlTape(want, got));
+                try testing.expectEqual(if (fail.induced) pt.Fallback.oom else .none, stats.fallback);
+                got.deinit(long.allocator());
+            } else |e| {
+                try testing.expectEqual(error.OutOfMemory, e);
+                // The scratch is for the parallel path; the sequential one has the stack for a source this short.
+                try testing.expect(fail_long and all_after);
+            }
+            try testing.expectEqual(@as(usize, 0), long.blocks.items.len);
+            try testing.expectEqual(@as(usize, 0), scratch.blocks.items.len);
+            if (!fail.induced) break;
+        }
+        try testing.expect(i >= 4);
+    };
+}
+
+fn cpuNs() u64 {
+    var ts: std.c.timespec = undefined;
+    std.debug.assert(std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) == 0);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+test "par_tape: one string or regex over every split costs the caller time linear in its length" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const pool = try WorkPool.create(testing.allocator, 3);
+    defer pool.destroy(testing.allocator);
+    const tuning: pt.Tuning = .{ .min_bytes = 0, .min_range = 512, .ranges = 0xFFFF };
+    for ([_][3][]const u8{ .{ "\"", "(a) ; b\n", "\"" }, .{ "#\"", "(a \\\" b\n", "\"" } }) |parts| {
+        var tries: u32 = 0;
+        // Another process can only add time: the least of three.
+        while (true) : (tries += 1) {
+            var times: [2]u64 = undefined;
+            for (&times, [_]usize{ 64 << 10, 512 << 10 }) |*time, len| {
+                const body = try repeat(testing.allocator, parts[1..2], len / parts[1].len);
+                defer testing.allocator.free(body);
+                const src = try std.mem.concat(testing.allocator, u8, &.{ parts[0], body, parts[2] });
+                defer testing.allocator.free(src);
+                var stats: pt.Stats = undefined;
+                const t0 = cpuNs();
+                var got = try pt.buildTuned(testing.allocator, testing.allocator, src, pool, tuning, &stats);
+                time.* = cpuNs() - t0;
+                defer got.deinit(testing.allocator);
+                try testing.expect(stats.resumed + stats.passed > len / 1024);
+                try testing.expectEqual(@as(usize, 2), got.tags.len);
+            }
+            // Eight times the length: 8 when linear, 64 when each split starts over.
+            if (times[1] < 24 * times[0]) break;
+            if (tries == 2) {
+                std.debug.print("{s}{s}...: {d} us, then {d} us\n", .{ parts[0], parts[1], times[0] / 1000, times[1] / 1000 });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
