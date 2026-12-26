@@ -63,6 +63,7 @@ pub const COND_RESERVED = [_]struct { name: []const u8, msg: []const u8 }{
     .{ .name = "none", .msg = "Feature name :none is reserved." },
 };
 pub const COND_NO_LIST = "read-cond body must be a list";
+const NO_EDN_REGEX = "#\" not allowed in EDN";
 pub const COND_SPLICE_NO_LIST = "Spliced form list in read-cond-splicing must implement java.util.List";
 /// A ratio with a zero denominator: the JVM's `ArithmeticException`.
 pub const DIVIDE_BY_ZERO = "Divide by zero";
@@ -495,9 +496,11 @@ pub const Parser = struct {
 
     /// The failure at an `.err` token: an open string, regex or character, or
     /// a `#` that dispatches on nothing. A string left open after an escape
-    /// that no more of it completes fails as the closed string does.
+    /// that no more of it completes fails as the closed string does, and so
+    /// does an open regex in EDN.
     fn failErrToken(self: *Parser) ParseError {
         const start = self.tape.starts[self.pos];
+        if (self.opts.dialect == .edn and std.mem.startsWith(u8, self.tape.source[start..], "#\"")) return self.failMsg(NO_EDN_REGEX);
         if (self.tape.source[start] == '"') {
             var fault: Fault = .{};
             if (unescapeFault(self.opts.dialect, self.scratch, self.tape.source[start + 1 .. self.tape.ends[self.pos]], &fault)) |text| {
@@ -651,7 +654,7 @@ pub const Parser = struct {
             .deref => return self.failMsg("@ not allowed in EDN"),
             .var_quote => return self.failMsg("#' not allowed in EDN"),
             .hash_fn => return self.failMsg("#( not allowed in EDN"),
-            .regex => return self.failMsg("#\" not allowed in EDN"),
+            .regex => return self.failMsg(NO_EDN_REGEX),
             .auto_keyword => return self.failMsg("Invalid token: ::"),
             .namespaced_map => if (std.mem.startsWith(u8, self.tape.lexeme(self.pos), "#::")) return self.failMsg("Invalid token: ::"),
             else => {},
@@ -739,6 +742,8 @@ pub const Parser = struct {
     /// The next form of a conditional's body; null at its `)`.
     fn nextInCond(self: *Parser) ParseError!?ast.NodeId {
         while (self.current.tag != .rparen) {
+            // Checked before a level is taken: the `)` still to come needs none.
+            if (self.current.tag == .eof) return self.fail(error.UnexpectedToken);
             if (try self.parseFormAstOpt()) |id| return id;
         }
         return null;

@@ -776,6 +776,14 @@ test "failedAtEnd is false for what no more input repairs, up to the end" {
         if (c[1]) |msg| try testing.expectEqualStrings(msg, d.msg orelse "") else try testing.expectEqual(null, d.msg);
         try testing.expectEqualStrings(c[2], d.lexeme);
     }
+    // A regex is an error in EDN before its quote is closed.
+    for ([_][]const u8{ "#\"", "#\"abc", "[1 #\"a\\" }) |src| {
+        errdefer std.debug.print("{s}\n", .{src});
+        var p = try Parser.init(arena.allocator(), src, .{ .dialect = .edn });
+        try testing.expect(std.meta.isError(p.parseAllAst()));
+        try testing.expect(!p.failedAtEnd());
+        try testing.expectEqualStrings("#\" not allowed in EDN", p.diag.?.msg orelse "");
+    }
     // An escape that is only cut short may go on.
     for ([_][]const u8{
         "\"\\",      "\"\\u",       "\"\\u0",       "\"\\u004",        "\"\\1",                "\"\\40",
@@ -792,9 +800,10 @@ test "failedAtEnd is false for what no more input repairs, up to the end" {
     // follow a bracket.
     const limit = reader.parser.MAX_DEPTH;
     for ([_]struct { []const u8, usize, []const u8, bool }{
-        .{ "'", limit, "", false },      .{ "#_", limit, " ", false },     .{ "^", limit, "", false },
-        .{ "[", limit - 1, "'", false }, .{ "[", limit, "\"a", false },    .{ "'", limit - 1, "", true },
-        .{ "[", limit, "", true },       .{ "[", limit - 1, "'(", false }, .{ "[", limit - 2, "'(", true },
+        .{ "'", limit, "", false },       .{ "#_", limit, " ", false },       .{ "^", limit, "", false },
+        .{ "[", limit - 1, "'", false },  .{ "[", limit, "\"a", false },      .{ "'", limit - 1, "", true },
+        .{ "[", limit, "", true },        .{ "[", limit - 1, "'(", false },   .{ "[", limit - 2, "'(", true },
+        .{ "[", limit - 1, "#?(", true }, .{ "[", limit - 1, "#?@( ", true }, .{ "[", limit - 1, "#?(:clj", false },
     }) |c| {
         const src = try std.mem.concat(arena.allocator(), u8, &.{ try strTimes(arena.allocator(), c[0], c[1]), c[2] });
         errdefer std.debug.print("{d} of {s}, then {s}\n", .{ c[1], c[0], c[2] });
