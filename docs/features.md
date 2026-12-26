@@ -208,4 +208,7 @@ There is no message, `msg` being null, for an unmatched bracket, for the end of 
 
 ### Gaps
 
-None is known. A line here gives a source, what is read and what is expected, and leaves when the reader reads it as expected.
+Each was reproduced on the source shown and compared with Clojure 1.12.8. A line leaves when the reader reads its source as expected.
+
+- With `tagged_data`, `#{#t {##NaN 0} #t {##NaN 0}}` is `Duplicate key`; the JVM reads a set of two.
+- With `read_cond = .preserve` and without `tagged_data`, a kept conditional is checked as a tagged literal is, not at all: `^#?(:clj :b) x`, `^:m #?(:clj 1)` and `#{#?(:a 1) #?(:a 1)}` are read. The JVM refuses each, and so does the reader with `tagged_data`.
