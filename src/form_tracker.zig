@@ -172,8 +172,8 @@ pub const FormTracker = struct {
     role: Role = .{},
     /// What the parser behind the tracker reads by. Its `dialect` sets where
     /// a number ends (`parser.numberEnd`), its `max_depth` where the input
-    /// is refused (`tooDeep`), its `features` which branch of a conditional
-    /// a skip takes (`counting`). Set before the first `feed`; outlives
+    /// is refused (`tooDeep`), its `read_cond` and `features` which branch
+    /// of a conditional a skip takes, if any (`counting`). Set before the first `feed`; outlives
     /// `reset`. `features` is borrowed for the tracker's lifetime.
     opts: parser.Options = .{},
     /// A depth-0 `#?(` is open or just closed (`Feed.cond`); it starts
@@ -629,10 +629,16 @@ pub const FormTracker = struct {
         }
         const ended = switch (t.tag) {
             .hash_cond, .hash_cond_splice => {
-                if (c.depth == level) {
-                    try c.conds.append(allocator, .{ .depth = c.depth, .outer = c.forms });
-                    c.forms = .{};
+                if (c.depth != level) return false;
+                // Only a conditional that is resolved can read as nothing.
+                // Kept as written it is a tag and a list, and refused it is
+                // no one's to resolve: a prefix with its form, either way.
+                if (self.opts.read_cond != .allow or self.opts.dialect == .edn) {
+                    c.forms.prefix(t.tag);
+                    return false;
                 }
+                try c.conds.append(allocator, .{ .depth = c.depth, .outer = c.forms });
+                c.forms = .{};
                 return false;
             },
             .lparen, .hash_fn, .lbracket, .lbrace, .hash_set => {
