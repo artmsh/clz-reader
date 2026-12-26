@@ -178,7 +178,7 @@ zig build fuzz-tape -- --cases 200000
 ```
 
 ```text
-Build Summary: 27/27 steps succeeded; 273/274 tests passed (1 skipped)
+Build Summary: 35/35 steps succeeded; 340/341 tests passed (1 skipped)
 ```
 
 `zig build test` reads `test/corpus/`, a frozen snapshot of clz's `.clj` sources; `fuzz-tape` is the stage-1 differential fuzzer, built safe, and 200,000 cases is the slice CI runs. The other build steps, the corpus refresh procedure and the CI gate against clz are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
